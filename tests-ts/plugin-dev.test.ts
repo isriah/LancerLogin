@@ -13,7 +13,7 @@ import { workerSourceFiles } from "../tests/fixtures/worker-source.mjs";
 import { defaultGeneratedContent, generatedFiles, moduleDataContent, moduleDataFile, parseSelectionFile, CompositionError } from "../scripts/compose-modules.mjs";
 import { composeUpdateModules } from "../scripts/run-web-upgrade.mjs";
 import {
-  PluginDevelopmentError, composeLocalPlugins, developmentEnvironmentRefusal, developmentRuntime, localDevelopmentHeader, localPluginFiles, refusedEnvironmentMarkers, restoreLocalComposition,
+  PluginDevelopmentError, composeLocalPlugins, developmentEnvironmentRefusal, developmentRuntime, localDatabasePathRefusal, localDevelopmentHeader, localPluginFiles, refusedEnvironmentMarkers, restoreLocalComposition,
 } from "../scripts/plugin-dev.mjs";
 import { isolatedGitEnv } from "../scripts/git-env.mjs";
 
@@ -178,4 +178,15 @@ test("the local Worker configuration uses a local database, the dashboard origin
   const again = await developmentRuntime({ stateDirectory: state, apiPort: 8788, dashboardPort: 5174 });
   assert.equal(again.setupCode, runtime.setupCode);
   assert.equal(readFileSync(join(state, ".dev.vars"), "utf8"), vars);
+});
+
+test("a Core checkout whose path is too long for the local database on Windows is refused with the reason", () => {
+  // The state directory is .provision\plugin-dev in the checkout and the database folder is its "state" folder: 28 characters after the checkout.
+  const stateDirectory = (checkoutLength: number) => `${"C:\\".padEnd(checkoutLength, "a")}\\.provision\\plugin-dev`;
+  assert.equal(localDatabasePathRefusal({ stateDirectory: stateDirectory(118), platform: "win32" }), null);
+  const refusal = localDatabasePathRefusal({ stateDirectory: stateDirectory(119), platform: "win32", root: "C:\\long\\LancerLogin" });
+  assert.match(refusal ?? "", /1 character too long for the local database on Windows: C:\\long\\LancerLogin\./);
+  assert.match(localDatabasePathRefusal({ stateDirectory: stateDirectory(130), platform: "win32" }) ?? "", /12 characters too long/);
+  assert.equal(localDatabasePathRefusal({ stateDirectory: stateDirectory(300), platform: "linux" }), null);
+  assert.equal(localDatabasePathRefusal({ stateDirectory: stateDirectory(300), platform: "darwin" }), null);
 });

@@ -209,6 +209,21 @@ export async function developmentRuntime({ stateDirectory, apiPort = 8787, dashb
   return { configPath, persistDirectory: join(stateDirectory, "state"), setupCode: readFileSync(codePath, "utf8").trim(), apiUrl: `http://localhost:${apiPort}`, dashboardUrl: `http://localhost:${dashboardPort}`, apiPort, dashboardPort };
 }
 
+/**
+ * workerd cannot open a local D1 database on Windows once the folder passed to --persist-to is longer than this, and
+ * wrangler then reports only "internal error". Measured with wrangler 4.149.0 on Windows 11 with long paths enabled:
+ * 146 characters works and 147 fails, which puts the database's own files at 255 characters.
+ */
+export const longestWindowsPersistDirectory = 146;
+
+/** Why the local database cannot be created under this state directory, or null when it can. Only Windows has the limit. */
+export function localDatabasePathRefusal({ stateDirectory, platform = process.platform, root = coreRoot }) {
+  if (platform !== "win32") return null;
+  const over = `${stateDirectory}${sep}state`.length - longestWindowsPersistDirectory;
+  if (over <= 0) return null;
+  return `The path of this Core checkout is ${over} character${over === 1 ? "" : "s"} too long for the local database on Windows: ${root}. Move or clone the checkout to a folder with a path at least that much shorter, for example C:\\dev\\LancerLogin, and run the command there.`;
+}
+
 const activeMarker = (stateDirectory) => join(stateDirectory, "active.json");
 const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; } };
 
@@ -261,7 +276,7 @@ async function main() {
     console.log(written.length ? `Restored ${written.join(", ")}` : "Generated module files already match their committed defaults.");
     return;
   }
-  const refusal = developmentEnvironmentRefusal(process.env);
+  const refusal = developmentEnvironmentRefusal(process.env) ?? localDatabasePathRefusal({ stateDirectory });
   if (refusal) fail(refusal);
   // A previous session that was killed may have left its composition behind; restore it before starting.
   await restoreLocalComposition({ stateDirectory });

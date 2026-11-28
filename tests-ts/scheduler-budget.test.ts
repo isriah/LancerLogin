@@ -103,7 +103,10 @@ test("an idle pass reads maintenance, module state and each integration record o
   assert.equal(pruning.length, 1, "one clean-up batch per pass");
   for (const table of ["pin_setup_requests", "discord_label_two_way_previews", "kiosk_pin_failure_reports", "discord_kiosk_codes"]) assert.equal(pruning[0]!.filter((call) => call.sql.includes(`DELETE FROM ${table}`)).length, 1, table);
   assert.equal(database.calls.some((call) => call.sql.includes("DELETE FROM discord_kiosk_codes")), false, "and no query of its own for the codes");
-  assert.ok(queries.length < 30, `an idle pass costs ${queries.length} D1 queries`);
+  // People matching's job (core.notion-people) is switched off here and ends after its one opening batch of two reads,
+  // which this fake records as two: a single D1 query on a real database.
+  assert.equal(count("FROM notion_people_settings"), 1); assert.equal(count("FROM notion_people_sync"), 1);
+  assert.ok(queries.length < 32, `an idle pass costs ${queries.length} D1 queries`);
   assert.deepEqual(logs, [], "nothing is deferred while the pass is idle");
 });
 

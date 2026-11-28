@@ -514,6 +514,8 @@ for (const scope of ["installation", "meetings", "roster"] as const) {
     const f = await fixture();
     // A registration of a module this build does not have stays out of both.
     if (scope === "installation") f.db.raw.exec("INSERT INTO platform_module_epochs(installation_id,module_id,generation) VALUES ('primary','synthetic-removed',1); INSERT INTO platform_modules(installation_id,module_id,contract_version,generation,phase,setup_version,setup_complete) VALUES ('primary','synthetic-removed',1,1,'disabled',1,0);");
+    // Core's own Notion databases (people matching, keyed `core`) and its settings travel; a removed module's database does not.
+    if (scope === "installation") f.db.raw.exec("INSERT INTO notion_bindings(installation_id,module_id,binding_id,database_id,data_source_id,name,updated_at) VALUES ('primary','core','people','dddddddd-dddd-dddd-dddd-dddddddddd01','55555555-5555-5555-5555-555555555501','Test People','2026-11-27T00:00:00.000Z'),('primary','synthetic-removed','items','dddddddd-dddd-dddd-dddd-dddddddddd02','55555555-5555-5555-5555-555555555502','Test Items','2026-11-27T00:00:00.000Z'); INSERT INTO notion_people_settings(installation_id,enabled,dry_run,sync_hour,schema_json,verified_ms,revision,updated_at) VALUES ('primary',1,0,4,'{}',1,3,'2026-11-27T00:00:00.000Z');");
     f.db.raw.exec("UPDATE discord_label_role_mappings SET sync_direction = 'two_way' WHERE 0; UPDATE meetings SET attendance_weight = 1.5 WHERE rowid % 4 = 0");
     // Text a part must carry exactly: a NUL, an emoji, separators JSON treats specially, and a number stored as text.
     f.db.raw.prepare("UPDATE meetings SET notes = ? WHERE rowid % 7 = 0").run("Test   NUL 😀   \"quoted\" \ud83d"); f.db.raw.prepare("UPDATE members SET last_name = ? WHERE rowid % 5 = 0").run("Test   😀"); f.db.raw.exec("UPDATE members SET first_name = 777 WHERE rowid % 9 = 0");
@@ -531,7 +533,7 @@ for (const scope of ["installation", "meetings", "roster"] as const) {
     const expected = structuredClone(single); if (scope === "installation") expected.tables.audit_log!.push(file.tables.audit_log!.at(-1)!);
     assert.deepEqual(Object.keys(file), Object.keys(single)); assert.deepEqual(Object.keys(file.tables), Object.keys(single.tables));
     assert.deepEqual({ ...file, exportedAt: null }, { ...expected, exportedAt: null });
-    if (scope === "installation") { assert.equal(file.tables.audit_log!.at(-1)!.action, "data.backup_exported"); assert.ok(!file.tables.platform_modules!.some((row) => row.module_id === "synthetic-removed")); }
+    if (scope === "installation") { assert.equal(file.tables.audit_log!.at(-1)!.action, "data.backup_exported"); assert.ok(!file.tables.platform_modules!.some((row) => row.module_id === "synthetic-removed")); assert.deepEqual(file.tables.notion_bindings!.map((row) => row.module_id), ["core"]); assert.deepEqual(file.tables.notion_people_settings, [{ installation_id: "primary", enabled: 1, dry_run: 0, sync_hour: 4, needs_account_view_url: null, revision: 3, updated_at: "2026-11-27T00:00:00.000Z" }]); }
     if (scope === "roster") assert.deepEqual([file.attendanceRecentDays, file.attendancePolicyActivatedOn], [30, null]);
     if (scope !== "roster") assert.ok(file.tables.meetings!.some((row) => row.attendance_weight === 1.5) && file.tables.meetings!.some((row) => row.attendance_weight === 1));
     assert.equal(f.stagedRows(), 0, "completing the download removes the staged parts");

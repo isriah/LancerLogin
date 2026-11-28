@@ -136,6 +136,9 @@ async function applyRestore(env: Env, principal: Principal, backup: NormalizedBa
       statements.push(...(restoredStateTables.has(table) ? restoredModuleStateStatements(db, table, tables[table]) : table === "users" ? insertRowsStatements(db, "users", [...tableColumns.users, "session_epoch"], tables.users.map((row) => ({ ...row, session_epoch: restoredSessionEpoch }))) : insertRows(table)));
       // Two-way labels restore paused, in the same batch, so no scheduled pass ever sees them syncing.
       if (table === "discord_label_role_mappings") statements.push(...pauseRestoredTwoWayStatements(db));
+      // People matching restores in dry-run whatever the backup held: its copy of People is empty and the restore may
+      // be onto a clone, so the first sync after an Admin verifies the databases only counts what it would change.
+      if (table === "notion_people_settings") statements.push(db.prepare("UPDATE notion_people_settings SET dry_run = 1 WHERE installation_id = 'primary'"));
     }
     const restoredModules = new Set(tables.platform_modules.map((row) => String(row.module_id)));
     statements.push(...freshExternalModuleStatements(db, installedExternalBackupModules.filter(({ definition }) => !restoredModules.has(definition.id)), new Date().toISOString()), ...insertExternalModuleStatements(db, backup.externalModules.included));

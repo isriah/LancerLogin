@@ -1,12 +1,15 @@
 import { FormEvent, useEffect, useState } from "react";
 import { api, ApiError } from "./dashboard-api";
-import { NotionBindingControl, notionUsable, type NotionCapabilityState, type NotionStatus } from "./notion-binding-field";
+import { type NotionCapabilityState, type NotionStatus } from "./notion-binding-field";
+import { notionModuleUsage } from "./notion-module-usage";
+import { coreNotionBindings, coreNotionModuleId, NotionPeopleSettings } from "./notion-people-settings";
 import "./notion-integration-settings.css";
 
 // Settings > Integrations > Notion: Core's one Notion connection, which modules use through services.notion. An Admin
 // saves an integration token (checked with Notion, then stored encrypted and never shown again), turns the connection on
-// or off, checks it again, removes it, sees what the token has been seen to allow, and chooses the database for each
-// binding an installed module declared.
+// or off, checks it again, removes it, and sees what the token has been seen to allow. Core's own two databases are chosen
+// in the People matching section (notion-people-settings.tsx). A module's databases are chosen on that module's own
+// settings page (NotionBindingField); this card only lists which modules use Notion and links to those pages.
 
 type Notice = { tone: "success" | "error" | "warning" | "neutral"; text: string };
 
@@ -39,7 +42,8 @@ export function notionCapabilityRows(capabilities: NotionStatus["capabilities"])
 const capabilityPill: Record<NotionCapabilityState, Notice> = { ok: { tone: "success", text: "Working" }, refused: { tone: "error", text: "Refused by Notion" }, unknown: { tone: "neutral", text: "Not used yet" } };
 
 /** The Notion card in Settings > Integrations. */
-export function NotionIntegrationSettings() {
+/** `moduleSettingsPaths` maps a module ID to its first settings page, where its databases are chosen. */
+export function NotionIntegrationSettings({ moduleSettingsPaths = {} }: { moduleSettingsPaths?: Readonly<Record<string, string>> }) {
   const [status, setStatus] = useState<NotionStatus>();
   const [loadError, setLoadError] = useState("");
   const [token, setToken] = useState("");
@@ -83,6 +87,7 @@ export function NotionIntegrationSettings() {
   }
 
   const pill = notionCardPill(status); const working = busy !== undefined;
+  const moduleBindings = status?.bindings.filter((binding) => binding.moduleId !== coreNotionModuleId) ?? [];
   return <article className="integration-card ui-card notion-integration" aria-labelledby="notion-integration-title">
     <div className="notion-integration-heading"><h2 id="notion-integration-title">Notion</h2>{pill && <span className="status-pill ui-status" data-tone={pill.tone}>{pill.text}</span>}</div>
     <div className="notion-integration-body">
@@ -115,15 +120,17 @@ export function NotionIntegrationSettings() {
           <span className="status-pill ui-status" data-tone={capabilityPill[row.state].tone}>{capabilityPill[row.state].text}</span>
         </li>)}</ul>
       </section>}
-      {status && <section className="notion-section" aria-labelledby="notion-bindings-title">
-        <h3 id="notion-bindings-title">Databases</h3>
-        {status.bindings.length === 0 ? <p className="notion-note">No installed module uses Notion yet.</p> : <>
-          <p className="notion-note">Each module can use only the databases chosen here. In Notion, add the integration to a database before choosing it.</p>
-          <ul className="notion-bindings">{status.bindings.map((binding) => <li key={`${binding.moduleId}:${binding.id}`}>
-            <p className="notion-binding-module">{binding.moduleLabel}</p>
-            <NotionBindingControl binding={binding} usable={notionUsable(status)} onChanged={setStatus} />
-          </li>)}</ul>
-        </>}
+      {status?.saved && coreNotionBindings(status).length > 0 && <NotionPeopleSettings integration={status} onIntegration={setStatus} />}
+      {status && moduleBindings.length > 0 && <section className="notion-section" aria-labelledby="notion-bindings-title">
+        <h3 id="notion-bindings-title">Used by</h3>
+        <p className="notion-note">Each module chooses its own databases on its settings page. In Notion, add the integration to a database before choosing it there.</p>
+        <ul className="notion-usage">{notionModuleUsage(moduleBindings, moduleSettingsPaths).map((row) => <li key={row.moduleId}>
+          <div className="notion-usage-text"><p className="notion-usage-module">{row.moduleLabel}</p><p className="notion-note">{row.chosen.length ? row.chosen.join(", ") : "Nothing chosen yet"}</p></div>
+          <div className="notion-usage-actions">
+            <span className="status-pill ui-status" data-tone={row.tone}>{row.bound} of {row.total} chosen</span>
+            {row.settingsPath && <a className="ui-button" href={row.settingsPath}>Open {row.moduleLabel} settings</a>}
+          </div>
+        </li>)}</ul>
       </section>}
     </div>
   </article>;

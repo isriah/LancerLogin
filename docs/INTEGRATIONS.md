@@ -65,7 +65,7 @@ LancerLogin keeps FIRST's answers for a while: a team for seven days and "no suc
 
 ## Notion
 
-The **Notion** card holds one Notion connection that any module can use, for example a plugin that adds rows to a team's ordering database. Modules never see the token, and each module can use only the databases you choose for it on this card.
+The **Notion** card holds one Notion connection that any module can use, for example a plugin that adds rows to a team's ordering database. Modules never see the token, and each module can use only the databases you choose for it on that module's own settings page.
 
 Set it up once:
 
@@ -78,17 +78,61 @@ Set it up once:
    - **Read user information**, with or without email addresses
 3. Copy the integration's token, paste it into **Integration token** on the Notion card and choose **Save**. LancerLogin checks the token with Notion before saving and stores it encrypted; it is never shown again.
 4. In Notion, open each database a module uses, choose **Connections** from its menu and add the integration. A database the integration was not added to cannot be chosen.
-5. Under **Databases** on the card, paste each database's link and choose **Save database**. Each module that uses Notion lists the databases it needs and why. If a database has more than one data source, choose which one.
+5. Open each module's settings page from **Used by** on the card, paste each database's link and choose **Save database**. Each module lists the databases it needs and why. If a database has more than one data source, choose which one.
 
 What the card shows:
 
 - **Connection.** The integration's name and workspace, and when Notion last accepted the token. The switch turns the connection off without forgetting the token; modules then stop using Notion. **Check** asks Notion again. **Remove** forgets the token and keeps the databases you chose, so a new token picks up where the old one stopped. If someone else changed the connection after you opened the page, your change is not saved; the card shows what is saved now so you can decide again.
 - **What the token allows.** Notion has no way to list an integration's capabilities, so each of the five shows what LancerLogin has seen: **Working** after a module used it, **Refused by Notion** after Notion refused it, and **Not used yet** until either. Saving or checking the token tests **Read user information**; choosing a database tests **Read content**. To fix a refusal, change the capability in the integration's settings in Notion.
-- **Databases.** One row for each database an installed module declared, with **Chosen** or **Not chosen**. **Clear** takes a database away from its module.
+- **People matching.** Which roster member is which Notion account, kept by LancerLogin for every module that needs it. It appears once a token is saved; see [People matching](#people-matching).
+- **Used by.** One row for each installed module that uses Notion, with the databases it has chosen and how many of its databases are chosen, and a link to that module's settings page, where its databases are chosen or cleared.
 
 Comments a module adds in Notion appear under that module's name, such as **Part Requests**. Notion adds the connection it came through after the name. A module that comments can offer **Name shown on comments** on its own settings page to use another name for its comments; leave it blank to use the module's name. Removing the token or a chosen database keeps that name, and deleting the module's data removes it.
 
-When Notion asks LancerLogin to slow down, every module waits until the time Notion names, and the card says when calls resume. Entire-installation backups carry the encrypted token, the chosen databases and each module's comment name. A token restored onto an installation with a different encryption key shows **Saved, but can't be read**; enter the token again and save.
+When Notion asks LancerLogin to slow down, every module waits until the time Notion names, and the card says when calls resume. Entire-installation backups carry the encrypted token, the chosen databases, each module's comment name and the people matching settings. A token restored onto an installation with a different encryption key shows **Saved, but can't be read**; enter the token again and save.
+
+### People matching
+
+Modules that assign work or mention people in Notion need to know which Notion account belongs to which member. LancerLogin keeps that match in one place: a **People** database in your Notion workspace, with one row for each active member. Each person fills in their own **Notion account** on their row. Modules read the matches from LancerLogin; they do not keep copies of their own.
+
+Set it up under **People matching** on the Notion card:
+
+1. In Notion, create a People database with these properties, named exactly:
+   - **Name** (title)
+   - **LancerLogin member ID** (text)
+   - **Notion account** (person)
+   - **Suggested account** (person)
+   - **Active** (checkbox)
+
+   Other properties are allowed and are never written. A view filtered to rows where **Active** is ticked and **Notion account** is empty is useful for the people who still need to fill theirs in.
+2. Add the integration to the database in Notion (**Connections**), then paste the database's link under **People database** and choose **Save database**.
+3. Optionally do the same for a **Task database**: any database with a person property. LancerLogin only reads it, to suggest accounts.
+4. Choose **Verify databases**. LancerLogin checks that the properties exist with the right types and saves nothing if one is missing.
+5. Turn on **People matching is on** and choose **Save settings**. It starts in **Dry-run**: a sync reads Notion and counts what it would change, and writes nothing.
+6. Choose **Sync people now** and read the result. When the counts look right, clear **Dry-run**, save, and sync again.
+
+What the sync does, once a day at **Daily sync time** and whenever you choose **Sync people now**:
+
+- Adds a row for each active member who has none, with Name, LancerLogin member ID and Active ticked.
+- Corrects a name that changed on the roster, and ticks Active again for a returning member.
+- Unticks Active for a member who is no longer active.
+- With a task database chosen, fills in **Suggested account** on a row whose Notion account is empty when exactly one person on the tasks has the same name and nobody else has that account. A suggestion is only a hint for the person to confirm: it is never treated as a match.
+
+What it never does: delete a row, or write **Notion account**. Every write is checked against the four properties it may write (Name, LancerLogin member ID, Active, Suggested account) before it is sent. The integration needs **Read content**, **Insert content** and **Update content**.
+
+A member is **matched** when exactly one row carries their member ID, Active is ticked and Notion account holds exactly one person. The section counts active members by match:
+
+- **Matched to a Notion account**
+- **No Notion account yet**
+- **Two People rows for one member ID**, which a person has to resolve in Notion
+- **No member ID in the roster**
+- **Suggested accounts to confirm**
+
+It never shows names. Paste the link of your "needs a Notion account" view into **Link to a "Needs a Notion account" view** to open it from here.
+
+The section shows where a sync is: **Sync queued**, then **Syncing now** with what it is doing, then when the last sync finished and what it did. A sync works in small steps in the background, so a large roster takes a few minutes; the first sync of a new database adds one row per step. If a sync stops, the reason stays on the section until a later sync finishes, with the time of the next try: it waits 5 minutes after a first failure and longer after each one in a row, up to an hour. **Sync people now** tries at once. After Notion asks LancerLogin to slow down, the sync keeps its place and continues when Notion allows. A sync that was interrupted part-way through its writes for more than 15 minutes, switched off, or held by a stopped scheduler reads the People database again before it writes anything more, so it never works from an old copy. When Notion rejects a change to one row, for example a row deleted while the sync ran, the sync skips that row, says how many it skipped and carries on; after 5 such rejections in one sync it stops and shows the reason.
+
+Choosing a different People database, or changing the task database, needs **Verify databases** again before the next sync. So does a restore: backups carry whether people matching is on, the sync time and the view link, but LancerLogin checks the databases again and rebuilds its copy of the rows from Notion. A restore always comes back in **Dry-run**, whatever the backup held, so the first sync afterwards only counts; clear **Dry-run** again when the counts look right. Members whose ID is longer than 200 characters get no row, and with 500 or more active members no row is unticked; the sync result says so.
 
 ## Discord
 

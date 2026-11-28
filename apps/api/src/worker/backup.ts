@@ -5,6 +5,7 @@ import { twoWayRestorePaused } from "../discord-label-two-way.ts";
 import { extractedModuleOwnership } from "../extracted-modules.ts";
 import { backupPartPayload, createBackupSession, deleteTransferSession, finishBackupSession, validTransferSessionId, type BackupSource } from "../data-transfer.ts";
 import { externalModuleExport, externalBackupModules, firstPartyBackupRegistry, moduleKeyedTables } from "../module-backup.ts";
+import { coreNotionModuleId } from "../notion-people.ts";
 import { type Env, auditStatement, baseHeaders, parseJson, requireDatabase, requireRole, response, writeAudit } from "./core.ts";
 import { apiModules } from "./module-runtime.ts";
 
@@ -50,6 +51,8 @@ export const tableColumns = {
   notion_connection: ["installation_id", "ciphertext", "iv", "key_version", "enabled", "bot_name", "workspace_name", "checked_at", "capabilities_json", "revision", "updated_at"],
   notion_bindings: ["installation_id", "module_id", "binding_id", "database_id", "data_source_id", "name", "revision", "updated_at"],
   notion_comment_names: ["installation_id", "module_id", "name", "updated_at"],
+  // The settings an Admin chose. The checked layout, the copy of People and the sync's place are rebuilt from Notion.
+  notion_people_settings: ["installation_id", "enabled", "dry_run", "sync_hour", "needs_account_view_url", "revision", "updated_at"],
   google_calendar_event_mappings: ["installation_id", "meeting_id", "event_id", "generation", "active", "synced_at", "last_error", "updated_at"],
   google_calendar_operations: ["installation_id", "meeting_id", "event_id", "action", "starts_at", "ends_at", "status", "attempts", "next_attempt_at", "last_error", "updated_at"],
   discord_calendar_event_mappings: ["installation_id", "meeting_id", "event_id", "generation", "active", "synced_at", "last_error", "updated_at"],
@@ -68,7 +71,7 @@ export type BackupTable = keyof typeof tableColumns;
 export const installationTables: BackupTable[] = [
   "installations", "platform_module_administration", "platform_module_administration_epochs", "platform_module_epochs", "platform_modules", "organization_settings", "module_report_baselines", "members", "users", "user_preferences", "platform_module_assignment_epochs", "platform_module_assignment_revisions", "platform_module_assignments", "platform_module_setup_progress", "user_walkthroughs", "member_labels", "member_label_changes", "discord_label_role_mappings", "label_weekly_targets", "label_attendance_rules", "saved_report_views", "saved_report_tabs", "meeting_weight_categories", "meetings", "meeting_audience_labels", "meeting_templates",
   "attendance_events", "attendance_corrections", "setup_progress", "pairing_codes",
-  "kiosks", "member_pins", "simulated_kiosk_sessions", "encrypted_integrations", "google_calendar_authorizations", "first_credentials", "notion_connection", "notion_bindings", "notion_comment_names", "integration_deliveries",
+  "kiosks", "member_pins", "simulated_kiosk_sessions", "encrypted_integrations", "google_calendar_authorizations", "first_credentials", "notion_connection", "notion_bindings", "notion_comment_names", "notion_people_settings", "integration_deliveries",
   "integration_state", "discord_attendance_notifications", "discord_attendance_recipients", "discord_attendance_contests", "discord_anomaly_reports", "audit_log", "telemetry_diagnostics",
   "google_calendar_event_mappings", "google_calendar_operations", "discord_calendar_event_mappings", "discord_calendar_operations",
 ];
@@ -76,7 +79,7 @@ export const meetingTables: BackupTable[] = ["meeting_weight_categories", "meeti
 export const rosterTables: BackupTable[] = ["members", "member_labels", "member_label_changes", "label_weekly_targets", "label_attendance_rules"];
 export const tablesForScope = (scope: BackupScope) => scope === "installation" ? installationTables : scope === "meetings" ? meetingTables : rosterTables;
 // Core tables added after the backup format existed; a backup older than the schema that added one never carries it.
-const backupTablesAddedAt: Partial<Record<BackupTable, number>> = { member_pins: 47, first_credentials: 49, module_report_baselines: 50, notion_connection: 53, notion_bindings: 53, notion_comment_names: 54 };
+const backupTablesAddedAt: Partial<Record<BackupTable, number>> = { member_pins: 47, first_credentials: 49, module_report_baselines: 50, notion_connection: 53, notion_bindings: 53, notion_comment_names: 54, notion_people_settings: 55 };
 // Tables dropped after the backup format existed, with the first schema that no longer carries them and the module that
 // owned them, so older backups still match their ownership metadata. Their rows are read and then ignored.
 const backupTablesRemovedAt: Partial<Record<BackupTable, { schema: number; owner: string }>> = { simulated_kiosk_sessions: { schema: 48, owner: "attendance" } };
@@ -113,7 +116,13 @@ export const safeBackupValue = (value: unknown) => value === null || typeof valu
 // Schema 54: the name Notion shows on each module's comments (notion_comment_names, migration 0109) in
 // entire-installation backups, for modules in the build being backed up. Older backups restore with no names, so each
 // module's comments carry its label.
-export const backupSchemaVersion = 54;
+// Schema 55: people matching (migration 0110) in entire-installation backups: its settings (notion_people_settings:
+// on or off, dry-run, the sync hour and the "Needs a Notion account" view link) and the databases chosen for it, which
+// are Core's own rows in notion_bindings (module_id 'core'). The checked layout, the copy of People and the sync's
+// place never travel: after a restore an Admin verifies the databases again and the next sync rebuilds the copy.
+// A restore always brings people matching back in dry-run, whatever the backup held (restore.ts).
+// Older backups restore with people matching off, in dry-run and with no databases chosen for it.
+export const backupSchemaVersion = 55;
 /** Exported values computed from other columns: a label paused after a restore is still two-way in a backup. */
 const backupColumnExpressions: Partial<Record<BackupTable, Record<string, string>>> = {
   discord_label_role_mappings: { sync_direction: `CASE WHEN sync_direction = 'to_discord' AND two_way_error = '${twoWayRestorePaused}' THEN 'two_way' ELSE sync_direction END` },
@@ -158,7 +167,8 @@ export async function backupData(request: Request, env: Env): Promise<Response> 
     const tableRows = (results[index]?.results ?? []) as Record<string, unknown>[];
     // Lifecycle, assignment and setup rows of a module whose code is not in this build (a removed plugin, or a module that moved into a
     // plugin that is not composed) stay out: the backup carries none of that module's data, and this build could not restore them.
-    return [table, (moduleKeyedTables as readonly string[]).includes(table) ? tableRows.filter((row) => bundledModuleRegistry.get(String(row.module_id))) : tableRows] as const;
+    // Core's own Notion databases (people matching) are keyed `core` and always travel.
+    return [table, (moduleKeyedTables as readonly string[]).includes(table) ? tableRows.filter((row) => bundledModuleRegistry.get(String(row.module_id)) || table === "notion_bindings" && row.module_id === coreNotionModuleId) : tableRows] as const;
   });
   const externalModules = external?.section(results.slice(tables.length));
   const exportedAt = new Date().toISOString(); const policySettings = scope === "roster" ? (results.at(-1)?.results?.[0] ?? null) as { recentDays: number; policyActivatedOn: string | null } | null : null; const backup = { product: "LancerLogin", format: backupEnvelopeFormat, formatVersion: backupEnvelopeVersion, schemaVersion: backupSchemaVersion, scope, exportedAt, ownership: backupOwnership(scope), tables: Object.fromEntries(entries), ...(externalModules ? { externalModules } : {}), ...(policySettings ? { attendanceRecentDays: policySettings.recentDays, attendancePolicyActivatedOn: policySettings.policyActivatedOn } : {}) };
@@ -195,11 +205,12 @@ export async function backupSessions(request: Request, env: Env, pathname: strin
     if (input.updateRequestId !== undefined) await requirePreparedUpdate(env, input.updateRequestId);
     const tables = tablesForScope(scope).filter((table) => backupTableAt(table, backupSchemaVersion));
     // Lifecycle, assignment and setup rows of a module whose code is not in this build stay out, as in the single-request backup.
+    // Core's own Notion databases (people matching) are keyed `core` and always travel.
     const bundled = bundledModuleRegistry.modules.map((module) => `'${module.id.replaceAll("'", "''")}'`).join(", ");
     const external = scope === "installation" ? installedExternalBackupModules : [];
     const externalTables = external.flatMap(({ definition, adapter }) => Object.entries(adapter?.tables ?? {}).map(([table, columns]) => ({ module: definition.id, table, columns })));
     const sources: (BackupSource & { module?: string })[] = [
-      ...tables.map((table) => ({ table, columns: tableColumns[table], expressions: backupColumnExpressions[table], where: `${table === "installations" ? "id = 'primary'" : "installation_id = 'primary'"}${(moduleKeyedTables as readonly string[]).includes(table) ? ` AND module_id IN (${bundled})` : ""}` })),
+      ...tables.map((table) => ({ table, columns: tableColumns[table], expressions: backupColumnExpressions[table], where: `${table === "installations" ? "id = 'primary'" : "installation_id = 'primary'"}${(moduleKeyedTables as readonly string[]).includes(table) ? ` AND module_id IN (${table === "notion_bindings" ? `${bundled ? `${bundled}, ` : ""}'${coreNotionModuleId}'` : bundled})` : ""}` })),
       ...externalTables.map(({ module, table, columns }) => ({ module, table, columns, where: "installation_id = 'primary'" })),
     ];
     const session = await createBackupSession(db, {

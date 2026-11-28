@@ -221,9 +221,12 @@ function pageIdOf(value: unknown): string {
   if (!id) throw new HttpError(400, "A Notion page ID is required");
   return id;
 }
+// Notion's cursors are opaque and their length is not documented: a plain query's is a page ID, a sorted query's carries a
+// session and a fingerprint and was 214 characters when measured. The bound only keeps a module from sending something huge.
+const maximumCursorLength = 2000;
 const cursorOf = (value: unknown): string | undefined => {
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || !value || value.length > 200) throw new HttpError(400, "The Notion cursor is invalid");
+  if (typeof value !== "string" || !value || value.length > maximumCursorLength) throw new HttpError(400, "The Notion cursor is invalid");
   return value;
 };
 const pageSizeOf = (value: unknown): number => {

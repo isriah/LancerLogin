@@ -1,6 +1,6 @@
 // Synthetic, unshipped API contribution for composition tests. Handlers receive Core's module context and the
 // module-scoped database; they never see the Worker environment or Core credentials.
-import { expectedMembersForDay, HttpError, installationTimeZone, listActiveRosterWithLabels, meetingsOnLocalDate, presentMembersForDay, type ApiModuleContribution } from "@lancerlogin/module-sdk/api";
+import { expectedMembersForDay, HttpError, installationTimeZone, listActiveRosterWithLabels, listNotionPeopleAccounts, meetingsOnLocalDate, presentMembersForDay, type ApiModuleContribution } from "@lancerlogin/module-sdk/api";
 import { countOpenItems, itemsWithRequests } from "./items.ts";
 
 const installationId = "primary";
@@ -8,7 +8,7 @@ const validId = (value: unknown) => typeof value === "string" && /^[a-z0-9-]{1,6
 
 /**
  * Lets tests confirm a job reads Core's day projections through its own scoped database: today's required meetings, who
- * checked in, who was expected and the labelled roster, noted on the first open item. Nothing is written while Attendance is
+ * checked in, who was expected, the labelled roster and (SDK 1.10.0) how many People rows hold a Notion account, noted on the first open item. Nothing is written while Attendance is
  * unavailable or the installation has no time zone yet.
  */
 async function recordAttendanceDay(db: any) {
@@ -21,7 +21,9 @@ async function recordAttendanceDay(db: any) {
   const present = await presentMembersForDay(db, installationId, today, { requiredOnly: true });
   const expected = await expectedMembersForDay(db, installationId, today, { requiredOnly: true });
   const roster = await listActiveRosterWithLabels(db, installationId, today);
-  const note = `${today}: ${meetings.length} meetings, ${present?.length ?? 0} present, ${expected?.filter((row) => row.expected).length ?? 0} expected, ${roster.length} on the roster`;
+  // Undefined until an Admin has verified a People database for Core's people matching.
+  const accounts = await listNotionPeopleAccounts(db, installationId);
+  const note = `${today}: ${meetings.length} meetings, ${present?.length ?? 0} present, ${expected?.filter((row) => row.expected).length ?? 0} expected, ${roster.length} on the roster, ${accounts ? accounts.filter((row) => row.matched).length : "no"} matched Notion accounts`;
   await db.prepare("INSERT OR REPLACE INTO example_requests (installation_id, id, item_id, note, created_at) SELECT installation_id, 'attendance-day', id, ?, ? FROM example_items WHERE installation_id = ? AND closed = 0 ORDER BY id LIMIT 1").bind(note, new Date().toISOString(), installationId).run();
 }
 

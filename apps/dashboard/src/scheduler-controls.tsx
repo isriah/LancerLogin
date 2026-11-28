@@ -7,6 +7,7 @@ type Snapshot = { enabled: boolean; mode?: "durable" | "cron"; pausedUntil?: str
 const labels: Record<string, string> = {
   "core.housekeeping": "Installation housekeeping",
   "core.discord-commands": "Discord command registration",
+  "core.notion-people": "Notion people matching",
   "attendance.google-calendar": "Google Calendar updates",
   "attendance.discord-calendar": "Discord calendar updates",
   "attendance.discord-channel": "Discord channel management",

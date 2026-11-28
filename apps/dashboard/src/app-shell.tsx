@@ -146,7 +146,7 @@ export function AppShell({ initialModules, role, branding, onBrandingChanged, on
   else if (attendanceReady && path === "/settings/attendance") page = <AttendanceSettings role={role} />;
   else if (attendanceReady && path === "/settings/labels") page = <LabelsPage role={role} />;
   else if (role === "admin" && path === "/settings/access") page = <AccessSettings />;
-  else if (role === "admin" && path === "/settings/integrations") page = <IntegrationSettings onEnabledChanged={(provider, enabled, configured) => { setIntegrations((current) => ({ ...current, [provider]: { enabled, configured } })); void loadIntegrations(); }} />;
+  else if (role === "admin" && path === "/settings/integrations") page = <IntegrationSettings moduleSettingsPaths={Object.fromEntries(readyModules.flatMap(({ manifest }) => manifest.settings[0] ? [[manifest.id, manifest.settings[0].path]] : []))} onEnabledChanged={(provider, enabled, configured) => { setIntegrations((current) => ({ ...current, [provider]: { enabled, configured } })); void loadIntegrations(); }} />;
   else if (role === "admin" && debugMode && path === "/settings/background-scheduler") page = <BackgroundSchedulerSettings />;
   else if (role === "admin" && path === "/settings/data") page = <DataSettings />;
   else if (attendanceReady && role === "admin" && path === "/settings/guided-setup") page = <GuidedSetupSettings onOpenSetup={() => openSetup("attendance")} />;

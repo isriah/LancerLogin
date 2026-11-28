@@ -15,7 +15,9 @@ import { SCHEDULER_STOP_MS, SLICE_CONTINUE_MS, SLICE_CRASH_LIMIT, SLICE_IDLE_MAX
 import { type Env, type SchedulerPass, type WorkerContext, auditStatement, isObject, moduleScopedEnvironment, parseJson, passAllows, passFits, requireDatabase, requireRole, response } from "./core.ts";
 import { durableScheduler, pausedUntilTime, pokeScheduler, schedulerJobsFor, schedulerObject, schedulerStateTime } from "./delivery.ts";
 import { autoReconcileDiscordCommands } from "./discord-commands.ts";
-import { apiModules, attendanceRuntime, coreModuleServices, moduleEnvironment } from "./module-runtime.ts";
+import { apiModules, attendanceRuntime, coreModuleServices, moduleEnvironment, notionDeps } from "./module-runtime.ts";
+import { notionService } from "../module-notion.ts";
+import { coreNotionCaller, runNotionPeopleSync } from "../notion-people.ts";
 
 
 async function moduleJobEnabled(moduleId: string, env: Env): Promise<boolean> {
@@ -90,9 +92,23 @@ async function runSchedulerHousekeeping(env: Env): Promise<JobRunResult> {
   if (!fits(HOUSEKEEPING_CLEANUP_COST)) return step ? { more: true, cursor: "cleanup" } : {};
   return (await runModuleCleanup(db)).status === "progress" ? { more: true, cursor: "cleanup" } : {};
 }
+/** The job that keeps the Notion People database and Core's copy of it in step with the roster (notion-people.ts). */
+export const notionPeopleJobId = "core.notion-people";
+/**
+ * People matching's sync. Most runs end after one D1 read: switched off, or not due until its daily hour. A run that is
+ * due does one step per slice on the Durable Object and a few per cron pass, each checked against the budget first.
+ * Core's own Notion requests are counted like any provider request.
+ */
+function runNotionPeople(env: Env): Promise<JobRunResult> {
+  return runNotionPeopleSync({
+    db: requireDatabase(env), notion: notionService(notionDeps(env), coreNotionCaller), now: Date.now, steps: env.schedulerPass?.steps === true,
+    fits: (cost) => passAllows(env, cost), log: (entry) => console.error(JSON.stringify(entry)),
+  });
+}
 export const registeredCoreSchedulerJobs: readonly SchedulerJob<Env>[] = Object.freeze([
   Object.freeze({ id: "core.housekeeping", interval: 300_000, internal: true, run: runSchedulerHousekeeping }),
   Object.freeze({ id: "core.discord-commands", interval: 300_000, run: autoReconcileDiscordCommands }),
+  Object.freeze({ id: notionPeopleJobId, interval: 300_000, run: runNotionPeople }),
 ]);
 export const registeredPlatformSchedulerJobs = Object.freeze([...registeredCoreSchedulerJobs, ...registeredModuleSchedulerJobs]);
 // Core's jobs check the budget before each item, so they start with a small reserve. A plugin's job cannot see the
@@ -132,6 +148,8 @@ export function schedulerPokesFor(pathname: string): readonly string[] {
   if (/^\/labels(\/|$)/.test(pathname) || pathname.startsWith("/admin/integrations/discord/label-roles")) return schedulerJobsFor.labels;
   if (pathname === "/admin/integrations/discord/anomaly-reports" || pathname === "/discord/missing") return schedulerJobsFor.notices;
   if (pathname === "/admin/integrations/discord/channel-manager" || pathname === "/discord/kiosk-status") return schedulerJobsFor.channel;
+  // Sync people now, turning people matching on, and verifying its databases all leave a sync due.
+  if (pathname.startsWith("/admin/integrations/notion/people/")) return [notionPeopleJobId];
   const owner = bundledModuleRegistry.routeOwner(pathname)?.module;
   return owner && owner.id !== "attendance" ? moduleSchedulerJobIds(owner.id) : [];
 }

@@ -920,7 +920,7 @@ test("module status follows the unsaved switch instead of the saved state", asyn
 test("scheduler job disclosures retain complete timestamps and provider-delivery distinction", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 }); await useSettingsContext(page);
   await page.addInitScript(() => localStorage.setItem("lancerlogin-debug-mode", "true"));
-  const jobs = Object.fromEntries(["core.housekeeping", "core.discord-commands", "attendance.google-calendar", "attendance.discord-calendar", "attendance.discord-channel", "attendance.discord-notices", "attendance.discord-anomalies", "attendance.discord-label-roles", "hour-tracking.publication"].map(id => [id, { next: 1_797_600_000_000, last: 1_797_599_000_000, outcome: "ok" }]));
+  const jobs = Object.fromEntries(["core.housekeeping", "core.discord-commands", "core.notion-people", "attendance.google-calendar", "attendance.discord-calendar", "attendance.discord-channel", "attendance.discord-notices", "attendance.discord-anomalies", "attendance.discord-label-roles", "hour-tracking.publication"].map(id => [id, { next: 1_797_600_000_000, last: 1_797_599_000_000, outcome: "ok" }]));
   await page.route("**/admin/scheduler", route => route.fulfill({ json: { enabled: true, jobs } }));
   await page.goto("/settings/background-scheduler");
   await expect(page.getByText("Last loaded scheduler state:")).toContainText("Running");

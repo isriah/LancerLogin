@@ -1,7 +1,8 @@
 import { calendarCatchUp, calendarRemovalDisconnectStatements, calendarRemovalStatusSql, discordCalendarConnect, discordCalendarLeave, discordCalendarServerForget, discordCalendarServerRecord, discordCredentialsStill, type CalendarProvider } from "../calendar-queue.ts";
 import { decryptIntegration } from "../integration-crypto.ts";
 import { clearFirstCache, firstDataService, firstIntegrationStatus, removeFirstCredential, saveFirstCredential } from "../first-data.ts";
-import { notionCommentName, notionIntegrationStatus, removeNotionBinding, removeNotionConnection, saveNotionConnection, setNotionBinding, setNotionCommentName } from "../module-notion.ts";
+import { notionCommentName, notionIntegrationStatus, notionService, removeNotionBinding, removeNotionConnection, saveNotionConnection, setNotionBinding, setNotionCommentName } from "../module-notion.ts";
+import { coreNotionCaller, coreNotionModule, notionPeopleStatus, requestNotionPeopleSync, saveNotionPeopleSettings, saveNotionPeopleView, verifyNotionPeople } from "../notion-people.ts";
 import { type D1Database, type D1Result } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
 import { bundledModuleRegistry } from "../../../../packages/shared/src/module-platform.ts";
@@ -61,14 +62,19 @@ export async function firstIntegration(request: Request, env: Env, url: URL): Pr
   return response(await firstIntegrationStatus(deps));
 }
 /**
+ * Who may have Notion databases chosen for them on Settings > Integrations > Notion: Core itself, for people matching
+ * (notion-people.ts), and every module in this build. Core is not a module; it is listed here and nowhere else.
+ */
+const notionCallers = () => [coreNotionModule, ...bundledModuleRegistry.modules];
+/**
  * Settings > Integrations > Notion (module-notion.ts): status, save or check the token, turn the connection on or off,
- * remove it, and choose or clear the database for a binding a module declared. Admin only, changes from the dashboard
- * origin only, each audited. The token never returns.
+ * remove it, and choose or clear the database for a binding a module, or Core's people matching, declared. Admin only,
+ * changes from the dashboard origin only, each audited. The token never returns.
  */
 export async function notionIntegration(request: Request, env: Env, url: URL): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const deps = notionDeps(env);
   if (request.method !== "GET" && request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Notion changes require the dashboard origin");
-  const modules = bundledModuleRegistry.modules;
+  const modules = notionCallers();
   const binding = /^\/admin\/integrations\/notion\/bindings\/([a-z0-9-]{1,64})\/([a-z0-9-]{1,40})$/.exec(url.pathname);
   if (url.pathname !== "/admin/integrations/notion" && !binding) throw new HttpError(404, "Not found");
   if (binding) {
@@ -84,6 +90,39 @@ export async function notionIntegration(request: Request, env: Env, url: URL): P
   if (request.method === "PUT") { const change = await saveNotionConnection(deps, await parseJson(request, 4096)); await writeAudit(deps.db, principal, change === "saved" ? "integration.saved" : `integration.notion_${change}`, "integration", "notion"); }
   if (request.method === "DELETE") { await removeNotionConnection(deps); await writeAudit(deps.db, principal, "integration.removed", "integration", "notion"); }
   return response(await notionIntegrationStatus(deps, modules));
+}
+/**
+ * Settings > Integrations > Notion > People matching (notion-people.ts): which roster member is which Notion account.
+ * Admin only, changes from the dashboard origin only, each audited. Every route answers with the panel's status:
+ * settings, counts, and where the sync is. Counts and codes only; no member's name.
+ * - GET  /admin/integrations/notion/people            status
+ * - PUT  /admin/integrations/notion/people/settings   { revision, enabled?, dryRun?, syncHour? }; a stale revision answers 409
+ * - POST /admin/integrations/notion/people/verify     {}; checks the chosen databases' layout (at most two Notion requests)
+ * - PUT  /admin/integrations/notion/people/view       { url }; the "Needs a Notion account" view link, or null
+ * - POST /admin/integrations/notion/people/sync       {}; Sync people now; the status then shows it queued
+ * D1 queries per request, after the session check: 2 for status; a change adds its own writes and the audit row.
+ */
+export async function notionPeopleIntegration(request: Request, env: Env, url: URL): Promise<Response> {
+  const principal = await requireRole(request, env, ["admin"]);
+  if (request.method !== "GET" && request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Notion changes require the dashboard origin");
+  const db = requireDatabase(env); const deps = { db, notion: notionService(notionDeps(env), coreNotionCaller), now: Date.now };
+  const action = url.pathname.slice("/admin/integrations/notion/people".length); const target = "notion:people";
+  const status = async () => response(await notionPeopleStatus(deps), 200, { "cache-control": "no-store" });
+  if (action === "" && request.method === "GET") return status();
+  if (action === "/settings" && request.method === "PUT") {
+    const changes = await saveNotionPeopleSettings(deps, await parseJson(request, 1024));
+    for (const change of changes) await writeAudit(db, principal, `integration.notion_people_${change}`, "integration", target);
+  } else if (action === "/verify" && request.method === "POST") {
+    await verifyNotionPeople(deps, await parseJson(request, 1024));
+    await writeAudit(db, principal, "integration.notion_people_verified", "integration", target);
+  } else if (action === "/view" && request.method === "PUT") {
+    const change = await saveNotionPeopleView(deps, await parseJson(request, 4096));
+    await writeAudit(db, principal, `integration.notion_people_view_${change}`, "integration", target);
+  } else if (action === "/sync" && request.method === "POST") {
+    const queued = await requestNotionPeopleSync(deps, await parseJson(request, 1024));
+    await writeAudit(db, principal, "integration.notion_people_sync_requested", "integration", target, { queued });
+  } else throw new HttpError(404, "Not found");
+  return status();
 }
 export async function discordChannelManagerSettings(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);

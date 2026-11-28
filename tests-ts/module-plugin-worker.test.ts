@@ -137,9 +137,16 @@ test("a composed plugin is migrated, registered, enabled, served, scheduled, bac
     ('day-optional','primary','Test optional meeting','${today}T00:00:02.000Z','${today}T23:59:00.000Z',0,0,'admin','2026-01-01'),
     ('day-test','primary','Test setup meeting','${today}T00:00:03.000Z','${today}T23:59:00.000Z',1,1,'admin','2026-01-01');
     INSERT INTO attendance_events(id,installation_id,member_id,meeting_id,source,occurred_at,action) VALUES ('day-event','primary','member','day-required','kiosk','${today}T00:00:05.000Z','check_in')`);
+  // It also reads Core's people matching (SDK 1.10.0): a verified People database with one matched row and one row whose
+  // member ID nobody on the roster has. People matching itself is off, so Core's own sync job does nothing here.
+  db.raw.exec(`INSERT INTO notion_bindings(installation_id,module_id,binding_id,database_id,data_source_id,name,updated_at) VALUES ('primary','core','people','dddddddd-dddd-dddd-dddd-dddddddddd09','55555555-5555-5555-5555-555555555509','Test People','2026-11-27T00:00:00.000Z');
+    INSERT INTO notion_people_settings(installation_id,schema_json,verified_ms,updated_at) VALUES ('primary','{"people":{"dataSourceId":"55555555-5555-5555-5555-555555555509"}}',1,'2026-11-27T00:00:00.000Z');
+    INSERT INTO notion_people(installation_id,page_id,external_id,member_id,name,active,account_count,notion_user_id,match_state,scan_generation,seen_ms) VALUES
+      ('primary','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaa01','001','member','Synthetic Member',1,1,'cccccccc-cccc-cccc-cccc-cccccccccc01','matched',1,1),
+      ('primary','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaa02','999',NULL,'Synthetic Visitor',1,1,'cccccccc-cccc-cccc-cccc-cccccccccc02','unmatched',1,1)`);
   await worker.scheduled({ cron: "*/5 * * * *" } as never, env as never);
   assert.deepEqual(db.rows("SELECT id, digest_count FROM example_items ORDER BY id"), [{ id: "first", digest_count: 1 }, { id: "second", digest_count: 1 }]);
-  assert.deepEqual(db.rows("SELECT item_id, note FROM example_requests WHERE id='attendance-day'"), [{ item_id: "first", note: `${today}: 1 meetings, 1 present, 1 expected, 1 on the roster` }]);
+  assert.deepEqual(db.rows("SELECT item_id, note FROM example_requests WHERE id='attendance-day'"), [{ item_id: "first", note: `${today}: 1 meetings, 1 present, 1 expected, 1 on the roster, 1 matched Notion accounts` }]);
 
   // Backups carry the plugin's portable rows in its own section with its pinned source.
   const backup = await call("/admin/data/backup?scope=installation");
@@ -162,7 +169,7 @@ test("a composed plugin is migrated, registered, enabled, served, scheduled, bac
   for (let pass = 0; pass < 10 && db.count("SELECT COUNT(*) AS n FROM platform_modules WHERE module_id='example' AND phase='deleted'") === 0; pass += 1) await runModuleCleanup(db as never);
   assert.equal(db.count("SELECT COUNT(*) AS n FROM example_items") + db.count("SELECT COUNT(*) AS n FROM example_requests"), 0);
   assert.equal(db.count("SELECT COUNT(*) AS n FROM platform_modules WHERE module_id='example' AND phase='deleted'"), 1);
-  assert.deepEqual(db.rows("SELECT module_id, binding_id FROM notion_bindings"), [{ module_id: "attendance", binding_id: "other" }], "deleting a module's data removes its Notion database choices only");
+  assert.deepEqual(db.rows("SELECT module_id, binding_id FROM notion_bindings ORDER BY module_id"), [{ module_id: "attendance", binding_id: "other" }, { module_id: "core", binding_id: "people" }], "deleting a module's data removes its Notion database choices only: another module's and Core's own stay");
   assert.deepEqual(db.rows("SELECT module_id FROM notion_comment_names"), [{ module_id: "attendance" }], "and its comment name only");
   assert.equal(db.count("SELECT COUNT(*) AS n FROM members"), 1);
 });

@@ -1,4 +1,4 @@
-/* Settings > Integrations > Notion: the shared Notion connection card, what its token allows and each module's databases.
+/* Settings > Integrations > Notion: the shared Notion connection card, what its token allows and which modules use it.
    The binding control is also placed on plugin setup pages by NotionBindingField. */
 .notion-integration { display: grid; align-content: start; }
 .notion-integration-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); padding: 1rem; }
@@ -16,7 +16,12 @@
 .notion-capability-label { min-width: 0; overflow-wrap: anywhere; }
 .notion-bindings { gap: var(--space-4); }
 .notion-bindings li { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-3); border: 1px solid var(--ui-border); border-radius: var(--radius-card); background: var(--ui-surface-subtle); }
-.notion-binding-module { margin: 0; color: var(--ui-text-muted); font-size: var(--text-caption); font-weight: 800; }
+.notion-usage { display: grid; margin: 0; padding: 0; list-style: none; }
+.notion-usage li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-width: 0; padding: var(--space-3) 0; border-bottom: 1px solid var(--ui-border); }
+.notion-usage li:last-child { border-bottom: 0; padding-bottom: 0; }
+.notion-usage-text { display: grid; gap: var(--space-1); min-width: 0; }
+.notion-usage-module { margin: 0; color: var(--ui-text); font-weight: 500; }
+.notion-usage-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
 .notion-binding { display: grid; gap: var(--space-3); min-width: 0; }
 .notion-binding-optional { color: var(--ui-text-muted); font-weight: 400; }
 .notion-binding-current { overflow-wrap: anywhere; }
@@ -27,3 +32,8 @@
 .notion-integration p.ui-status:not([data-tone]),.notion-binding-card p.ui-status:not([data-tone]) { border-color: var(--ui-border); color: var(--ui-text-muted); }
 .notion-integration .status-pill,.notion-binding .status-pill { border: 1px solid currentColor; }
 .notion-capabilities .status-pill { min-width: 9.5rem; justify-content: center; }
+/* People matching: the settings form, the counts and the sync's progress, inside the Notion card. */
+.notion-people-form,.notion-people-overview { display: grid; gap: var(--space-3); min-width: 0; }
+.notion-people-form > label { display: grid; gap: var(--space-1); min-width: 0; margin: 0; }
+.notion-people-form > label.integration-toggle,.notion-people-form > label.notion-people-choice { display: flex; align-items: center; gap: var(--space-2); }
+.notion-people-overview .notion-capabilities strong { font-variant-numeric: tabular-nums; }

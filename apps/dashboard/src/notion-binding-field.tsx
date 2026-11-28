@@ -2,9 +2,9 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { api } from "./dashboard-api";
 import "./notion-integration-settings.css";
 
-// One Notion database a module declared in its manifest (`notion.bindings`), chosen by an Admin. Core's Notion card in
-// Settings > Integrations lists every binding with NotionBindingControl; a plugin's Admin-only setup or settings page
-// places NotionBindingField (module SDK 1.8.0) for one of its own. Core stores the choice and checks the database with its
+// One Notion database a module declared in its manifest (`notion.bindings`), chosen by an Admin. A plugin's Admin-only
+// setup or settings page places NotionBindingField (module SDK 1.8.0) for each of its own: that page is the only place its
+// databases are chosen. Core's People matching uses NotionBindingControl for Core's two. Core stores the choice and checks the database with its
 // own connection, so the token never reaches a plugin page.
 
 export type NotionCapabilityState = "ok" | "refused" | "unknown";

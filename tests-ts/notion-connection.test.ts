@@ -206,6 +206,21 @@ test("an undeclared operation, an undeclared binding and an unbound binding are 
   assert.equal(service.errorCode(new Error("other")), undefined); assert.equal(service.uncertain(new HttpError(400, "other")), false);
 });
 
+test("a sorted query's long cursor is passed back to Notion unchanged", async () => {
+  // Notion's cursor for a sorted query carries a session, a fingerprint and the last page ID: 214 characters observed.
+  const longCursor = `s:qcb1.${"A".repeat(170)}:${page(9)}`;
+  assert.ok(longCursor.length > 200);
+  const fixture = setup((call) => call.path === `/data_sources/${ordersSource}/query` ? { status: 200, body: { results: [], has_more: true, next_cursor: longCursor } } : undefined);
+  await fixture.connect(); fixture.bind("part-requests", "orders");
+  const service = fixture.service();
+  const first = await service.query("orders", { sorts: [{ timestamp: "created_time", direction: "ascending" }] });
+  assert.equal(first.nextCursor, longCursor);
+  await service.query("orders", { sorts: [{ timestamp: "created_time", direction: "ascending" }], cursor: first.nextCursor });
+  assert.equal((fixture.notion.calls.at(-1)!.body as { start_cursor?: string }).start_cursor, longCursor);
+  // Still bounded, so a module cannot send an arbitrarily large value.
+  await assert.rejects(service.query("orders", { cursor: "x".repeat(2001) }), (error: unknown) => error instanceof HttpError && error.status === 400);
+});
+
 test("queries and creates use the binding's database; the service never takes a path, parent or database from the module", async () => {
   const fixture = setup((call) => {
     if (call.path === `/data_sources/${ordersSource}/query`) return { status: 200, body: { results: [pageIn(page(1), ordersSource)], has_more: true, next_cursor: "cursor-2" } };

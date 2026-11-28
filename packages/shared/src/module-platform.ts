@@ -231,6 +231,8 @@ export type ModulePlatformSnapshot = {
 };
 
 const moduleIdPattern = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+/** Module IDs Core keeps for itself: `core` names Core's own rows in tables keyed by module, such as its Notion databases. */
+export const reservedModuleIds: readonly string[] = Object.freeze(["core"]);
 const capabilityPattern = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/;
 const tablePrefixPattern = /^[a-z][a-z0-9_]*_$/;
 const interfaceIdPattern = /^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -298,7 +300,7 @@ export function createModuleRegistry(input: readonly ModuleDefinition[]) {
   };
   for (const dataset of coreReportDatasets) registerDatasetDefinition(dataset);
   for (const module of modules) {
-    if (!moduleIdPattern.test(module.id) || ids.has(module.id) || !module.label || !module.description || !Number.isSafeInteger(module.contractVersion) || module.contractVersion < 1 || !Number.isSafeInteger(module.setup.version) || module.setup.version < 1) throw new Error("Invalid module definition");
+    if (!moduleIdPattern.test(module.id) || reservedModuleIds.includes(module.id) || ids.has(module.id) || !module.label || !module.description || !Number.isSafeInteger(module.contractVersion) || module.contractVersion < 1 || !Number.isSafeInteger(module.setup.version) || module.setup.version < 1) throw new Error("Invalid module definition");
     ids.add(module.id);
     if (new Set(module.dependencies).size !== module.dependencies.length || new Set(module.capabilities.map((capability) => capability.id)).size !== module.capabilities.length || new Set(module.setup.steps.map((step) => step.id)).size !== module.setup.steps.length || new Set(module.jobs.map((job) => job.id)).size !== module.jobs.length) throw new Error("Duplicate module declaration");
     if (!Number.isSafeInteger(module.backup.version) || module.backup.version < 1 || !module.lifecycle.cleanupTargets.length || new Set(module.lifecycle.cleanupTargets).size !== module.lifecycle.cleanupTargets.length) throw new Error("Invalid module persistence declaration");

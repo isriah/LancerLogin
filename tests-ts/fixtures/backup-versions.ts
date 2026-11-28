@@ -38,6 +38,13 @@ export function omitContestResubmissionFields(backup: any) {
   const extracted = extractedModuleOwnership(backup.scope, backup.schemaVersion);
   if (backup.ownership?.modules) for (const module of extracted) if (!backup.ownership.modules.some((item: { id: string }) => item.id === module.id)) backup.ownership.modules.push(module);
   if (backup.tables) for (const table of extractedModuleTables(backup.scope, backup.schemaVersion)) backup.tables[table] ??= [];
+  // People matching's settings travel in entire-installation backups from schema 55 (migration 0110), with Core's own
+  // Notion databases, which older backups never held.
+  if (backup.schemaVersion < 55) {
+    if (backup.tables) delete backup.tables.notion_people_settings;
+    if (Array.isArray(backup.tables?.notion_bindings)) backup.tables.notion_bindings = backup.tables.notion_bindings.filter((row: { module_id?: string }) => row.module_id !== "core");
+    if (Array.isArray(backup.ownership?.core?.tables)) backup.ownership.core.tables = backup.ownership.core.tables.filter((table: string) => table !== "notion_people_settings");
+  }
   // The name Notion shows on each module's comments travels in entire-installation backups from schema 54 (migration 0109).
   if (backup.schemaVersion < 54) {
     if (backup.tables) delete backup.tables.notion_comment_names;

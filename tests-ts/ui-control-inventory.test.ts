@@ -27,6 +27,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "info-tip.tsx": { button: 1 },
   "first-integration-settings.tsx": { button: 4, input: 3, select: 1 },
   "notion-binding-field.tsx": { button: 2, input: 1, select: 1 },
+  "notion-columns-control.tsx": { button: 9, input: 2, select: 3, summary: 1 },
   "notion-comment-name-field.tsx": { button: 1, input: 1 },
   "notion-integration-settings.tsx": { button: 3, input: 2 },
   "notion-people-settings.tsx": { button: 4, input: 4 },
@@ -53,7 +54,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "member-label-controls.tsx": { button: 6, input: 2, textarea: 1 },
   "module-access-grants.tsx": { button: 5 },
   "module-controls.tsx": { button: 5, input: 1 },
-  "plugin-management.tsx": { button: 12, input: 5, select: 1, summary: 1 },
+  "plugin-management.tsx": { button: 12, input: 5, select: 1, summary: 2 },
   "module-setup-workspace.tsx": { button: 11, input: 8 },
   "pair-kiosk-dialog.tsx": { button: 6, input: 5 },
   "pin-request-indicator.tsx": { button: 2 },
@@ -74,7 +75,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "updates-page.tsx": { button: 1 },
   "user-settings.tsx": { button: 8, input: 7, select: 4, summary: 1 },
   "web-kiosk-pairing.tsx": { button: 1, input: 1 },
-  "web-update-card.tsx": { button: 5, input: 1, summary: 2 },
+  "web-update-card.tsx": { button: 8, summary: 2 },
   "web-update-setup.tsx": { button: 7, summary: 1 },
 };
 

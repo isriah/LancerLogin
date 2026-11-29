@@ -387,3 +387,60 @@ test("every refresh failure code has a plain explanation; an unexplained failure
   assert.match(refreshFailureText({ ...run, code: null, reason: "unreadable", failedStep: "npm ci" }), /at the step "npm ci"\. To see the reason here, add Checks: Read-only/);
   for (const code of refreshFailureCodes) assert.doesNotMatch(refreshFailureText({ ...run, code, reason: "coded" }), /—/);
 });
+
+test("the update card reloads by itself once per verified request, and only when it can remember that across the reload", async () => {
+  const { autoReloadKey, claimAutoReload } = await import("../apps/dashboard/src/web-update.ts");
+  const stored = new Map<string, string>(); const memory = { read: (key: string) => stored.get(key) ?? null, write: (key: string, value: string) => { stored.set(key, value); } };
+  assert.equal(claimAutoReload("request-a", memory), true); assert.equal(stored.get(autoReloadKey), "request-a");
+  // The same request never reloads the tab again, however often the card asks.
+  assert.equal(claimAutoReload("request-a", memory), false); assert.equal(claimAutoReload("request-a", memory), false);
+  // A later verified request reloads once too.
+  assert.equal(claimAutoReload("request-b", memory), true); assert.equal(claimAutoReload("request-b", memory), false);
+  // Blocked storage cannot remember the reload, so the card keeps its Reload updated dashboard button instead of looping.
+  const blocked = { read: () => null, write: () => { /* Storage is unavailable. */ } };
+  assert.equal(claimAutoReload("request-c", blocked), false); assert.equal(claimAutoReload("", memory), false);
+});
+
+test("a parent's start signal starts the update card once, waits only for the first status read and is otherwise dropped", async () => {
+  const { startSignalAction } = await import("../apps/dashboard/src/web-update.ts");
+  // The value the card mounts with, and any value not above the last handled one, does nothing.
+  assert.equal(startSignalAction(undefined, 0, true, false), "ignore");
+  assert.equal(startSignalAction(2, 2, true, false), "ignore");
+  assert.equal(startSignalAction(1, 2, true, false), "ignore");
+  assert.equal(startSignalAction(3, 2, true, false), "start");
+  // The card's first status read has not answered: start once it has and the button is enabled.
+  assert.equal(startSignalAction(3, 2, false, true), "wait");
+  assert.equal(startSignalAction(3, 2, true, false), "start");
+  // The card simulates its signal handling: a dropped signal is handled, so it never starts the flow later.
+  const run = (steps: Array<{ startable: boolean; loading?: boolean }>, signal = 3) => {
+    let handled = 2; const actions: string[] = [];
+    for (const step of steps) { const action = startSignalAction(signal, handled, step.startable, step.loading ?? false); actions.push(action); if (action === "start" || action === "drop") handled = signal; }
+    return actions;
+  };
+  // A signal while the card is Ready to update, then Cancel returns it to its first step: it must not restart.
+  assert.deepEqual(run([{ startable: false }, { startable: true }]), ["drop", "ignore"]);
+  // A signal while Ready, then the prepared request expires and the first button comes back: it must not prepare.
+  assert.deepEqual(run([{ startable: false }, { startable: false }, { startable: true }]), ["drop", "ignore", "ignore"]);
+  // A signal while an error (or another request, or a backup in progress) blocks the button is dropped, not kept.
+  assert.deepEqual(run([{ startable: false }, { startable: true }]), ["drop", "ignore"]);
+  // A signal during the first status read waits only for that read.
+  assert.deepEqual(run([{ startable: false, loading: true }, { startable: true }]), ["wait", "start"]);
+  assert.deepEqual(run([{ startable: false, loading: true }, { startable: false }, { startable: true }]), ["wait", "drop", "ignore"]);
+});
+
+test("the update card never reloads by itself while a dialog is open or a field has focus", async () => {
+  const { autoReloadAllowed } = await import("../apps/dashboard/src/web-update.ts");
+  const view = (active: { tagName: string; isContentEditable?: boolean } | null, dialog = false) => ({ activeElement: active as Element | null, querySelector: () => (dialog ? {} as Element : null) });
+  assert.equal(autoReloadAllowed(view(null)), true);
+  assert.equal(autoReloadAllowed(view({ tagName: "BODY" })), true);
+  assert.equal(autoReloadAllowed(view({ tagName: "BUTTON" })), true);
+  for (const tagName of ["INPUT", "TEXTAREA", "SELECT"]) assert.equal(autoReloadAllowed(view({ tagName })), false, tagName);
+  assert.equal(autoReloadAllowed(view({ tagName: "DIV", isContentEditable: true })), false);
+  assert.equal(autoReloadAllowed(view({ tagName: "BODY" }, true)), false, "an open dialog");
+});
+
+test("a prepared update's status says nothing changes until its backup is saved and confirmed", () => {
+  const request = { state: "prepared", targetTag: "v1.0.0", maintenance: false, errorCode: null, mode: "release" } as WebUpdateRequest;
+  assert.equal(webUpdateStatus(request), "Update to v1.0.0. Update prepared. Nothing changes until you confirm that you saved its backup.");
+  assert.match(webUpdateStatus({ ...request, mode: "modules" }), /^Module changes for v1\.0\.0\. Update prepared\./);
+});

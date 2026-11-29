@@ -205,7 +205,7 @@ export function webUpdateError(code?: string | null, fallback = "The web update 
 }
 export function webUpdateStatus(request: WebUpdateRequest) {
   const statuses: Record<WebUpdateRequest["state"], string> = {
-    prepared: "Update prepared. Download the backup, then confirm that you saved the file.",
+    prepared: "Update prepared. Nothing changes until you confirm that you saved its backup.",
     dispatching: "Submitting this update to GitHub. Dispatch alone does not confirm installation.",
     queued: "Update queued in GitHub. Waiting for the workflow to start.",
     awaiting_approval: "Waiting for production approval in GitHub. An authorized reviewer must approve the run there.",
@@ -218,6 +218,40 @@ export function webUpdateStatus(request: WebUpdateRequest) {
   };
   const subject = request.mode === "modules" ? `Module changes for ${request.targetTag}` : `Update to ${request.targetTag}`;
   return `${subject}. ${statuses[request.state]}${request.errorCode ? ` ${webUpdateError(request.errorCode)}` : ""}${request.maintenance ? " Installation writes are paused; kiosk scans remain queued for replay." : ""}`;
+}
+/** sessionStorage key naming the request whose verified update last reloaded this tab by itself. */
+export const autoReloadKey = "lancerlogin-web-update-auto-reload";
+export type ReloadMemory = { read: (key: string) => string | null; write: (key: string, value: string) => void };
+/**
+ * Whether this tab may reload by itself for a verified request: once per request, and only when the claim can be read
+ * back, so a tab whose storage is blocked keeps the Reload updated dashboard button instead of reloading in a loop.
+ */
+export function claimAutoReload(requestId: string, memory: ReloadMemory): boolean {
+  if (!requestId || memory.read(autoReloadKey) === requestId) return false;
+  memory.write(autoReloadKey, requestId);
+  return memory.read(autoReloadKey) === requestId;
+}
+/**
+ * What a parent's start signal asks of the update card. A signal above the last handled one starts the flow when the card
+ * can start right now (idle and its button enabled). The only wait is the card's first status read (`loading`); once
+ * that has answered or failed, a signal the card cannot act on at once (backing up, ready to update, an error, nothing
+ * available, another request active) is dropped, so it can never start the flow later by surprise. The parent sends a
+ * signal only after it has loaded what the card needs, such as its committed pending changes.
+ */
+export function startSignalAction(signal: number | undefined, handled: number, startable: boolean, loading: boolean): "ignore" | "wait" | "start" | "drop" {
+  if (signal === undefined || signal <= handled) return "ignore";
+  if (startable) return "start";
+  return loading ? "wait" : "drop";
+}
+/**
+ * Whether the card may reload the tab by itself now. Never while a dialog is open or the Admin is typing in a field, so
+ * an automatic reload cannot discard input; the card then keeps its Reload updated dashboard button instead.
+ */
+export function autoReloadAllowed(view: { activeElement: Element | null; querySelector: (selector: string) => Element | null }): boolean {
+  if (view.querySelector("[role='dialog'], [role='alertdialog'], dialog[open]")) return false;
+  const active = view.activeElement as (Element & { isContentEditable?: boolean }) | null;
+  if (!active) return true;
+  return !["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) && !active.isContentEditable;
 }
 /** A module-changes request keeps the release version, so a tab loaded before it finished needs a reload to use it. */
 export function canReloadPluginChanges(request: WebUpdateRequest | undefined, loadedAt: number) {

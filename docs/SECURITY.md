@@ -63,7 +63,7 @@ An audited mappings-only reset atomically removes cloud authority and live ciphe
 
 ## Plugins
 
-A plugin is fully trusted code with the same access as LancerLogin itself: it runs in the installation's Worker and dashboard and its build runs in the deployment workflow. Plugin changes from the dashboard need an Admin, fresh authentication, a trust confirmation and an audited commit, and they deploy only through the backup-first update flow. Cross-module access without a signed-in user requires an explicit Admin grant. See [module plugins](MODULE-PLUGINS.md#trust).
+A plugin is fully trusted code with the same access as LancerLogin itself: it runs in the installation's Worker and dashboard and its build runs in the deployment workflow. Plugin changes from the dashboard need a signed-in Admin on the dashboard origin and an audited commit of exactly the reviewed change, and they deploy only through the backup-first update flow, which the Admin confirms. Adding a plugin, or pointing one at another source, also needs the Admin's trust confirmation; an update from the source already selected does not. Since 2026-11-28 the dashboard no longer asks for the Admin's password again before a module change, so anyone with an Admin's signed-in session can add a plugin: protect Admin accounts and sign out on shared computers. Module access grants still need a sign-in or password confirmation within ten minutes. Cross-module access without a signed-in user requires an explicit Admin grant. See [module plugins](MODULE-PLUGINS.md#trust).
 
 ## Updates and recovery
 

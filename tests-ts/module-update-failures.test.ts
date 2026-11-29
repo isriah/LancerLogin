@@ -78,7 +78,7 @@ test("a refused upgrade is recorded with its plain-English message and cleared o
   assert.deepEqual(failureRows(db), [{ module_id: "attendance", code: "module_migration_upgrade_path_required", first_failed_at: "2026-11-01T11:00:00.000Z", last_tried_at: "2026-11-01T11:01:00.000Z" }]);
 
   // Settings > Modules reads it through the existing Admin plugin state.
-  const state = await pluginManagementState({ DB: db } as never, { installed: {}, principal: { userId: "admin", role: "admin", expiresAt: 0 } as never, passwordAvailable: true, googleAvailable: false });
+  const state = await pluginManagementState({ DB: db } as never, { installed: {} });
   assert.deepEqual(state.updateFailures.map((failure) => [failure.moduleId, failure.code, failure.lastTriedAt]), [["attendance", "module_migration_upgrade_path_required", "2026-11-01T11:01:00.000Z"]]);
 
   // Installing the missing release reconciles the module and clears the record.

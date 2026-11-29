@@ -193,8 +193,13 @@ test("operations guide matches the current navigation and recovery paths", async
 
 test("update guide gives one dashboard procedure and separate kiosk and plugin steps", async () => {
   const updates = await read("updates.html");
-  assert.equal(updates.match(/Back up and update to v&lt;version&gt;/g)?.length, 1, "the web-update procedure should appear once");
-  assert.match(updates, /Reload updated dashboard/);
+  assert.equal(updates.match(/Update to &lt;version&gt;/g)?.length, 1, "the web-update procedure should appear once");
+  // One button backs up first; pressing the confirmation starts the update, and the dashboard reloads by itself.
+  assert.match(updates, /<strong>I saved the backup: start update<\/strong> once/);
+  assert.match(updates, /<strong>Download again<\/strong>/);
+  assert.match(updates, /<strong>Cancel<\/strong> stops before anything changes/);
+  assert.match(updates, /the dashboard reloads by itself\. If it does not, choose <strong>Reload updated dashboard<\/strong>/);
+  assert.doesNotMatch(updates, /Back up and update to|Download entire-installation backup|I saved this update’s entire-installation backup|Start update to/, "the removed update buttons are not named");
   // The redesigned Settings > Updates page: a Track menu in the header, a Setup card with one row per token, and the
   // workflow checks under Diagnostics and manual recovery. The removed controls are not named.
   assert.match(updates, /<strong>Track<\/strong> menu beside <strong>Check for updates<\/strong>/);
@@ -224,10 +229,29 @@ test("update guide gives one dashboard procedure and separate kiosk and plugin s
   assert.match(updates, /switches back to the previous release/);
   assert.match(updates, /id="plugins"/);
   assert.match(updates, /LANCERLOGIN_MODULE_SELECTION_TOKEN/);
+  // Module changes (2026-11-28): one button updates or adds and starts the backup-first update, with no password; Add
+  // asks only for the repository URL and keeps the trust acknowledgement; an added module turns on by itself.
+  const plugins = updates.slice(updates.indexOf('id="plugins"'), updates.indexOf('id="from-v1"'));
+  assert.match(plugins, /No password is asked\./);
+  assert.match(plugins, /<strong>Add module<\/strong> asks only for the repository URL/);
+  assert.match(plugins, /<strong>I trust this source and reviewed this exact commit\.<\/strong>/);
+  assert.match(plugins, /turned on by itself once its update is verified/);
+  assert.match(plugins, /<strong>Update all<\/strong> updates them all with one backup and one confirmation/);
+  assert.match(plugins, /<strong>Pending changes<\/strong> appears only when a committed change was not installed/);
+  assert.doesNotMatch(plugins, /Review change|Commit change|Confirm identity|Module ID|marks it <strong>Not deployed<\/strong>/);
+  const modulePlugins = await readFile("docs/MODULE-PLUGINS.md", "utf8");
+  assert.match(modulePlugins, /Since 2026-11-28 a module change asks for no password/);
+  assert.match(modulePlugins, /\*\*Add module\*\* asks only for the `https:\/\/host\/owner\/repository\.git` URL/);
+  assert.match(modulePlugins, /never from the request/);
+  assert.doesNotMatch(modulePlugins, /fresh authentication|\*\*Review change\*\*|\*\*Commit change\*\*/);
+  const security = await readFile("docs/SECURITY.md", "utf8");
+  assert.match(security, /no longer asks for the Admin's password again before a module change/);
+  assert.doesNotMatch(security, /Plugin changes from the dashboard need an Admin, fresh authentication/);
   assert.doesNotMatch(updates, /EXPIRES_AT/);
   for (const page of pages.filter((name) => name !== "updates.html")) {
     const text = await read(page);
-    assert.doesNotMatch(text, /Back up and update to/, `${page} should link to the update guide instead of repeating it`);
+    assert.doesNotMatch(text, /Update to &lt;version&gt;|I saved the backup: start update/, `${page} should link to the update guide instead of repeating it`);
+    assert.doesNotMatch(text, /Back up and update to|Download entire-installation backup|Start update to/, `${page} should not name the removed update buttons`);
     assert.doesNotMatch(text, /Back up and begin update|Save update track|Updates <span>›<\/span> Update track/, `${page} should not name the removed update controls`);
   }
 });

@@ -32,6 +32,10 @@ export type { FirstDataService, FirstLegacyCredential, FirstLookup, FirstProgram
 // From SDK 1.8.0: Notion through Core's one connection (`services.notion`). Declare databases in the manifest's `notion` field.
 export type { NotionBinding, NotionCapabilities, NotionCapability, NotionCapabilityState, NotionLegacyConnection, NotionQuery, NotionService, NotionServiceStatus, NotionUser } from "../../../apps/api/src/module-notion.ts";
 export type { NotionJson } from "../../../apps/api/src/notion-client.ts";
+// From SDK 1.12.0: declare `columns` on a Notion binding and Core matches them to the chosen database with the Admin, then
+// `services.notion.columns(bindingId)` checks the saved matches; write properties by each match's `propertyId`.
+export type { NotionColumnsCheck, NotionColumnsOptions } from "../../../apps/api/src/module-notion.ts";
+export type { NotionColumnDefinition, NotionColumnMatch, NotionColumnMatches, NotionColumnOption, NotionColumnProblem, NotionColumnProblemCode, NotionColumnType } from "../../../packages/shared/src/notion-columns.ts";
 export type { DiscordModuleInteraction, DiscordModuleInteractionHandler } from "../../../apps/api/src/module-discord.ts";
 export type { ReportProjectionContext, ReportProjectionHandler, ReportRosterMember } from "../../../apps/api/src/module-reporting.ts";
 
@@ -47,6 +51,10 @@ export { activeRosterIdentity, listActiveRosterIdentities, listActiveRosterWithL
 // From SDK 1.7.0: one organization-local day of Attendance, read-only; each returns undefined while Attendance is unavailable.
 export { expectedMembersForDay, meetingsOnLocalDate, presentMembersForDay, type AttendanceDayOptions, type DayExpectation, type DayExpectationReason, type DayMeeting, type DayPresence } from "../../../apps/api/src/attendance-day-projection.ts";
 export { installationTimeZone } from "../../../apps/api/src/core-installation-projection.ts";
+// From SDK 1.11.0: every roster label, including empty ones, and a module's reporting start date (Attendance's with
+// "attendance"). Report datasets can use another module's date with `baselineModule`.
+export { listLabels, type RosterLabel } from "../../../apps/api/src/core-roster-projection.ts";
+export { reportingStartDate } from "../../../apps/api/src/core-installation-projection.ts";
 // From SDK 1.10.0: which roster member is which Notion account, from Core's people matching (Settings > Integrations > Notion).
 // Read-only and local: no Notion request. Returns undefined until an Admin has verified a People database.
 export { listNotionPeopleAccounts, type NotionPersonAccount } from "../../../apps/api/src/core-notion-people-projection.ts";

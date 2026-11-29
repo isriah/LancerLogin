@@ -144,6 +144,8 @@ async function withGitHub(run: (github: GitHub) => Promise<void>, github = new G
 // One clock reading: freshUntil requires the session to span exactly its lifetime, and two readings can differ by a millisecond.
 const signedInAt = Date.now();
 const fresh = { userId: "admin", expiresAt: signedInAt + 8 * 3_600_000, authenticatedAt: signedInAt };
+/** An Admin who signed in long before the change: module changes need no recent sign-in (since 2026-11-28). */
+const signedInEarlier = { userId: "admin", expiresAt: signedInAt + 8 * 3_600_000 - 3 * reauthenticationWindowMs, authenticatedAt: signedInAt - 3 * reauthenticationWindowMs };
 const add = { action: "add", id: "carpool", source: carpoolSource, commit: pluginCommit };
 /** Commit as the dashboard does: with the value the review of this exact change, against this selection, returned. */
 const commitPluginChange: typeof commitReviewedChange = async (env, principal, input, installed) =>
@@ -384,7 +386,7 @@ test("the Settings > Modules status passes the stored selection credential to ve
   clearPluginReleaseCache();
   try {
     await withGitHub(async (github) => {
-      await pluginManagementState(environment(), { installed: { carpool: { source: carpoolSource, commit: "1".repeat(40) } }, principal: fresh, passwordAvailable: true, googleAvailable: false });
+      await pluginManagementState(environment(), { installed: { carpool: { source: carpoolSource, commit: "1".repeat(40) } } });
       const reads = github.calls.filter((call) => /lancerlogin-carpool\/(releases|tags)/.test(call.url));
       assert.equal(reads.length, 2);
       for (const call of reads) assert.equal(call.authorization, `Bearer ${selectionToken}`);
@@ -434,7 +436,7 @@ test("the plugin status carries versions per installed plugin, LancerLogin's pin
   const plugins: InstalledPlugins = { "hour-tracking": { source: outreachSource, commit: pin.commit, official: true }, carpool: { source: carpoolSource, commit: "1".repeat(40), official: false, selected: true } };
   try {
     await withGitHub(async () => {
-      const state = await pluginManagementState(env, { installed: plugins, principal: fresh, passwordAvailable: true, googleAvailable: false });
+      const state = await pluginManagementState(env, { installed: plugins });
       const outreach = state.installed.find((item) => item.id === "hour-tracking")!; const carpool = state.installed.find((item) => item.id === "carpool")!;
       assert.deepEqual({ version: outreach.version, latest: outreach.latest?.tag, updateAvailable: outreach.updateAvailable, releasePinVersion: outreach.releasePinVersion, track: outreach.track }, { version: "v0.2.0", latest: "v0.2.1", updateAvailable: true, releasePinVersion: "v0.2.0", track: "stable" });
       assert.deepEqual({ version: carpool.version, latest: carpool.latest?.tag, updateAvailable: carpool.updateAvailable }, { version: "v1.0.0", latest: "v1.0.1", updateAvailable: true });
@@ -442,7 +444,7 @@ test("the plugin status carries versions per installed plugin, LancerLogin's pin
       assert.deepEqual(state.pending, [{ kind: "upgrade", id: "carpool", source: carpoolSource, commit: "3".repeat(40), installedCommit: "1".repeat(40), version: "v1.0.1", installedVersion: "v1.0.0" }]);
       // GitHub failures leave the status intact and mark the latest version unavailable.
       clearPluginReleaseCache(); github.releases = 503; github.outreach = 503;
-      const degraded = await pluginManagementState(env, { installed: plugins, principal: fresh, passwordAvailable: true, googleAvailable: false });
+      const degraded = await pluginManagementState(env, { installed: plugins });
       assert.equal(degraded.error, null);
       for (const item of degraded.installed) { assert.equal(item.latestUnavailable, true); assert.equal(item.latest, null); assert.equal(item.version, null); }
       assert.deepEqual(degraded.pending.map((change) => [change.version, change.installedVersion]), [[null, null]]);
@@ -450,7 +452,7 @@ test("the plugin status carries versions per installed plugin, LancerLogin's pin
   } finally { clearPluginReleaseCache(); }
 });
 
-test("changing a plugin's release track is a reviewed, re-authenticated, audited plugin change", async () => {
+test("changing a plugin's release track is a reviewed, audited plugin change", async () => {
   const env = environment();
   await withGitHub(async (github) => {
     github.files.set("lancerlogin.modules.json", serializeSelection({ modules: [{ id: "carpool", source: carpoolSource, commit: pluginCommit }] }));
@@ -462,12 +464,13 @@ test("changing a plugin's release track is a reviewed, re-authenticated, audited
     await assert.rejects(reviewPluginChange(env, { ...toNightly, track: "weekly" }, withCarpool), { code: "invalid_request" });
     await assert.rejects(reviewPluginChange(env, { action: "remove", id: "carpool", track: "stable" }, withCarpool), { code: "invalid_request" });
     await assert.rejects(reviewPluginChange(env, { ...toNightly, track: "stable" }, withCarpool), { code: "unchanged" });
-    await assert.rejects(commitPluginChange(env, { ...fresh, authenticatedAt: Date.now() - reauthenticationWindowMs - 1_000 }, { ...toNightly, selectionSha: current(), trustConfirmed: true }, withCarpool), { code: "reauthentication_required" });
-    await assert.rejects(commitPluginChange(env, fresh, { ...toNightly, selectionSha: current() }, withCarpool), { code: "trust_confirmation_required" });
+    assert.equal(review.trustRequired, false, "the source is the one the selection records");
+    await assert.rejects(commitPluginChange(env, fresh, { ...toNightly, selectionSha: current(), trustConfirmed: false }, withCarpool), { code: "invalid_request" });
     github.files.set("lancerlogin.plugin-sources.json", JSON.stringify({ format: 1, allowedSources: ["github.com/trusted"] }));
     await assert.rejects(commitPluginChange(env, fresh, { ...toNightly, selectionSha: current(), trustConfirmed: true }, withCarpool), { code: "source_not_allowed" });
     github.files.delete("lancerlogin.plugin-sources.json");
-    const result = await commitPluginChange(env, fresh, { ...toNightly, selectionSha: current(), trustConfirmed: true }, withCarpool);
+    // A same-source change needs neither the trust acknowledgement nor a recent sign-in.
+    const result = await commitPluginChange(env, signedInEarlier, { ...toNightly, selectionSha: current() }, withCarpool);
     assert.equal(result.committed.track, "nightly");
     assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "carpool", source: carpoolSource, commit: pluginCommit, track: "nightly" }]);
     const put = github.calls.filter((call) => call.method === "PUT").at(-1)!;
@@ -691,8 +694,7 @@ test("a change commits optimistically, is audited, expires prepared updates and 
   await withGitHub(async (github) => {
     env.DB.sqlite.exec("INSERT INTO web_update_requests (id,installation_id,release_tag,release_sha,release_notes,previous_version,state,created_at,expires_at,updated_at) VALUES ('11111111-1111-4111-8111-111111111111','primary','v2.0.0-beta.12','" + releaseSha + "','n','2.0.0-beta.11','prepared','2026-01-01','2999-01-01','2026-01-01')");
     await assert.rejects(commitPluginChange(env, fresh, { ...add, selectionSha: "0".repeat(40) }, installed), { code: "trust_confirmation_required" });
-    await assert.rejects(commitPluginChange(env, { ...fresh, authenticatedAt: Date.now() - reauthenticationWindowMs - 1_000 }, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed), { code: "reauthentication_required" });
-    const result = await commitPluginChange(env, fresh, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed);
+    const result = await commitPluginChange(env, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed);
     const text = github.files.get("lancerlogin.modules.json")!;
     assert.deepEqual(JSON.parse(text), { format: 1, modules: [{ id: "carpool", source: carpoolSource, commit: pluginCommit }] });
     assert.equal(result.committed.selectionSha, blob(text));
@@ -752,7 +754,7 @@ test("changes are refused while a web update is active, and removal while the mo
   });
 });
 
-test("routes require an active Admin, the exact dashboard Origin and fresh re-authentication, and never expose credentials", async () => {
+test("routes require an active Admin and the exact dashboard Origin, need no re-authentication for module changes, and never expose credentials", async () => {
   const env = environment();
   env.DB.sqlite.prepare("UPDATE users SET password_hash = ? WHERE id = 'admin'").run(await storedPassword("correct horse battery"));
   const codec = createSessionCodec(secret);
@@ -767,17 +769,36 @@ test("routes require an active Admin, the exact dashboard Origin and fresh re-au
     const text = await state.text();
     for (const value of [selectionToken, dispatchToken, secret]) assert.equal(text.includes(value), false);
     const view = JSON.parse(text);
-    assert.equal(view.credential.state, "ready"); assert.equal("protection" in view, false); assert.equal(view.reauthentication.freshUntil, null); assert.equal(view.reauthentication.password, true);
+    assert.equal(view.credential.state, "ready"); assert.equal("protection" in view, false); assert.equal("reauthentication" in view, false, "module changes ask for no identity confirmation");
     assert.deepEqual(view.installed.map((item: { id: string }) => item.id), []);
     assert.equal((await call("/admin/plugins/review", admin, add, "https://evil.example")).status, 403);
+    assert.equal((await call("/admin/plugins/review", operator, add)).status, 403);
     assert.equal((await call("/admin/plugins/release", admin, { id: "carpool", source: carpoolSource, track: "nightly" }, "https://evil.example")).status, 403);
     assert.equal((await call("/admin/plugins/release", operator, { id: "carpool", source: carpoolSource, track: "nightly" })).status, 403);
     const lookup = await call("/admin/plugins/release", admin, { id: "carpool", source: carpoolSource, track: "nightly" });
     assert.equal(lookup.status, 200); assert.equal((await lookup.json()).release.tag, "v1.1.0-nightly.20261025");
+    // Adding by repository URL looks up the release before the module ID is known.
+    const byUrl = await call("/admin/plugins/release", admin, { source: carpoolSource, track: "stable" });
+    assert.equal(byUrl.status, 200); assert.equal((await byUrl.json()).release.tag, "v1.0.0");
+    assert.equal((await call("/admin/plugins/release", admin, { source: "https://github.com/example/carpool", track: "stable" })).status, 400);
     assert.ok(github.calls.some((entry) => entry.url.includes("/lancerlogin-carpool/releases") && entry.authorization === `Bearer ${selectionToken}`), "the route passes the stored selection credential to the release lookup");
-    assert.equal((await call("/admin/plugins/change", admin, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true })).status, 401);
+    // An older dashboard tab, which sends no review value, is told to reload.
+    const unreviewed = await call("/admin/plugins/change", admin, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true });
+    assert.equal(unreviewed.status, 409); assert.deepEqual(await unreviewed.json(), { error: "This page is out of date. Reload the page and try again.", code: "reload_required" });
+    // The session signed in twenty minutes ago commits a reviewed change: no password prompt. An Operator, or the same
+    // Admin's reviewed request from another Origin, is still refused, and nothing is written.
+    const reviewed = await (await call("/admin/plugins/review", admin, add)).json();
+    assert.equal(typeof reviewed.reviewToken, "string"); assert.equal(reviewed.trustRequired, true); assert.equal(reviewed.label, "Carpool");
+    const reviewedRequest = { ...add, selectionSha: reviewed.selectionSha, reviewToken: reviewed.reviewToken, trustConfirmed: true };
+    assert.equal((await call("/admin/plugins/change", operator, reviewedRequest)).status, 403);
+    assert.equal((await call("/admin/plugins/change", admin, reviewedRequest, "https://evil.example")).status, 403);
+    assert.equal((await call("/admin/plugins/change", admin, reviewedRequest, "")).status, 403);
     assert.equal(github.calls.some((entry) => entry.method === "PUT"), false);
-    // Identity confirmation hashes in the browser too: this Admin's salt, then K.
+    const changed = await call("/admin/plugins/change", admin, reviewedRequest);
+    assert.equal(changed.status, 201);
+    assert.equal(JSON.stringify(await changed.json()).includes(selectionToken), false);
+    assert.equal(env.DB.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'auth.reauthenticated'").get()?.n, 0);
+    // Module access grants still confirm identity through these routes. Identity confirmation hashes in the browser too: this Admin's salt, then K.
     const asAdmin = (path: string, body: unknown) => call(path, admin, body);
     assert.equal((await call("/admin/plugins/reauthenticate/params", operator, {})).status, 403);
     assert.equal((await call("/admin/plugins/reauthenticate/params", admin, {}, "https://evil.example")).status, 403);
@@ -785,18 +806,9 @@ test("routes require an active Admin, the exact dashboard Origin and fresh re-au
     assert.equal(outdated.status, 409); assert.equal((await outdated.json()).code, "reload_required");
     const wrong = await reauthenticate(asAdmin, "wrong");
     assert.equal(wrong.status, 401); assert.equal((await wrong.json()).code, "reauthentication_failed");
-    const reauth = await reauthenticate(asAdmin, "correct horse battery");
+    const reauth = await reauthenticate(asAdmin, "correct horse battery", "module_access");
     assert.equal(reauth.status, 200);
-    const renewed = /lancerlogin_session=([^;]+)/.exec(reauth.headers.get("set-cookie") ?? "")?.[1];
-    assert.ok(renewed);
-    // An older dashboard tab, which sends no review value, is told to reload; the reviewed request commits.
-    const unreviewed = await call("/admin/plugins/change", `lancerlogin_session=${renewed}`, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true });
-    assert.equal(unreviewed.status, 409); assert.deepEqual(await unreviewed.json(), { error: "This page is out of date. Reload the page and try again.", code: "reload_required" });
-    const reviewed = await (await call("/admin/plugins/review", `lancerlogin_session=${renewed}`, add)).json();
-    assert.equal(typeof reviewed.reviewToken, "string");
-    const changed = await call("/admin/plugins/change", `lancerlogin_session=${renewed}`, { ...add, selectionSha: reviewed.selectionSha, reviewToken: reviewed.reviewToken, trustConfirmed: true });
-    assert.equal(changed.status, 201);
-    assert.equal(JSON.stringify(await changed.json()).includes(selectionToken), false);
+    assert.ok(/lancerlogin_session=([^;]+)/.exec(reauth.headers.get("set-cookie") ?? "")?.[1]);
     assert.equal(env.DB.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'auth.reauthenticated'").get()?.n, 1);
     // A legacy scrypt$ row is confirmed with the password once and re-salted to scrypt-c, as at sign-in.
     const legacy = await legacyPassword("correct horse battery");
@@ -1000,5 +1012,80 @@ test("only the change an Admin just reviewed can be committed", async () => {
     const removal = await reviewPluginChange(env, { action: "remove", id: "carpool" }, installed, fresh);
     await commitReviewedChange(env, fresh, { action: "remove", id: "carpool", selectionSha: removal.selectionSha, reviewToken: removal.reviewToken }, installed);
     assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, []);
+  });
+});
+
+test("a same-source update commits without the trust acknowledgement or a recent sign-in; an addition or a new source needs it, decided by the Worker", async () => {
+  const env = environment();
+  const fork = "https://github.com/example/carpool-fork.git";
+  await withGitHub(async (github) => {
+    github.files.set("lancerlogin.modules.json", serializeSelection({ modules: [{ id: "carpool", source: carpoolSource, commit: pluginCommit }] }));
+    const withCarpool: InstalledPlugins = { ...installed, carpool: { source: carpoolSource, commit: pluginCommit, selected: true } };
+    const current = () => blob(github.files.get("lancerlogin.modules.json")!);
+    // An update from the source the selection records: no trust flag, and a sign-in long before the change.
+    const update = { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit };
+    const review = await reviewPluginChange(env, update, withCarpool, signedInEarlier);
+    assert.equal(review.trustRequired, false);
+    await commitReviewedChange(env, signedInEarlier, { ...update, selectionSha: review.selectionSha, reviewToken: review.reviewToken }, withCarpool);
+    assert.equal(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules[0].commit, nextCommit);
+    // A module included with LancerLogin that the selection does not list is updated from the source this build runs.
+    const official = { action: "upgrade", id: "hour-tracking", source: outreachSource, commit: "7".repeat(40) };
+    assert.equal((await reviewPluginChange(env, official, withCarpool)).trustRequired, false);
+    await commitPluginChange(env, signedInEarlier, { ...official, selectionSha: current() }, withCarpool);
+    // A new source is refused without the acknowledgement, however the request describes itself.
+    const moved = { action: "upgrade", id: "carpool", source: fork, commit: nextCommit };
+    assert.equal((await reviewPluginChange(env, moved, withCarpool)).trustRequired, true);
+    await assert.rejects(commitPluginChange(env, signedInEarlier, { ...moved, selectionSha: current() }, withCarpool), { status: 400, code: "trust_confirmation_required" });
+    await assert.rejects(commitPluginChange(env, signedInEarlier, { ...moved, selectionSha: current(), sameSource: true }, withCarpool), { status: 400, code: "invalid_request" });
+    await assert.rejects(commitPluginChange(env, signedInEarlier, { ...moved, selectionSha: current(), trustConfirmed: "yes" }, withCarpool), { status: 400, code: "invalid_request" });
+    const unchanged = current();
+    await commitPluginChange(env, signedInEarlier, { ...moved, selectionSha: current(), trustConfirmed: true }, withCarpool);
+    assert.notEqual(current(), unchanged);
+    // Same source is read from the committed selection, not from what this build runs: the selection now records the
+    // fork, so returning to the source this build runs is a change of source again.
+    assert.equal((await reviewPluginChange(env, { ...update, commit: pluginCommit }, withCarpool)).trustRequired, true);
+    await assert.rejects(commitPluginChange(env, signedInEarlier, { ...update, commit: pluginCommit, selectionSha: current() }, withCarpool), { code: "trust_confirmation_required" });
+    assert.equal((await reviewPluginChange(env, { ...moved, commit: "8".repeat(40) }, withCarpool)).trustRequired, false);
+  });
+  // An addition always needs it.
+  const fresh2 = environment();
+  await withGitHub(async () => {
+    assert.equal((await reviewPluginChange(fresh2, add, installed)).trustRequired, true);
+    await assert.rejects(commitPluginChange(fresh2, signedInEarlier, { ...add, selectionSha: "0".repeat(40) }, installed), { status: 400, code: "trust_confirmation_required" });
+  });
+});
+
+test("Add reads the module ID from the repository and refuses a repository whose module ID is missing or invalid", async () => {
+  const env = environment();
+  await withGitHub(async (github) => {
+    const byUrl = { action: "add", source: carpoolSource, commit: pluginCommit, track: "stable" };
+    const review = await reviewPluginChange(env, byUrl, installed, fresh);
+    assert.equal(review.id, "carpool"); assert.equal(review.label, "Carpool"); assert.equal(review.trustRequired, true);
+    assert.equal(review.metadata?.state, "compatible"); assert.deepEqual(review.metadata?.migrations, ["0001_carpool.sql"]);
+    assert.equal(github.calls.filter((call) => call.url.includes("/contents/package.json")).length, 1, "package.json is read once");
+    const pkg = github.pluginPackage as { lancerlogin: Record<string, unknown> };
+    for (const [moduleId, code] of [["Car Pool", "module_id_invalid"], [undefined, "module_id_invalid"], [7, "module_id_invalid"], ["x".repeat(65), "module_id_invalid"], [["carpool", "rideshare"], "multiple_modules"], ["attendance", "first_party_module"]] as const) {
+      github.pluginPackage = { ...pkg, lancerlogin: { ...pkg.lancerlogin, moduleId } };
+      await assert.rejects(reviewPluginChange(env, byUrl, installed, fresh), { code }, String(moduleId));
+    }
+    github.pluginPackage = { name: "carpool" };
+    await assert.rejects(reviewPluginChange(env, byUrl, installed, fresh), { status: 422, code: "module_metadata_missing" });
+    // A repository that cannot be read here asks for the ID instead.
+    github.pluginPackage = 404;
+    await assert.rejects(reviewPluginChange(env, byUrl, installed, fresh), { status: 422, code: "module_id_required", message: /Enter the module ID under Details\.$/ });
+    await assert.rejects(reviewPluginChange(env, { ...byUrl, source: "https://git.example.org/example/carpool.git" }, installed, fresh), { code: "module_id_required" });
+    await assert.rejects(reviewPluginChange(env, { ...byUrl, source: "https://github.com/example/carpool" }, installed, fresh), { status: 400, code: "invalid_request" });
+    await assert.rejects(reviewPluginChange(env, { ...byUrl, commit: "abc" }, installed, fresh), { status: 400, code: "invalid_request" });
+    github.pluginPackage = pkg;
+    // The commit names the ID the review returned; without it the request is refused, and the Worker reads package.json
+    // again, so a repository that now declares another ID is refused before anything is written.
+    const reviewed = { ...byUrl, selectionSha: review.selectionSha, reviewToken: review.reviewToken, trustConfirmed: true };
+    await assert.rejects(commitReviewedChange(env, signedInEarlier, reviewed, installed), { status: 400, code: "invalid_request" });
+    github.pluginPackage = { ...pkg, lancerlogin: { ...pkg.lancerlogin, moduleId: "rideshare" } };
+    await assert.rejects(commitReviewedChange(env, signedInEarlier, { ...reviewed, id: review.id }, installed), { status: 409, code: "module_id_mismatch" });
+    assert.equal(github.calls.some((call) => call.method === "PUT"), false);
+    github.pluginPackage = pkg;
+    await commitReviewedChange(env, signedInEarlier, { ...reviewed, id: review.id }, installed);
+    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "carpool", source: carpoolSource, commit: pluginCommit }]);
   });
 });

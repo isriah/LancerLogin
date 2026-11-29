@@ -1,6 +1,7 @@
 import { externalModuleManifests } from "./generated/external-manifests.ts";
 import { coreMemberReportFieldDefinitions, reportFilterOperators } from "./module-report-fields.ts";
 import { labelSetFieldLabels, labelSetFields } from "./attendance-label-sets.ts";
+import { validateNotionColumns, type NotionColumnDefinition } from "./notion-columns.ts";
 
 // Report field helpers live in a module without imports of installed manifests, so plugin manifests can use them while
 // this registry module is still loading those manifests.
@@ -60,6 +61,13 @@ export type ReportDatasetDefinition = {
   readonly relationships: readonly { readonly dataset: string; readonly localField: string; readonly foreignField: string }[];
   /** Former field IDs that saved report definitions may still use, mapped to the current field ID of this dataset. */
   readonly fieldAliases?: Readonly<Record<string, string>>;
+  /**
+   * The module whose reporting start date (operational baseline) this dataset's Operational baseline period uses, such as
+   * "attendance", instead of the owner's own (SDK 1.11.0). Needs the "period" filter. The named module must own a dataset
+   * with the "period" filter that uses its own date. A module whose period datasets all borrow a date has no reporting
+   * start date of its own.
+   */
+  readonly baselineModule?: string;
 };
 
 /** Filters Core applies itself. Module filters use other, namespaced IDs. */
@@ -137,6 +145,12 @@ export type ModuleNotionBindingDefinition = {
   readonly required: boolean;
   readonly kind: "data_source";
   readonly operations: readonly ModuleNotionOperation[];
+  /**
+   * The columns the module needs (SDK 1.12.0). Core shows the Admin a table to match each to a column of the chosen
+   * database, or to create it, and stores the matches by Notion's IDs; `services.notion.columns()` reads them back.
+   * Without it, the module checks the database's layout itself.
+   */
+  readonly columns?: readonly NotionColumnDefinition[];
 };
 
 /** A module's use of Core's Notion connection (SDK 1.8.0): the databases it needs and what it may do with each. */
@@ -355,6 +369,7 @@ export function createModuleRegistry(input: readonly ModuleDefinition[]) {
         fieldAliases.set(alias, field);
       }
       if (dataset.relationships.some((relationship) => !capabilityPattern.test(relationship.dataset) || !fields.has(relationship.localField) || !capabilityPattern.test(relationship.foreignField))) throw new Error("Invalid report dataset relationship");
+      if (dataset.baselineModule !== undefined && (typeof dataset.baselineModule !== "string" || !moduleIdPattern.test(dataset.baselineModule) || !dataset.filters.includes("period"))) throw new Error("Invalid report dataset baseline module");
       registerDatasetDefinition(dataset);
       reportDatasets.set(dataset.id, module);
     }
@@ -394,10 +409,16 @@ export function createModuleRegistry(input: readonly ModuleDefinition[]) {
       if (users?.includes("email") && !users.includes("list") && !users.includes("retrieve")) throw new Error("Invalid module Notion user access");
       if (!module.notion.bindings.length && !users?.length) throw new Error("Invalid module Notion declaration");
       for (const binding of module.notion.bindings) {
-        if (!binding || typeof binding !== "object" || Object.keys(binding).some((key) => !["id", "label", "reason", "required", "kind", "operations"].includes(key)) || typeof binding.id !== "string" || binding.id.length > 40 || !operationIdPattern.test(binding.id) || !plainText(binding.label, 80) || !plainText(binding.reason, 200) || typeof binding.required !== "boolean" || binding.kind !== "data_source") throw new Error("Invalid module Notion binding");
+        if (!binding || typeof binding !== "object" || Object.keys(binding).some((key) => !["id", "label", "reason", "required", "kind", "operations", "columns"].includes(key)) || typeof binding.id !== "string" || binding.id.length > 40 || !operationIdPattern.test(binding.id) || !plainText(binding.label, 80) || !plainText(binding.reason, 200) || typeof binding.required !== "boolean" || binding.kind !== "data_source") throw new Error("Invalid module Notion binding");
         if (!isList(binding.operations) || !binding.operations.length || new Set(binding.operations).size !== binding.operations.length || binding.operations.some((operation) => !(moduleNotionOperations as readonly unknown[]).includes(operation))) throw new Error("Invalid module Notion binding operations");
       }
       if (new Set(module.notion.bindings.map((binding) => binding.id)).size !== module.notion.bindings.length) throw new Error("Duplicate module Notion binding");
+      for (const binding of module.notion.bindings) {
+        if (binding.columns === undefined) continue;
+        // Matching reads the database's columns, so the module must be able to read it.
+        if (!binding.operations.includes("retrieve")) throw new Error("Invalid module Notion columns: a binding with columns needs the retrieve operation");
+        validateNotionColumns(binding.columns, module.notion.bindings.map((item) => item.id).filter((id) => id !== binding.id));
+      }
     }
   }
   for (const module of modules) if (module.dependencies.some((dependency) => !ids.has(dependency))) throw new Error("Unknown module dependency");
@@ -420,6 +441,13 @@ export function createModuleRegistry(input: readonly ModuleDefinition[]) {
     }
     return undefined;
   };
+  // A dataset that borrows another module's reporting start date names a module whose own period datasets use their own date,
+  // so every baseline resolves in one step.
+  for (const module of modules) for (const dataset of module.reportDatasets ?? []) {
+    if (dataset.baselineModule === undefined || dataset.baselineModule === module.id) continue;
+    const lender = modules.find((candidate) => candidate.id === dataset.baselineModule);
+    if (!lender?.reportDatasets?.some((own) => own.filters.includes("period") && (own.baselineModule ?? lender.id) === lender.id)) throw new Error("A report dataset's baseline module must own a dated report dataset that uses its own date");
+  }
   const validateSelection = (selected: readonly string[]) => {
     if (new Set(selected).size !== selected.length || selected.some((id) => !get(id)?.available)) throw new Error("Unknown or unavailable module");
     for (const id of selected) if (requiredModuleIds(get(id)!).some((dependency) => !selected.includes(dependency))) throw new Error("Missing module dependency");

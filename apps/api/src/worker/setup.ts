@@ -236,22 +236,17 @@ export async function recheckSetup(request: Request, env: Env): Promise<Response
 }
 export async function pluginManagement(request: Request, env: Env, action: "state" | "review" | "change" | "reauthenticate" | "reauthenticate/params" | "release"): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
-  if (action === "state") {
-    const [user, installation] = await Promise.all([
-      db.prepare("SELECT password_hash IS NOT NULL AS password, email FROM users WHERE installation_id = 'primary' AND id = ? AND active = 1").bind(principal.userId).first<{ password: number; email?: string | null }>(),
-      db.prepare("SELECT auth_mode AS authMode FROM installations WHERE id = 'primary'").first<{ authMode: AuthMode }>(),
-    ]);
-    return response(await pluginManagementState(env, { principal, passwordAvailable: Boolean(user?.password), googleAvailable: Boolean(user?.email) && ["google", "both"].includes(installation?.authMode ?? "") }));
-  }
+  if (action === "state") return response(await pluginManagementState(env));
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Plugin changes require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 4_096);
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new HttpError(400, "Invalid plugin request");
   if (action === "review") return response(await reviewPluginChange(env, input, undefined, principal));
   if (action === "release") return response(await lookupPluginRelease(input, env));
   if (action === "reauthenticate/params") return response(await reauthenticationParams(env, principal.userId, input));
+  // A signed-in Admin on the dashboard origin commits a reviewed module change; no fresh re-authentication (2026-11-28).
   if (action === "change") return response(await commitPluginChange(env, principal, input), 201);
   // Fresh re-authentication with the Admin's own local password replaces the session with a newly authenticated one.
-  // The same confirmation covers plugin changes and module access grants in Settings > Modules; `purpose` only labels the audit entry.
+  // Only module access grants in Settings > Modules need it now; `purpose` only labels the audit entry.
   // The browser proves the password with K from /admin/plugins/reauthenticate/params, plus the password once for a legacy row.
   if (Object.keys(input).some((key) => !["key", "salt", "password", "purpose"].includes(key)) || input.purpose !== undefined && input.purpose !== "module_access") throw new HttpError(400, "Enter your password");
   const key = passwordProofKey(input, "Enter your password");

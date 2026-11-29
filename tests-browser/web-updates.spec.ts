@@ -40,9 +40,13 @@ async function setup(page: Page, initial: WebUpdateRequest | null = null) {
 }
 const webStatus = (page: Page) => page.locator(".web-update-status");
 const refresh = (page: Page) => page.getByRole("button", { name: "Refresh update status", exact: true });
-const backupConfirmation = (page: Page) => page.getByRole("checkbox", { name: "I saved this update’s entire-installation backup file securely." });
+// Pressing the confirmation is the saved-file confirmation and sends the one start.
+const confirmButton = (page: Page) => page.getByRole("button", { name: "I saved the backup: start update", exact: true });
+const cancelButton = (page: Page) => page.locator(".web-update-backup").getByRole("button", { name: "Cancel", exact: true });
+const downloadAgain = (page: Page) => page.getByRole("button", { name: "Download again", exact: true });
 // The update action exists only while a newer release can be installed, and names the version.
-const updateLabel = `Back up and update to ${targetTag.slice(1)}`;
+const updateLabel = `Update to ${targetTag.slice(1)}`;
+const startHint = "Downloads a backup first. Nothing changes until you confirm.";
 const pill = (page: Page) => page.locator(".web-update-pill");
 const diagnostics = (page: Page) => page.locator(".web-update-diagnostics");
 const isOpen = (page: Page) => diagnostics(page).evaluate((element: HTMLDetailsElement) => element.open);
@@ -50,51 +54,74 @@ const isOpen = (page: Page) => diagnostics(page).evaluate((element: HTMLDetailsE
 async function openDiagnostics(page: Page) { await expect(diagnostics(page)).toBeVisible(); if (!(await isOpen(page))) await diagnostics(page).locator("summary").click(); await expect.poll(() => isOpen(page)).toBe(true); }
 async function openDetails(page: Page) { await page.locator(".web-update-details > summary").click(); await expect(page.locator(".web-update-details")).toHaveAttribute("open", ""); }
 
-test("the update's backup downloads in parts and counts as exported only once the download completes", async ({ page }) => {
+test("the update's backup downloads in parts and counts as exported only once the download completes", async ({ page }, testInfo) => {
   // The other tests run against an API without backups in parts (the preview API answers 404), which uses one request.
   const state = await setup(page); const session = "7a1f0c7e-4c1b-4d5e-9f3a-2b6c8d0e1f2c"; const calls: string[] = []; let failPart = true;
+  let release = () => {}; let held: Promise<void> | undefined;
   await page.route("**/admin/data/backup/sessions", (route) => {
     calls.push("start"); expect(route.request().postDataJSON()).toEqual({ scope: "installation", updateRequestId: state.request?.requestId });
     return route.fulfill({ status: 201, json: { id: session, expiresAt: "2099-01-01T00:00:00.000Z", filename: "synthetic-update-backup.json", document: { product: "LancerLogin", scope: "installation", tables: { installations: [], members: [] } }, columns: { installations: ["id"], members: ["id", "first_name"] }, parts: [{ seq: 0, rows: 1, table: "installations" }, { seq: 1_000_000, rows: 2, table: "members" }] } });
   });
-  await page.route(`**/admin/data/backup/sessions/${session}/parts/*`, (route) => { const seq = Number(route.request().url().split("/").at(-1)); calls.push("part"); return seq && failPart ? route.fulfill({ status: 404, json: { error: "This backup is no longer being prepared. Download the backup again.", code: "transfer_session_missing" } }) : route.fulfill({ json: seq ? [["test-member-1", "Test Student A"], ["test-member-2", "Test Student B"]] : [["primary"]] }); });
+  await page.route(`**/admin/data/backup/sessions/${session}/parts/*`, async (route) => { const seq = Number(route.request().url().split("/").at(-1)); calls.push("part"); if (seq && held) await held; return seq && failPart ? route.fulfill({ status: 404, json: { error: "This backup is no longer being prepared. Download the backup again.", code: "transfer_session_missing" } }) : route.fulfill({ json: seq ? [["test-member-1", "Test Student A"], ["test-member-2", "Test Student B"]] : [["primary"]] }).catch(() => undefined); });
   await page.route(`**/admin/data/backup/sessions/${session}`, (route) => { calls.push(route.request().method()); return route.fulfill({ json: { cancelled: true } }); });
   await page.route(`**/admin/data/backup/sessions/${session}/complete`, (route) => { calls.push("complete"); state.request = { ...state.request!, backupExported: true }; return route.fulfill({ json: { completed: true } }); });
   await page.goto("/settings/updates");
+  // One button prepares the update and downloads its backup. A part that fails leaves the update without its backup:
+  // nothing was recorded, the download is cancelled and the button resumes the same request.
   await page.getByRole("button", { name: updateLabel }).click();
-  // A part that fails leaves the update without its backup: nothing was recorded, and the download is cancelled.
-  await page.getByRole("button", { name: "Download entire-installation backup" }).click();
   await expect(webStatus(page)).toContainText("required pre-update backup could not be created");
   expect(calls).toContain("DELETE"); expect(calls).not.toContain("complete"); expect(state.request?.backupExported).toBeFalsy();
-  await expect(page.getByRole("button", { name: `Start update to ${targetTag}` })).toHaveCount(0);
-  failPart = false; calls.length = 0;
-  const saved = page.waitForEvent("download"); await page.getByRole("button", { name: "Download entire-installation backup" }).click();
+  await expect(confirmButton(page)).toHaveCount(0);
+  // While the parts arrive the card shows its progress, and the confirmation stays disabled. Cancel stops the download
+  // before it is completed, so the backup is not recorded.
+  failPart = false; calls.length = 0; held = new Promise<void>((resolve) => { release = resolve; });
+  await page.getByRole("button", { name: updateLabel }).click();
+  await expect(pill(page)).toHaveText("Backing up"); await expect(webStatus(page)).toContainText("Backing up. Downloading the entire-installation backup: 50%. Nothing changes until you confirm.");
+  await expect(page.locator(".web-update-progress")).toHaveAttribute("value", "1");
+  await expect(confirmButton(page)).toBeDisabled(); await expect(webStatus(page)).toBeFocused();
+  await page.screenshot({ path: testInfo.outputPath("flow-backing-up.png"), fullPage: true });
+  await cancelButton(page).click();
+  await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled(); await expect(confirmButton(page)).toHaveCount(0);
+  release(); held = undefined;
+  await expect.poll(() => calls).toContain("DELETE"); expect(calls).not.toContain("complete"); expect(state.request?.backupExported).toBeFalsy();
+  await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
+  // The next press reuses the prepared request.
+  calls.length = 0;
+  const saved = page.waitForEvent("download"); await page.getByRole("button", { name: updateLabel }).click();
   const download = await saved; expect(download.suggestedFilename()).toBe("synthetic-update-backup.json");
   const stream = await download.createReadStream(); const chunks: Buffer[] = []; for await (const chunk of stream) chunks.push(chunk as Buffer);
   expect(JSON.parse(Buffer.concat(chunks).toString("utf8"))).toEqual({ product: "LancerLogin", scope: "installation", tables: { installations: [{ id: "primary" }], members: [{ id: "test-member-1", first_name: "Test Student A" }, { id: "test-member-2", first_name: "Test Student B" }] } });
-  expect(calls).toEqual(["start", "part", "part", "complete"]); expect(state.backups).toBe(0);
-  await expect(backupConfirmation(page)).toBeFocused();
-  await expect(page.getByRole("button", { name: `Start update to ${targetTag}` })).toBeDisabled();
+  expect(calls).toEqual(["start", "part", "part", "complete"]); expect(state.backups).toBe(0); expect(state.prepares).toBe(1);
+  await expect(webStatus(page)).toBeFocused(); await expect(pill(page)).toHaveText("Ready to update");
+  await expect(page.locator("#web-backup-help")).toContainText("The backup was saved as synthetic-update-backup.json. Keep it somewhere safe: an update cannot be rolled back without it. Prepared until");
+  expect(state.starts).toBe(0);
 });
 
-test("pins release, retries associated backup, requires saved confirmation and tracks verified completion without dispatch reload", async ({ page }) => {
+test("pins release, retries associated backup, confirms only by the start button and tracks verified completion", async ({ page }, testInfo) => {
   const state = await setup(page); await page.goto("/settings/updates");
-  await page.getByRole("button", { name: updateLabel }).click();
+  const update = page.getByRole("button", { name: updateLabel });
+  await expect(update).toHaveAccessibleDescription(startHint); await expect(confirmButton(page)).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("flow-start.png"), fullPage: true });
+  state.backupFailure = true; await update.click();
+  await expect(webStatus(page)).toContainText("required pre-update backup could not be created");
   await expect(page.getByRole("heading", { name: `Release notes for ${targetTag}` })).toBeVisible();
   await expect(page.locator(".web-update-notes")).toContainText("<img src=x");
   await expect(page.locator(".web-update-notes img")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: `Start update to ${targetTag}` })).toHaveCount(0);
-  state.backupFailure = true; await page.getByRole("button", { name: "Download entire-installation backup" }).click();
-  await expect(webStatus(page)).toContainText("required pre-update backup could not be created");
+  // The start is never offered before the server records the backup export for this request.
+  await expect(confirmButton(page)).toHaveCount(0); expect(state.starts).toBe(0);
   state.backupFailure = false;
-  const download = page.waitForEvent("download"); await page.getByRole("button", { name: "Download entire-installation backup" }).click();
+  const download = page.waitForEvent("download"); await update.click();
   expect((await download).suggestedFilename()).toBe("synthetic-update-backup.json");
-  const confirmation = page.getByRole("checkbox", { name: "I saved this update’s entire-installation backup file securely." });
-  await expect(confirmation).toBeFocused();
-  const start = page.getByRole("button", { name: `Start update to ${targetTag}` }); await expect(start).toBeDisabled();
-  await page.reload(); await expect(confirmation).not.toBeChecked(); await expect(start).toBeDisabled();
-  await confirmation.focus(); await page.keyboard.press("Space"); await start.focus(); await page.keyboard.press("Enter");
+  await expect(webStatus(page)).toBeFocused(); await expect(confirmButton(page)).toBeEnabled();
+  expect(state.prepares).toBe(1); expect(state.starts).toBe(0);
+  await page.screenshot({ path: testInfo.outputPath("flow-ready.png"), fullPage: true });
+  // A reload brings back the recorded backup but never confirms it.
+  await page.reload(); await expect(pill(page)).toHaveText("Ready to update"); await expect(confirmButton(page)).toBeEnabled();
+  await expect(page.locator("#web-backup-help")).toContainText("This update’s backup was downloaded."); expect(state.starts).toBe(0);
+  // Pressing it twice sends one start.
+  await confirmButton(page).focus(); await page.keyboard.press("Enter"); await page.keyboard.press("Enter");
   await expect(webStatus(page)).toContainText("Dispatch alone does not confirm installation"); expect(state.starts).toBe(1);
+  await expect(confirmButton(page)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toHaveCount(0);
   await page.reload(); await expect(webStatus(page)).toContainText("Submitting"); expect(state.starts).toBe(1); expect(state.prepares).toBe(1);
   for (const item of [{ state: "queued", text: "Update queued" }, { state: "awaiting_approval", text: "Waiting for production approval in GitHub" }, { state: "running", text: "Update running" }, { state: "verifying", text: "Verifying the API" }] as const) {
@@ -102,9 +129,93 @@ test("pins release, retries associated backup, requires saved confirmation and t
     if (item.state === "awaiting_approval") await expect(page.getByRole("link", { name: "Review approval in GitHub" })).toHaveAttribute("href", workflowUrl);
     await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toHaveCount(0);
   }
-  state.request = { ...state.request!, state: "succeeded", reloadReady: true }; state.installed = targetTag.slice(1); state.served = targetTag.slice(1); await page.reload();
+  // Verified: the tab reloads by itself once, then keeps the button.
+  state.request = { ...state.request!, state: "succeeded", reloadReady: true }; state.installed = targetTag.slice(1); state.served = targetTag.slice(1);
+  await page.reload(); const automatic = page.waitForEvent("load"); await expect(webStatus(page)).toHaveText("Update verified. Reloading the dashboard…"); await automatic;
   await expect(webStatus(page)).toContainText("Reload this tab"); await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toBeVisible();
   expect(state.starts).toBe(1); expect(state.backups).toBe(2);
+});
+
+test("Cancel returns to the first step without withdrawing the prepared request, and Download again downloads the same backup", async ({ page }) => {
+  const state = await setup(page); await page.goto("/settings/updates");
+  let release = () => {}; let held: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
+  let reached = 0;
+  await page.route("**/admin/data/backup?scope=installation&updateRequestId=*", async (route) => { reached++; if (held) await held; await route.fallback(); });
+  await page.getByRole("button", { name: updateLabel }).click();
+  await expect(pill(page)).toHaveText("Backing up"); await expect(confirmButton(page)).toBeDisabled(); await expect.poll(() => reached).toBe(1);
+  await cancelButton(page).click();
+  // Nothing can withdraw the prepared request on the server, so it stays prepared and the button resumes it.
+  await expect(pill(page)).toHaveText("Update available"); await expect(confirmButton(page)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: updateLabel })).toBeVisible();
+  // The single-request backup was already sent: it finishes and is saved, but Cancel still holds the card at its first step.
+  const late = page.waitForEvent("download"); release(); held = undefined; await late;
+  await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled(); await expect(confirmButton(page)).toHaveCount(0);
+  expect(state.prepares).toBe(1); expect(state.starts).toBe(0);
+  const again = page.waitForEvent("download"); await page.getByRole("button", { name: updateLabel }).click(); await again;
+  expect(state.prepares).toBe(1); expect(state.backups).toBe(2);
+  await expect(webStatus(page)).toBeFocused();
+  const repeat = page.waitForEvent("download"); await downloadAgain(page).click(); await repeat;
+  expect(state.backups).toBe(3); expect(state.prepares).toBe(1); await expect(webStatus(page)).toBeFocused();
+  // Cancel from Ready to update, then a return visit: the recorded backup comes back, still unconfirmed.
+  await page.locator(".web-update-backup").getByRole("button", { name: "Cancel" }).click();
+  await expect(confirmButton(page)).toHaveCount(0); await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
+  await page.reload(); await expect(pill(page)).toHaveText("Ready to update"); await expect(confirmButton(page)).toBeEnabled();
+  expect(state.starts).toBe(0); expect(state.prepares).toBe(1);
+});
+
+test("keys pressed while the backup downloads never start the update or cancel it", async ({ page }) => {
+  const state = await setup(page); await page.goto("/settings/updates");
+  let release = () => {}; const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/admin/data/backup?scope=installation&updateRequestId=*", async (route) => { await held; await route.fallback(); });
+  await page.getByRole("button", { name: updateLabel }).focus();
+  // Enter twice quickly: the first press starts the backup step, and focus moves to the status line, so the second does nothing.
+  await page.keyboard.press("Enter"); await page.keyboard.press("Enter");
+  await expect(pill(page)).toHaveText("Backing up"); await expect(webStatus(page)).toBeFocused();
+  await expect(page.locator(".web-update-backup").getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+  // And once more as the download completes: focus stays on the status line, never on the confirmation.
+  const download = page.waitForEvent("download"); release(); await download; await page.keyboard.press("Enter");
+  await expect(pill(page)).toHaveText("Ready to update"); await expect(confirmButton(page)).toBeEnabled(); await expect(webStatus(page)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(pill(page)).toHaveText("Ready to update");
+  expect(state.starts).toBe(0); expect(state.prepares).toBe(1); expect(state.backups).toBe(1);
+});
+
+test("a verified update does not reload by itself while a field has focus, and keeps the Reload button", async ({ page }) => {
+  const state = await setup(page, pinned({ state: "succeeded", stage: "succeeded", reloadReady: true, backupExported: true }));
+  state.installed = targetTag.slice(1); state.served = targetTag.slice(1);
+  let loads = 0; page.on("load", () => { loads++; });
+  // A field outside the card holds the Admin's typing, focused from the start.
+  await page.addInitScript(() => document.addEventListener("DOMContentLoaded", () => { const field = document.createElement("input"); field.setAttribute("aria-label", "Synthetic draft"); document.body.append(field); field.focus(); }));
+  await page.goto("/settings/updates");
+  await page.getByLabel("Synthetic draft").focus();
+  const reload = page.getByRole("button", { name: "Reload updated dashboard" });
+  await expect(reload).toBeVisible();
+  await page.waitForTimeout(2_500); expect(loads).toBe(1); await expect(webStatus(page)).toContainText("Reload this tab");
+  // Leaving the field does not bring the automatic reload back: only the button reloads.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur()); await page.waitForTimeout(2_000); expect(loads).toBe(1);
+  const manual = page.waitForEvent("load"); await reload.click(); await manual; expect(loads).toBe(2);
+});
+
+test("a verified update reloads the dashboard by itself once, never again for the same request and never while hidden", async ({ page }, testInfo) => {
+  const state = await setup(page, pinned({ state: "succeeded", stage: "succeeded", reloadReady: true, backupExported: true }));
+  state.installed = targetTag.slice(1); state.served = targetTag.slice(1);
+  let loads = 0; page.on("load", () => { loads++; });
+  // The tab starts hidden until the test shows it.
+  await page.addInitScript(() => { if (sessionStorage.getItem("test-tab-shown") !== "1") Object.defineProperty(document, "hidden", { configurable: true, get: () => true }); });
+  await page.goto("/settings/updates");
+  await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toBeVisible();
+  await page.waitForTimeout(2_500); expect(loads).toBe(1); await expect(webStatus(page)).toContainText("Reload this tab");
+  const automatic = page.waitForEvent("load");
+  await page.evaluate(() => { sessionStorage.setItem("test-tab-shown", "1"); Object.defineProperty(document, "hidden", { configurable: true, get: () => false }); document.dispatchEvent(new Event("visibilitychange")); });
+  await expect(webStatus(page)).toHaveText("Update verified. Reloading the dashboard…");
+  await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("flow-reloading.png"), fullPage: true });
+  await automatic; expect(loads).toBe(2);
+  // The same request never reloads the tab again: not after the automatic reload, and not after a manual one.
+  await expect(webStatus(page)).toContainText("Reload this tab"); await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toBeVisible();
+  await page.waitForTimeout(2_500); expect(loads).toBe(2);
+  await page.reload(); await expect(webStatus(page)).toContainText("Reload this tab"); await page.waitForTimeout(2_500); expect(loads).toBe(3);
+  expect(state.starts).toBe(0);
 });
 
 for (const item of [
@@ -119,7 +230,7 @@ for (const item of [
   if (item.state === "recovery_required") await expect(diagnostics(page)).toHaveAttribute("open", "");
   await openDiagnostics(page);
   await expect(page.getByRole("link", { name: "Open diagnostic workflow / manual recovery" })).toHaveAttribute("href", "https://github.example.test/private/actions/runs/1");
-  if (item.state === "recovery_required") { await expect(webStatus(page)).toContainText("writes are paused"); await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0); }
+  if (item.state === "recovery_required") { await expect(webStatus(page)).toContainText("writes are paused"); await expect(page.getByRole("button", { name: /^Update to / })).toHaveCount(0); await expect(confirmButton(page)).toHaveCount(0); }
   await page.reload(); await expect(webStatus(page)).toContainText(item.text); expect(state.starts).toBe(0); expect(state.prepares).toBe(0);
   const second = await context.newPage(); await setup(second, state.request); await second.goto("/settings/updates"); await expect(webStatus(second)).toContainText(item.text); await second.close();
 });
@@ -132,14 +243,20 @@ for (const code of ["not_configured", "credential_required", "credential_expired
   await expect(webStatus(page)).toContainText("Update prepared");
 });
 
-test("unconfirmed status and start error cannot unlock blind dispatch or saved confirmation", async ({ page }) => {
+test("unconfirmed status and a start error cannot unlock blind dispatch", async ({ page }) => {
   const state = await setup(page, pinned({ backupExported: true })); await page.goto("/settings/updates");
-  await expect(backupConfirmation(page)).toBeVisible();
+  // A return visit with the backup recorded is ready to start, but only the Admin's press confirms it.
+  await expect(confirmButton(page)).toBeEnabled(); expect(state.starts).toBe(0);
   state.statusFailure = true; await refresh(page).click(); await expect(webStatus(page)).toContainText("Progress is unconfirmed");
-  await backupConfirmation(page).check(); await expect(page.getByRole("button", { name: `Start update to ${targetTag}` })).toBeDisabled();
+  await expect(confirmButton(page)).toBeDisabled();
   state.statusFailure = false; await refresh(page).click(); state.startError = "provider_unavailable";
-  await page.getByRole("button", { name: `Start update to ${targetTag}` }).click(); await expect(webStatus(page)).toContainText("never be blindly redispatched");
-  await expect(backupConfirmation(page)).not.toBeChecked(); expect(state.starts).toBe(1);
+  await confirmButton(page).click(); await expect(webStatus(page)).toContainText("never be blindly redispatched");
+  await expect(confirmButton(page)).toBeDisabled(); expect(state.starts).toBe(1);
+  // The update may be running: Download again cannot clear the error until a status read answers.
+  await expect(downloadAgain(page)).toBeDisabled();
+  state.statusFailure = true; await refresh(page).click(); await expect(webStatus(page)).toContainText("Progress is unconfirmed"); await expect(downloadAgain(page)).toBeDisabled();
+  state.statusFailure = false; await refresh(page).click(); await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error"); await expect(downloadAgain(page)).toBeEnabled();
+  expect(state.starts).toBe(1); expect(state.backups).toBe(0);
 });
 
 test("terminal success for the bundled version does not offer reload or reload on mount", async ({ page }) => {
@@ -186,35 +303,39 @@ test("missing workflow and stalled backup cannot duplicate or start an update", 
   await expect(page.getByRole("button", { name: updateLabel })).toBeDisabled();
   expect(state.prepares).toBe(0);
   await page.route("**/admin/update-info", (route) => route.fulfill({ json: { releaseVersion: bundledVersion, workflowUrl } }));
-  await page.reload(); await page.getByRole("button", { name: updateLabel }).click();
   let finish!: () => void; const held = new Promise<void>((resolve) => { finish = resolve; }); let backups = 0;
   await page.route("**/admin/data/backup?scope=installation&updateRequestId=*", async (route) => { backups++; await held; await route.fulfill({ status: 503, body: "{}" }); });
-  const download = page.getByRole("button", { name: "Download entire-installation backup" }); await download.focus(); await page.keyboard.press("Enter");
-  await expect(page.getByRole("button", { name: "Working…" })).toBeDisabled(); await page.keyboard.press("Enter");
+  await page.reload(); const update = page.getByRole("button", { name: updateLabel }); await update.focus(); await page.keyboard.press("Enter");
   // The dashboard asks for a backup in parts first, and makes the single request only once the API has answered that it has none.
-  await expect.poll(() => backups).toBe(1); await page.keyboard.press("Enter"); expect(state.starts).toBe(0);
-  finish(); await expect(webStatus(page)).toContainText("backup could not be created"); await expect(download).toBeEnabled(); expect(backups).toBe(1);
+  await expect.poll(() => backups).toBe(1);
+  await expect(pill(page)).toHaveText("Backing up"); await expect(confirmButton(page)).toBeDisabled(); await expect(update).toHaveCount(0);
+  await confirmButton(page).dispatchEvent("click"); expect(state.starts).toBe(0); expect(state.prepares).toBe(1);
+  finish(); await expect(webStatus(page)).toContainText("backup could not be created"); await expect(update).toBeEnabled(); expect(backups).toBe(1);
+  await expect(confirmButton(page)).toHaveCount(0); expect(state.starts).toBe(0);
 });
 
-test("prepared backup confirmation follows native keyboard, branded theme and responsive UI standards", async ({ page }, testInfo) => {
+test("the ready-to-update step follows native keyboard, branded theme and responsive UI standards", async ({ page }, testInfo) => {
   await setup(page, pinned({ backupExported: true, releaseNotes: "Long pinned release notes.\n".repeat(100) }));
   await mockSetupStatus(page, { settings: { organizationName: "Reference Arts Collective", primaryColor: dashboardConformanceReferences.brand.primary, secondaryColor: dashboardConformanceReferences.brand.secondary, appearance: "dark" } });
   for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
     await page.setViewportSize({ width, height: width === 1280 ? 900 : 844 }); await page.addInitScript((theme) => localStorage.setItem("lancerlogin-theme", theme), theme);
     await page.goto("/settings/updates"); await expect(page.locator(".app")).toHaveAttribute("data-theme", theme);
-    await expect(pill(page)).toHaveText("Updating");
+    await expect(pill(page)).toHaveText("Ready to update");
     const dismiss = page.getByRole("button", { name: "Dismiss update notice" }); if (await dismiss.isVisible()) await dismiss.click();
     await expect(page.locator(".app")).toHaveCSS("--primary", dashboardConformanceReferences.brand.primary); await expect(page.locator(".app")).toHaveCSS("--secondary", dashboardConformanceReferences.brand.secondary);
-    const checkbox = backupConfirmation(page); await expect(checkbox).toBeVisible(); await checkbox.focus(); await page.keyboard.press("Space"); await expect(checkbox).toBeChecked();
+    // Keyboard order: the confirmation, then Download again, then Cancel.
+    const confirm = confirmButton(page); await expect(confirm).toBeEnabled(); await confirm.focus();
+    await page.keyboard.press("Tab"); await expect(downloadAgain(page)).toBeFocused();
+    await page.keyboard.press("Tab"); await expect(cancelButton(page)).toBeFocused();
+    await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Shift+Tab"); await expect(confirm).toBeFocused();
+    expect(await confirm.evaluate((element) => getComputedStyle(element).outlineStyle)).not.toBe("none");
     const notesTop = await page.locator(".web-update-notes").evaluate((element) => element.getBoundingClientRect().top);
     for (const control of await page.locator(".web-update-backup, .web-update-card > button").all()) {
       expect(await control.evaluate((element) => element.getBoundingClientRect().bottom)).toBeLessThanOrEqual(notesTop);
       expect(await control.evaluate((element) => Boolean(element.compareDocumentPosition(document.querySelector(".web-update-notes")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
     }
-    expect(await checkbox.evaluate((element) => element.getBoundingClientRect().width)).toBeLessThanOrEqual(24);
-    expect(await checkbox.evaluate((element) => getComputedStyle(element.closest("label")!).outlineStyle)).not.toBe("none");
     await openDiagnostics(page);
-    for (const target of await page.locator(".web-update-card button,.web-update-card a,.web-update-confirmation,.web-update-diagnostics summary").all()) expect(await target.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+    for (const target of await page.locator(".web-update-card button,.web-update-card a,.web-update-diagnostics summary").all()) expect(await target.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
     await expect(page.locator("main h1")).toHaveCount(1); expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: testInfo.outputPath(`prepared-${width}-${theme}.png`), fullPage: true });
@@ -235,10 +356,12 @@ for (const updateState of ["prepared", "expired", "succeeded"] as const) test(`c
   await expect(card.getByRole("link", { name: "Read release notes" })).toHaveAttribute("href", newerUrl);
   if (updateState === "prepared") {
     await expect(webStatus(page)).toContainText(`Update to ${targetTag}.`);
+    // A prepared request without its backup resumes from the first button, named after the prepared target.
+    await expect(page.getByRole("button", { name: `Update to ${targetTag.slice(1)}`, exact: true })).toBeVisible();
     await expect(card.getByRole("heading", { name: `Release notes for ${targetTag}` })).toBeVisible();
   } else {
     await expect(webStatus(page)).toHaveText("");
-    await expect(page.getByRole("button", { name: `Back up and update to ${newerTag.slice(1)}` })).toBeVisible();
+    await expect(page.getByRole("button", { name: `Update to ${newerTag.slice(1)}` })).toBeVisible();
     await expect(card.getByRole("heading", { name: `Release notes for ${newerTag}` })).toBeVisible();
   }
   await expect(card.getByText("Pinned release", { exact: true })).toHaveCount(0);
@@ -259,7 +382,7 @@ test("an older completed update stays in history while current release notes and
     await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toHaveCount(0);
     // Nothing newer: no Available box and no update action; the installed release's notes sit under Details.
     await expect(card.locator(".version-grid")).not.toContainText("Available");
-    await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Update to / })).toHaveCount(0);
     await expect(card.getByRole("heading", { name: `Release notes for v${bundledVersion}` })).toBeHidden();
     await openDetails(page);
     await expect(card.getByRole("heading", { name: `Release notes for v${bundledVersion}` })).toBeVisible();
@@ -298,7 +421,7 @@ test("without the optional dashboard update credential, Updates points to Setup 
   await expect(pointer).toHaveText(/To install it from this page, set up the dashboard update token under Setup, or run the "Install or upgrade LancerLogin" workflow with operation "upgrade" in the deployment repository\./);
   await expect(pointer.getByRole("link", { name: "Run Install or upgrade LancerLogin" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/provision-template.yml`);
   // No update action until the credential is set up; nothing is an error.
-  await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Update to / })).toHaveCount(0);
   await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
   await expect(page.locator(".settings-notice")).toHaveCount(0);
   await pointer.getByRole("link", { name: "Setup", exact: true }).click();

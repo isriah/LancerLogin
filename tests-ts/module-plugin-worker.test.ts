@@ -283,7 +283,7 @@ test("a composed plugin uses Notion through Core: an Admin chooses its database 
   assert.equal(sent.length, 0);
   const empty = await admin("/admin/integrations/notion");
   assert.equal(empty.body.saved, false);
-  assert.deepEqual(empty.body.bindings.filter((binding: any) => binding.moduleId === "example"), [{ moduleId: "example", moduleLabel: "Example", id: "items", label: "Example items database", reason: "Example items are copied to this Notion database", required: false, operations: ["query", "pages.create", "pages.update", "comments.create"], bound: false, databaseId: null, dataSourceId: null, name: "", link: null }]);
+  assert.deepEqual(empty.body.bindings.filter((binding: any) => binding.moduleId === "example"), [{ moduleId: "example", moduleLabel: "Example", id: "items", label: "Example items database", reason: "Example items are copied to this Notion database", required: false, operations: ["query", "pages.create", "pages.update", "comments.create"], bound: false, databaseId: null, dataSourceId: null, name: "", link: null, columns: null, matches: null }]);
   const exampleBinding = (body: any) => body.bindings.find((binding: any) => binding.moduleId === "example" && binding.id === "items");
 
   // Before an Admin connects Notion, every call the plugin makes is refused without a request.

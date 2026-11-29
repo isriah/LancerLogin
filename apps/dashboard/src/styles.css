@@ -1376,6 +1376,12 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .web-update-confirmation input { flex: 0 0 var(--space-4); width: var(--space-4); height: var(--space-4); min-height: 0; margin: 0; padding: 0; accent-color: var(--primary); }
 .web-update-confirmation:has(input:focus-visible) { outline: 2px solid var(--ui-focus); outline-offset: 2px; border-radius: var(--radius-control); }
 .web-update-backup button,.web-update-card > button { justify-self: start; }
+.web-update-start,.web-update-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
+.web-update-start-hint { flex: 1 1 16rem; }
+.web-update-progress { appearance: none; width: 100%; height: var(--space-2); border: 0; border-radius: var(--radius-control); overflow: hidden; background: var(--ui-border); accent-color: var(--primary); }
+.web-update-progress::-webkit-progress-bar { background: var(--ui-border); }
+.web-update-progress::-webkit-progress-value { background: var(--primary); }
+.web-update-progress::-moz-progress-bar { background: var(--primary); }
 .web-update-diagnostics summary { display: flex; align-items: center; gap: var(--space-3); min-height: var(--control-min-block-size); padding: var(--space-2); border-radius: var(--radius-control); color: var(--ui-text); cursor: pointer; list-style: none; }
 .web-update-diagnostics summary::-webkit-details-marker { display: none; }
 .web-update-diagnostics summary::before { content: "▸"; font-family: var(--font-body); }
@@ -1384,7 +1390,7 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .web-update-diagnostics summary:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 3px; }
 .web-update-diagnostics[open] > * + * { margin-top: var(--space-3); }
 .web-update-diagnostics a,.web-update-card .version-grid a,.web-update-approval { display: inline-flex; align-items: center; min-height: var(--control-min-block-size); overflow-wrap: anywhere; color: var(--ui-text); text-decoration: underline; }
-@media (max-width: 430px) { .web-update-backup button,.web-update-card > button { width: 100%; justify-self: stretch; } }
+@media (max-width: 430px) { .web-update-backup button,.web-update-card > button,.web-update-start > button { width: 100%; justify-self: stretch; } }
 .update-fix-links { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); margin: 0; padding: 0; list-style: none; }
 .update-fix-links a { display: inline-flex; align-items: center; min-height: var(--control-min-block-size); overflow-wrap: anywhere; color: var(--ui-text); text-decoration: underline; }
 .update-fix-links a:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; border-radius: var(--radius-control); }
@@ -2035,6 +2041,23 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .plugin-nightly-warning { margin: 0; }
 .plugin-release-lookup { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .plugin-release-lookup .field-help { flex: 1 1 16rem; margin: 0; overflow-wrap: anywhere; }
+/* The update card stays mounted while hidden, so a committed change can start it; a change installing in this tab reads as progress, not as pending. */
+.plugin-pending[hidden] { display: none; }
+.plugin-pending[data-state="updating"] { border-style: solid; border-color: var(--ui-border); background: var(--ui-surface); }
+.plugin-pending[data-state="updating"] .plugin-row { border-style: solid; }
+.plugin-pending:focus { outline: none; }
+.plugin-pending:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
+.module-card-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; }
+.plugin-change-status:empty { display: none; }
+.plugin-change-status, .plugin-refusal { margin: 0; }
+.plugin-change-details { display: grid; gap: var(--space-3); }
+.app .plugin-change-details > summary { display: inline-flex; align-items: center; gap: var(--space-2); justify-self: start; min-height: var(--control-min-block-size); padding: 0 var(--space-2); border-radius: var(--radius-control); color: var(--ui-text-muted); font-weight: 700; list-style: none; cursor: pointer; }
+.app .plugin-change-details > summary::-webkit-details-marker { display: none; }
+.app .plugin-change-details > summary::before { content: "▸"; font-family: var(--font-body); }
+.app .plugin-change-details[open] > summary::before { content: "▾"; }
+.app .plugin-change-details > summary:hover { color: var(--ui-text); background: var(--ui-surface-subtle); }
+.app .plugin-change-details > summary:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
+.plugin-change-details > .plugin-change-form { padding-top: var(--space-3); }
 /* Settings > Modules: module access grants reuse the plugin row, dialog and identity confirmation patterns. */
 .reporting-start-date-card { display: grid; gap: var(--space-3); }
 .module-access { display: grid; gap: var(--space-4); margin-top: var(--space-6); }

@@ -80,6 +80,8 @@ Set it up once:
 4. In Notion, open each database a module uses, choose **Connections** from its menu and add the integration. A database the integration was not added to cannot be chosen.
 5. Open each module's settings page from **Used by** on the card, paste each database's link and choose **Save database**. Each module lists the databases it needs and why. If a database has more than one data source, choose which one.
 
+   A module that lists the columns it needs asks you to match them instead: paste the link and choose **Read columns**. A table shows each column the module needs, the column LancerLogin guessed from your database, and whether it is **Matched**, a **Best guess** to check, or **Will be created**. Pick another column from the list, choose **Create a new … column** (you can change its name), or for an optional column choose **Don't use**. Options the module writes, such as a Status value, have rows of their own. Columns of the wrong type are listed but cannot be picked, and columns the module won't use are listed under the table; extra columns never cause a problem. Nothing changes in Notion until you choose **Save**. LancerLogin only ever adds columns and options; it never renames or removes anything, and it cannot add status options, relations or formulas, which you add in Notion. Renaming a column in Notion later changes nothing. If a matched column is deleted or changes type, the module stops only the work that needs it, and its settings page shows **Needs attention** with that row flagged until you choose another column.
+
 What the card shows:
 
 - **Connection.** The integration's name and workspace, and when Notion last accepted the token. The switch turns the connection off without forgetting the token; modules then stop using Notion. **Check** asks Notion again. **Remove** forgets the token and keeps the databases you chose, so a new token picks up where the old one stopped. If someone else changed the connection after you opened the page, your change is not saved; the card shows what is saved now so you can decide again.
@@ -97,17 +99,17 @@ Modules that assign work or mention people in Notion need to know which Notion a
 
 Set it up under **People matching** on the Notion card:
 
-1. In Notion, create a People database with these properties, named exactly:
+1. In Notion, create a People database. It needs five columns, which can have any names:
    - **Name** (title)
    - **LancerLogin member ID** (text)
    - **Notion account** (person)
    - **Suggested account** (person)
    - **Active** (checkbox)
 
-   Other properties are allowed and are never written. A view filtered to rows where **Active** is ticked and **Notion account** is empty is useful for the people who still need to fill theirs in.
-2. Add the integration to the database in Notion (**Connections**), then paste the database's link under **People database** and choose **Save database**.
-3. Optionally do the same for a **Task database**: any database with a person property. LancerLogin only reads it, to suggest accounts.
-4. Choose **Verify databases**. LancerLogin checks that the properties exist with the right types and saves nothing if one is missing.
+   Other columns are allowed and are never written. A view filtered to rows where **Active** is ticked and **Notion account** is empty is useful for the people who still need to fill theirs in.
+2. Add the integration to the database in Notion (**Connections**), then paste the database's link under **People database** and choose **Read columns**. Match each column in the table, as for any Notion database a module uses: LancerLogin suggests one by its name, and can create a column that is missing. Choose **Save**. Renaming a column in Notion afterwards changes nothing.
+3. Optionally paste a **Task database**: any database with a person property. LancerLogin only reads it, to suggest accounts.
+4. LancerLogin verifies the databases by itself once every People column is matched, and again whenever a database or a match changes. **Verify databases** checks them on request. Nothing is saved if a column is missing.
 5. Turn on **People matching is on** and choose **Save settings**. It starts in **Dry-run**: a sync reads Notion and counts what it would change, and writes nothing.
 6. Choose **Sync people now** and read the result. When the counts look right, clear **Dry-run**, save, and sync again.
 
@@ -118,7 +120,7 @@ What the sync does, once a day at **Daily sync time** and whenever you choose **
 - Unticks Active for a member who is no longer active.
 - With a task database chosen, fills in **Suggested account** on a row whose Notion account is empty when exactly one person on the tasks has the same name and nobody else has that account. A suggestion is only a hint for the person to confirm: it is never treated as a match.
 
-What it never does: delete a row, or write **Notion account**. Every write is checked against the four properties it may write (Name, LancerLogin member ID, Active, Suggested account) before it is sent. The integration needs **Read content**, **Insert content** and **Update content**.
+What it never does: delete a row, or write **Notion account**. Every write is checked against the four columns it may write (Name, LancerLogin member ID, Active, Suggested account) before it is sent. The integration needs **Read content**, **Insert content** and **Update content**.
 
 A member is **matched** when exactly one row carries their member ID, Active is ticked and Notion account holds exactly one person. The section counts active members by match:
 

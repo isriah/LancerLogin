@@ -13,7 +13,7 @@ import { HttpError } from "../apps/api/src/http-error.ts";
 import { encryptIntegration, moduleCredentials } from "../apps/api/src/integration-crypto.ts";
 import { notionCallsPerInvocation, notionIntegrationStatus, notionService, removeNotionBinding, setNotionBinding, type NotionDeps } from "../apps/api/src/module-notion.ts";
 import {
-  assertWritable, coreNotionCaller, coreNotionModule, cronSlices, interruptedLimit, leaseMs, mapPeople, mapTask, matchRows, maximumRejectedWritesPerRun, maximumRequestsPerStep, mergeTaskPeople, normaliseName, notionPeopleStatus, NotionPeopleError,
+  assertWritable, coreNotionCaller, coreNotionModule, cronSlices, peopleColumns, interruptedLimit, leaseMs, mapPeople, mapTask, matchRows, maximumRejectedWritesPerRun, maximumRequestsPerStep, mergeTaskPeople, normaliseName, notionPeopleStatus, NotionPeopleError,
   peopleProperties, planPeopleWrites, planSuggestions, requestNotionPeopleSync, retryAfterFailures, retryMs, runNotionPeopleSync, saveNotionPeopleSettings, saveNotionPeopleView, verifyNotionPeople, type NotionPeopleSchema,
 } from "../apps/api/src/notion-people.ts";
 import { listNotionPeopleAccounts } from "../apps/api/src/core-notion-people-projection.ts";
@@ -21,6 +21,7 @@ import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
 import { SchedulerBudget, SchedulerBudgetError, scheduledPassLimits, scheduledSliceLimits } from "../apps/api/src/scheduler-budget.ts";
 import { notionPeopleJobId, registeredCoreSchedulerJobs, schedulerPokesFor } from "../apps/api/src/worker/scheduler.ts";
 import { bundledModuleRegistry, createModuleRegistry, firstPartyModules } from "../packages/shared/src/module-platform.ts";
+import { checkNotionColumns, exactNotionColumns, notionProperties, suggestNotionColumns, validateNotionColumns, type NotionColumnChoices } from "../packages/shared/src/notion-columns.ts";
 
 const secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const token = "ntn_synthetic_people_token_0001";
@@ -291,13 +292,48 @@ test("a suggestion needs a unique name on both sides, an empty Notion account an
   assert.deepEqual(planSuggestions([rows[0]!, { ...rows[1]!, name: "Someone Else", accountCount: 1, notionUserId: personA }], found), [], "the account is already someone's");
 });
 
+/** Core's column check of a People database as `services.notion.columns()` answers it, from exact names only. */
+function columnCheck(source: any, choices?: NotionColumnChoices) {
+  const properties = notionProperties(source);
+  const picked = choices ?? Object.fromEntries(Object.entries(exactNotionColumns(peopleColumns, properties)).map(([id, hit]) => [id, hit.propertyId ? { propertyId: hit.propertyId } : {}]));
+  const { matches, problems } = checkNotionColumns(peopleColumns, properties, picked);
+  return { matches, messages: problems.map((problem) => `${problem.column}:${problem.code}`), source };
+}
+
+test("People declares its columns for Core's table, guessed from usual names and aliases", () => {
+  validateNotionColumns(peopleColumns, ["task"]);
+  assert.deepEqual(peopleColumns.map((column) => [column.id, column.label, column.types, column.required]), [
+    ["name", "Name", ["title"], true], ["memberId", "LancerLogin member ID", ["rich_text"], true], ["account", "Notion account", ["people"], true],
+    ["suggested", "Suggested account", ["people"], true], ["active", "Active", ["checkbox"], true],
+  ]);
+  const people = coreNotionModule.notion.bindings.find((binding) => binding.id === "people")!;
+  const task = coreNotionModule.notion.bindings.find((binding) => binding.id === "task")!;
+  assert.equal(people.columns, peopleColumns);
+  assert.equal("columns" in task, false, "the task database needs any person property, which columns can't say");
+  // A database whose columns have other names: the table guesses each from a loose name or an alias.
+  const renamed = { id: ids.peopleSource, properties: {
+    "Full name": { id: "title", type: "title", title: {} }, "Member id": { id: "mb%3Aid", type: "rich_text", rich_text: {} },
+    "Notion user": { id: "ac%3Act", type: "people", people: {} }, Suggestion: { id: "sugg", type: "people", people: {} }, active: { id: "actv", type: "checkbox", checkbox: {} },
+  } };
+  const suggested = suggestNotionColumns(peopleColumns, notionProperties(renamed));
+  assert.deepEqual(Object.fromEntries(Object.entries(suggested).map(([id, hit]) => [id, [hit.propertyId, hit.reason]])), {
+    name: ["title", "only"], memberId: ["mb%3Aid", "alias"], account: ["ac%3Act", "alias"], suggested: ["sugg", "alias"], active: ["actv", "similar"],
+  });
+});
+
 test("the layout check names what is missing, and the allow-list refuses Notion account before anything is sent", () => {
-  const schema: NotionPeopleSchema = { people: mapPeople(peopleSource(), ids.peopleDatabase, "Test People") };
+  const schema: NotionPeopleSchema = { people: mapPeople(columnCheck(peopleSource()), ids.peopleDatabase, "Test People") };
   assert.deepEqual(Object.keys(schema.people.properties).sort(), ["account", "active", "memberId", "name", "suggested"]);
+  assert.deepEqual([schema.people.dataSourceId, schema.people.name, schema.people.properties.memberId], [ids.peopleSource, "Test People", { id: "mb%3Aid", type: "rich_text" }]);
   const missing = peopleSource(); delete missing.properties["Suggested account"];
-  assert.throws(() => mapPeople(missing, ids.peopleDatabase), (error: unknown) => error instanceof NotionPeopleError && error.code === "schema" && /"Suggested account" must exist with type people/.test(error.message));
+  assert.throws(() => mapPeople(columnCheck(missing), ids.peopleDatabase), (error: unknown) => error instanceof NotionPeopleError && error.code === "schema" && /suggested:unmatched/.test(error.message));
   const wrongType = peopleSource(); wrongType.properties.Active.type = "select";
-  assert.throws(() => mapPeople(wrongType, ids.peopleDatabase), /"Active" must exist with type checkbox/);
+  assert.throws(() => mapPeople(columnCheck(wrongType), ids.peopleDatabase), /active:unmatched/);
+  // An Admin's choices may match any columns, but never one column twice: Notion account can't double as Suggested account.
+  const twice = columnCheck(peopleSource(), { name: { propertyId: "title" }, memberId: { propertyId: "mb%3Aid" }, account: { propertyId: "ac%3Act" }, suggested: { propertyId: "ac%3Act" }, active: { propertyId: "actv" } });
+  assert.throws(() => mapPeople(twice, ids.peopleDatabase), /suggested:duplicate/);
+  // A check that reports no problem but lacks a column is still refused.
+  assert.throws(() => mapPeople({ ...columnCheck(peopleSource()), matches: {} }, ids.peopleDatabase), /choose a column for Name/);
   assert.throws(() => mapTask({ id: ids.taskSource, properties: { Task: { id: "title", type: "title" } } }, ids.taskDatabase), /at least one people property/);
   assert.deepEqual(mapTask(taskSource(), ids.taskDatabase).peoplePropertyIds, ["ownr"]);
 
@@ -790,6 +826,43 @@ test("verifying reads at most two databases, names the binding to fix, saves not
   assert.deepEqual([saved.enabled, saved.dry_run], [0, 1], "verifying turns nothing on");
   assert.equal(JSON.parse(saved.schema_json).people.properties.account.id, "ac%3Act");
   assert.equal(JSON.stringify(t.rows("SELECT * FROM notion_people_settings")).includes(token), false);
+});
+
+test("verifying reads People through Core's column check: the IDs it verified before survive a rename, and rematched columns need a new check", async () => {
+  const t = setup(); t.settings({ enabled: true, dryRun: false }); await t.connect();
+  const matches = () => JSON.parse(t.rows("SELECT columns_json FROM notion_bindings WHERE binding_id='people'")[0]!.columns_json);
+  assert.equal(matches().matches.memberId.propertyId, "mb%3Aid", "the first check keeps the exact-name matches by ID");
+  // An installation verified before Core matched columns: no matches saved, and since then a column was renamed in Notion.
+  t.run("UPDATE notion_bindings SET columns_json=NULL");
+  const renamed = peopleSource(); renamed.properties["Student number"] = renamed.properties["LancerLogin member ID"]; delete renamed.properties["LancerLogin member ID"];
+  t.notion.sources.set(ids.peopleSource, renamed);
+  assert.equal((await t.status()).problem, null, "the verified layout still counts until something is matched differently");
+  await verifyNotionPeople(t.admin(), {});
+  assert.deepEqual([matches().matches.memberId.propertyId, matches().matches.memberId.name], ["mb%3Aid", "Student number"], "the ID verified before is kept, not lost to the new name");
+  // Without that earlier layout, the renamed column can't be guessed and the Admin is asked to choose it.
+  t.run("UPDATE notion_bindings SET columns_json=NULL"); t.run("UPDATE notion_people_settings SET schema_json=NULL");
+  await assert.rejects(verifyNotionPeople(t.admin(), {}), (error: unknown) => error instanceof HttpError && error.code === "schema_mismatch" && error.extra?.binding === "people" && /Choose a column for LancerLogin member ID\./.test(error.message));
+
+  // The Admin matches the columns in Core's table instead: Student number, and a new column for suggestions.
+  const withExtra = peopleSource(); withExtra.properties["Student number"] = withExtra.properties["LancerLogin member ID"]; delete withExtra.properties["LancerLogin member ID"];
+  withExtra.properties["Maybe account"] = { id: "mayb", type: "people", people: {} };
+  t.notion.sources.set(ids.peopleSource, withExtra);
+  t.notion.on(/^GET \/databases\//, () => reply({ object: "database", id: ids.peopleDatabase, data_sources: [{ id: ids.peopleSource, name: "Test People" }] }));
+  const choices = { name: { propertyId: "title" }, memberId: { propertyId: "mb%3Aid" }, account: { propertyId: "ac%3Act" }, suggested: { propertyId: "sugg" }, active: { propertyId: "actv" } };
+  await setNotionBinding(t.deps, [coreNotionModule], "core", "people", { database: ids.peopleDatabase, columns: choices });
+  assert.equal((await t.status()).problem, "not_verified");
+  await verifyNotionPeople(t.admin(), {});
+  assert.equal((await t.status()).problem, null);
+  // Matching Suggested account to another column afterwards stops the sync until the databases are checked again.
+  await setNotionBinding(t.deps, [coreNotionModule], "core", "people", { database: ids.peopleDatabase, columns: { ...choices, suggested: { propertyId: "mayb" } } });
+  assert.equal((await t.status()).problem, "not_verified");
+  t.notion.calls.length = 0;
+  assert.deepEqual((await t.slice()).outcome, { skipped: "not_verified" });
+  assert.equal(t.notion.calls.length, 0, "nothing is read or written by the old IDs");
+  await verifyNotionPeople(t.admin(), {});
+  const saved = JSON.parse(t.rows("SELECT schema_json FROM notion_people_settings")[0]!.schema_json);
+  assert.deepEqual([saved.people.properties.suggested, saved.people.properties.memberId], [{ id: "mayb", type: "people" }, { id: "mb%3Aid", type: "rich_text" }]);
+  assert.equal((await t.status()).problem, null);
 });
 
 test("the view link is kept only as an https link on Notion's own hosts", async () => {

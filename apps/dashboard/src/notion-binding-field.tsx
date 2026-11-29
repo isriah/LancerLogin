@@ -1,6 +1,8 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { api } from "./dashboard-api";
 import "./notion-integration-settings.css";
+import { NotionColumnsControl } from "./notion-columns-control.tsx";
+import type { NotionColumnDefinition, NotionColumnMatches } from "../../../packages/shared/src/notion-columns.ts";
 
 // One Notion database a module declared in its manifest (`notion.bindings`), chosen by an Admin. A plugin's Admin-only
 // setup or settings page places NotionBindingField (module SDK 1.8.0) for each of its own: that page is the only place its
@@ -11,6 +13,8 @@ export type NotionCapabilityState = "ok" | "refused" | "unknown";
 export type NotionBindingStatus = {
   moduleId: string; moduleLabel: string; id: string; label: string; reason: string; required: boolean; operations: string[];
   bound: boolean; databaseId: string | null; dataSourceId: string | null; name: string; link: string | null;
+  /** The columns the module declared (SDK 1.12.0), and the saved matches; null when the module checks its own layout. */
+  columns: NotionColumnDefinition[] | null; matches: NotionColumnMatches | null;
 };
 export type NotionStatus = {
   saved: boolean; enabled: boolean; readable: boolean; encryption: boolean; botName: string; workspaceName: string; checkedAt: string | null; pausedUntil: string | null;
@@ -36,6 +40,12 @@ export function notionBlocker(status: Pick<NotionStatus, "saved" | "enabled" | "
  * several data sources asks which one before anything is saved.
  */
 export function NotionBindingControl({ binding, usable, onChanged }: { binding: NotionBindingStatus; usable: boolean; onChanged: (status: NotionStatus) => void }) {
+  if (binding.columns) return <NotionColumnsControl binding={binding as NotionBindingStatus & { columns: NotionColumnDefinition[] }} usable={usable} onChanged={onChanged} />;
+  return <NotionDatabaseControl binding={binding} usable={usable} onChanged={onChanged} />;
+}
+
+/** The picker for a binding without declared columns: the module checks the database's layout itself. */
+function NotionDatabaseControl({ binding, usable, onChanged }: { binding: NotionBindingStatus; usable: boolean; onChanged: (status: NotionStatus) => void }) {
   // Named like the other integration fields (`integration-...`, id equal to name), so browsers do not offer sign-in autofill.
   const id = `integration-notion-${binding.moduleId}-${binding.id}`;
   const [link, setLink] = useState("");
@@ -86,9 +96,10 @@ export function NotionBindingControl({ binding, usable, onChanged }: { binding: 
 
 /**
  * A card with the picker for one of a module's own Notion databases, for an Admin-only module setup or settings page.
- * `onChanged` is told whether the binding has a database, on load and after each change.
+ * `onChanged` is told whether the binding has a database and, from SDK 1.12.0, whether it is ready: chosen, with its
+ * columns matched when the module declared columns. It is called on load and after each change of either.
  */
-export function NotionBindingField({ moduleId, bindingId, onChanged }: { moduleId: string; bindingId: string; onChanged?: (bound: boolean) => void }) {
+export function NotionBindingField({ moduleId, bindingId, onChanged }: { moduleId: string; bindingId: string; onChanged?: (bound: boolean, ready: boolean) => void }) {
   const id = useId();
   const [status, setStatus] = useState<NotionStatus>();
   const [loadError, setLoadError] = useState("");
@@ -99,7 +110,9 @@ export function NotionBindingField({ moduleId, bindingId, onChanged }: { moduleI
   }, []);
   const binding = status?.bindings.find((item) => item.moduleId === moduleId && item.id === bindingId);
   const bound = binding?.bound;
-  useEffect(() => { if (bound !== undefined) onChanged?.(bound); }, [bound]);
+  // Ready: a database is chosen and, for a binding with columns (SDK 1.12.0), its matches are saved.
+  const ready = binding ? binding.bound && (!binding.columns || Boolean(binding.matches)) : undefined;
+  useEffect(() => { if (bound !== undefined) onChanged?.(bound, Boolean(ready)); }, [bound, ready]);
   const blocker = status ? notionBlocker(status) : undefined;
   return <article className="ui-card notion-binding-card" aria-labelledby={`${id}-title`}>
     <h2 id={`${id}-title`}>Notion database</h2>

@@ -2,8 +2,11 @@ import { FormEvent, useEffect, useId, useRef, useState } from "react";
 import { isFirstPartyModule, recommendedModuleIds, type ModulePlatformSnapshot, type ModuleSnapshotItem } from "../../../packages/shared/src/module-platform.ts";
 import { attendanceDisableCalendarText, readAttendanceDisableCalendar } from "./attendance-disable-calendar";
 import { api } from "./dashboard-api";
+import { readStorage } from "./browser-storage";
 import { ModuleAccessGrants } from "./module-access-grants";
-import { AddModuleButton, ModuleChangeDialog, ModuleRepositoryActions, ModuleRepositoryStatus, ModuleSourceDetails, ModuleUpdateFailureNotice, NotDeployedBadge, PendingModuleChanges, UpdateFailureBadge, moduleRepositoryRows, moduleRowAttributes, useModulePackages, type ModulePackages } from "./plugin-management";
+import { duePendingEnables, forgetPendingEnable, pageLoadedAt, readPendingEnables, releasePendingEnable } from "./pending-module-enable";
+import { AddModuleButton, ModuleChangeDialog, ModuleRepositoryActions, ModuleRepositoryStatus, ModuleSourceDetails, ModuleUpdateFailureNotice, NotDeployedBadge, PendingModuleChanges, UpdateAllButton, UpdateFailureBadge, moduleRepositoryRows, moduleRowAttributes, useModulePackages, type ModulePackages } from "./plugin-management";
+import { autoReloadKey } from "./web-update";
 
 type Notice = { tone: "success" | "error"; text: string };
 const same = (left: readonly string[], right: readonly string[]) => left.length === right.length && left.every((value) => right.includes(value));
@@ -18,7 +21,7 @@ function Feedback({ notice }: { notice?: Notice }) {
 }
 /** Where a module comes from: built into LancerLogin, or a git repository pinned to a commit (shown in its row details). */
 const sourceLabel = (moduleId: string) => isFirstPartyModule(moduleId) ? "Built-in" : "Git repository";
-const instantText = "Turning a module on or off takes effect as soon as you save, with no deploy. Adding, updating or removing a module is committed first and takes effect when you select Apply changes.";
+const instantText = "Turning a module on or off takes effect as soon as you save, with no deploy. Adding or updating a module backs up this installation and installs it once you confirm; removing one takes effect when you select Apply changes.";
 
 /** A module from a git repository that this dashboard build does not list (for example, committed and not deployed yet), so it has no switch. */
 function RepositoryOnlyModuleRow({ packages, id }: { packages: ModulePackages; id: string }) {
@@ -79,6 +82,37 @@ export function ModuleSettings({ snapshot, onChanged, selection = false }: { sna
     } catch (error) { setNotice({ tone: "error", text: `${(error as Error).message} Reload the page before trying again.` }); }
     finally { setBusy(false); }
   }
+  // A module this browser added turns on once the update that installed it is verified and this page runs its code:
+  // once, through the same save as the switch. If it cannot be turned on, the Admin is told and it stays off.
+  const enabling = useRef(false);
+  useEffect(() => {
+    if (selection || !stored || busy || enabling.current || !packages.cardStatus) return;
+    const due = duePendingEnables(readPendingEnables(), packages.cardStatus.latestCompletedRequest ?? undefined, pageLoadedAt, readStorage("session", autoReloadKey));
+    // A failed update installed nothing: the wish waits for the next update this tab starts with the same addition.
+    for (const item of due.filter((entry) => entry.action === "retry")) releasePendingEnable(item.entry.moduleId);
+    const next = due.find((entry) => entry.action === "enable");
+    if (!next) return;
+    forgetPendingEnable(next.entry.moduleId);
+    void enableAdded(next.entry.moduleId);
+  }, [stored, packages.cardStatus, busy]);
+  async function enableAdded(moduleId: string) {
+    if (!stored) return;
+    const module = stored.modules.find((item) => item.id === moduleId);
+    const name = module?.label ?? moduleId;
+    const label = (id: string) => stored.modules.find((item) => item.id === id)?.label ?? id;
+    if (module?.enabled) return;
+    if (!module || module.unavailable) { setNotice({ tone: "error", text: `${name} was added but is still off: this page cannot turn it on yet. Reload the page, then turn it on below and select Save modules.` }); return; }
+    const enabled = enabledIds(stored);
+    const missing = module.dependencies.filter((dependency) => !enabled.includes(dependency));
+    if (missing.length) { setNotice({ tone: "error", text: `${name} was added but is still off: it needs ${missing.map(label).join(" and ")}, which ${missing.length === 1 ? "is" : "are"} off. Turn ${missing.length === 1 ? "it" : "them"} on with ${name}, then select Save modules.` }); return; }
+    enabling.current = true; setBusy(true); setNotice(undefined);
+    try {
+      await api("/admin/modules", { method: "PUT", body: JSON.stringify({ enabled: [...enabled, moduleId], revision: stored.revision, confirmDisable: [] }) });
+      setNotice({ tone: "success", text: `${name} was added and turned on.` });
+      onChanged();
+    } catch (error) { setNotice({ tone: "error", text: `${name} was added, but turning it on failed: ${(error as Error).message} Turn it on below and select Save modules.` }); }
+    finally { enabling.current = false; setBusy(false); }
+  }
   function save(event: FormEvent) {
     event.preventDefault();
     if (!stored) return;
@@ -95,7 +129,7 @@ export function ModuleSettings({ snapshot, onChanged, selection = false }: { sna
     {selection && <div className="module-selection-intro"><p>Core always provides accounts, roster, labels, reports, branding, integrations, backups, and updates. Modules add workflows on top of Core.</p><p>Attendance is selected because most installations start with it. You can turn modules on or off later in Settings &gt; Modules.</p></div>}
     <Feedback notice={notice}/>
     {stored ? <form className={selection ? undefined : "module-card"} onSubmit={save}><fieldset disabled={busy}><legend>{selection ? "Optional modules" : "Modules"}</legend>
-        {!selection && <div className="module-card-tools"><p className="field-help module-instant-help">{instantText}</p><AddModuleButton packages={packages}/></div>}
+        {!selection && <div className="module-card-tools"><p className="field-help module-instant-help">{instantText}</p><div className="module-actions module-card-actions"><UpdateAllButton packages={packages} label={(moduleId) => stored.modules.find((module) => module.id === moduleId)?.label ?? moduleId}/><AddModuleButton packages={packages}/></div></div>}
         {!selection && <ModuleRepositoryStatus packages={packages}/>}
         {selection ? stored.modules.map(choice) : <>{stored.modules.map((module) => <div className="module-row" key={module.id} data-module={module.id} {...moduleRowAttributes(packages, module.id)}>{choice(module)}<ModuleSourceDetails packages={packages} id={module.id} part="details"/><ModuleUpdateFailureNotice packages={packages} id={module.id}/><ModuleRepositoryActions packages={packages} id={module.id} label={module.label}/></div>)}{undeployed.map((moduleId) => <RepositoryOnlyModuleRow key={moduleId} packages={packages} id={moduleId}/>)}</>}
       </fieldset>

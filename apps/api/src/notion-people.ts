@@ -22,11 +22,12 @@
 // on the panel. That includes failures that are not Notion's answer (a D1 error, a refused cursor, a slice the platform
 // stopped), which once retried the same step every five minutes with nothing shown.
 import type { ModuleNotionDefinition } from "../../../packages/shared/src/module-platform.ts";
+import { sameNotionPropertyId, type NotionColumnDefinition, type NotionColumnMatches } from "../../../packages/shared/src/notion-columns.ts";
 import { decodedNotionPropertyId, formatNotionId, notionLink, sameNotionId, validNotionUrl } from "../../../packages/shared/src/notion-ids.ts";
 import { installationTimeZone } from "./core-installation-projection.ts";
 import type { D1Database, D1Result, D1Statement } from "./d1-usage.ts";
 import { HttpError } from "./http-error.ts";
-import { notionCallsPerInvocation, type NotionBinding, type NotionCaller, type NotionService, type NotionServiceStatus } from "./module-notion.ts";
+import { notionCallsPerInvocation, type NotionBinding, type NotionCaller, type NotionColumnsOptions, type NotionService, type NotionServiceStatus } from "./module-notion.ts";
 import type { NotionJson } from "./notion-client.ts";
 import { SchedulerBudgetError, type PassCost } from "./scheduler-budget.ts";
 
@@ -38,12 +39,25 @@ const installationId = "primary";
 export const coreNotionModuleId = "core";
 export const notionPeopleBindingIds = ["people", "task"] as const;
 export type NotionPeopleBindingId = (typeof notionPeopleBindingIds)[number];
+/**
+ * The People database's columns. An Admin matches each to a column of the chosen database in Core's table (or Core matches
+ * them by exact name), and Core keeps the matches by Notion's property IDs, so a column renamed in Notion stays matched.
+ * The task database declares none: it needs any person property, which a column declaration can't say (mapTask).
+ */
+export const peopleColumns: readonly NotionColumnDefinition[] = Object.freeze([
+  { id: "name", label: "Name", types: ["title"], required: true, help: "The member's name. LancerLogin writes it." },
+  { id: "memberId", label: "LancerLogin member ID", types: ["rich_text"], required: true, help: "The member ID members type. LancerLogin writes it.", aliases: ["Member ID"] },
+  { id: "account", label: "Notion account", types: ["people"], required: true, help: "Each person fills this in. LancerLogin never writes it.", aliases: ["Notion user", "Account"] },
+  { id: "suggested", label: "Suggested account", types: ["people"], required: true, help: "LancerLogin suggests an account here for a person to confirm.", aliases: ["Suggested user", "Suggestion"] },
+  { id: "active", label: "Active", types: ["checkbox"], required: true, help: "Ticked for active members. LancerLogin writes it." },
+] satisfies NotionColumnDefinition[]);
 const notionPeopleDeclaration: ModuleNotionDefinition = Object.freeze({
   bindings: Object.freeze([
     Object.freeze({
       id: "people", label: "People database", required: true, kind: "data_source" as const,
       reason: "LancerLogin keeps one row here for each active member and reads which Notion account each person filled in. It never deletes a row and never writes Notion account.",
       operations: Object.freeze(["retrieve", "query", "pages.create", "pages.update"] as const),
+      columns: peopleColumns,
     }),
     Object.freeze({
       id: "task", label: "Task database", required: false, kind: "data_source" as const,
@@ -163,12 +177,11 @@ export function notionPeopleFailure(notion: Pick<NotionService, "errorCode" | "p
 // ---- The databases' layouts
 
 export type PropertyMapping = { readonly id: string; readonly type: string };
-/** The properties the People database needs, by name and type. Any other property is ignored and never written. */
-export const peopleLayout = {
-  name: ["Name", "title"], memberId: ["LancerLogin member ID", "rich_text"], account: ["Notion account", "people"],
-  suggested: ["Suggested account", "people"], active: ["Active", "checkbox"],
-} as const;
-export type PeopleField = keyof typeof peopleLayout;
+/** The People columns the sync reads, by their column IDs in `peopleColumns`. Any other property is ignored and never written. */
+export const peopleFields = ["name", "memberId", "account", "suggested", "active"] as const;
+export type PeopleField = (typeof peopleFields)[number];
+/** The account column's usual name, refused as a property key even where Notion would read it as a name. */
+const accountLabel = "Notion account";
 /** The only People properties Core may write. "Notion account" is deliberately absent. */
 export const peopleWritable: readonly PeopleField[] = ["name", "memberId", "active", "suggested"];
 export type PeopleSchema = { readonly databaseId: string; readonly dataSourceId: string; readonly name?: string; readonly properties: Readonly<Record<PeopleField, PropertyMapping>> };
@@ -178,16 +191,24 @@ export type NotionPeopleSchema = { readonly people: PeopleSchema; readonly task?
 const sourceTitle = (source: NotionJson): string => Array.isArray(source.title) ? source.title.map((part: NotionJson) => String(part?.plain_text ?? "")).join("") : "";
 const named = (name: string) => name.trim() ? { name: name.trim().slice(0, 200) } : {};
 
-/** Find each People property by name and type. Extra properties are allowed. Throws a `schema` error naming what is wrong. */
-export function mapPeople(source: NotionJson, databaseId: string, listedName = ""): PeopleSchema {
+/**
+ * The People layout from Core's column check (`services.notion.columns`): each column by the property it is matched to.
+ * Extra properties are allowed. Throws a `schema` error with the check's words when a column needs an Admin.
+ */
+export function mapPeople(check: { readonly matches: NotionColumnMatches; readonly messages: readonly string[]; readonly source: NotionJson }, databaseId: string, listedName = ""): PeopleSchema {
+  if (check.messages.length) throw new NotionPeopleError(`People database: ${check.messages.join(" ")} Nothing was changed.`, "schema");
   const properties = {} as Record<PeopleField, PropertyMapping>;
-  for (const [field, [name, type]] of Object.entries(peopleLayout) as [PeopleField, readonly [string, string]][]) {
-    const property = source.properties?.[name];
-    if (!property || property.type !== type) throw new NotionPeopleError(`People database: the property "${name}" must exist with type ${type.replace("_", "-")}. Check the database; nothing was changed.`, "schema");
-    properties[field] = { id: String(property.id), type };
+  for (const field of peopleFields) {
+    const match = Object.hasOwn(check.matches, field) ? check.matches[field] : undefined;
+    const column = peopleColumns.find((item) => item.id === field)!;
+    if (!match || !(column.types as readonly string[]).includes(match.type)) throw new NotionPeopleError(`People database: choose a column for ${column.label}. Nothing was changed.`, "schema");
+    properties[field] = { id: String(match.propertyId), type: match.type };
   }
-  return { databaseId, dataSourceId: String(source.id), ...named(listedName || sourceTitle(source)), properties };
+  return { databaseId, dataSourceId: String(check.source?.id ?? ""), ...named(listedName || sourceTitle(check.source)), properties };
 }
+/** The property IDs a verified layout recorded, as Core's column check takes them: kept for columns renamed since. */
+export const knownPeopleColumns = (schema: PeopleSchema): NonNullable<NotionColumnsOptions["known"]> =>
+  Object.fromEntries(peopleFields.map((field) => [field, { propertyId: schema.properties[field].id }]));
 
 /** The optional task database only needs a people property to scan. */
 export function mapTask(source: NotionJson, databaseId: string, listedName = ""): TaskSchema {
@@ -216,7 +237,7 @@ export function assertWritable(schema: NotionPeopleSchema, properties: NotionJso
   const allowed = new Set(peopleWritable.map((field) => decodedNotionPropertyId(map[field].id)));
   const forbidden = decodedNotionPropertyId(map.account.id);
   const keys = Object.keys(properties);
-  if (!keys.length || keys.some((key) => !allowed.has(decodedNotionPropertyId(key)) || decodedNotionPropertyId(key) === forbidden || key === peopleLayout.account[0])) throw new NotionPeopleError("People matching may not write that Notion property.", "write_not_allowed");
+  if (!keys.length || keys.some((key) => !allowed.has(decodedNotionPropertyId(key)) || decodedNotionPropertyId(key) === forbidden || key === accountLabel)) throw new NotionPeopleError("People matching may not write that Notion property.", "write_not_allowed");
 }
 
 /** A property of a page by its mapped ID, compared decoded. */
@@ -251,8 +272,12 @@ export class PeopleNotion {
     catch (error) { throw notionPeopleFailure(this.#notion, error) ?? error; }
   }
 
-  /** Both databases' layouts, checked: at most two requests. Each failure names its binding. */
-  async readSchema(): Promise<NotionPeopleSchema> {
+  /**
+   * Both databases' layouts, checked: at most two requests. Each failure names its binding. People's columns come from
+   * Core's column check; `previous`, the layout verified before, supplies the property IDs it recorded for the same
+   * database, which Core uses only until it has matches of its own (an installation verified before columns were matched).
+   */
+  async readSchema(previous?: NotionPeopleSchema): Promise<NotionPeopleSchema> {
     const tagged = async <T>(binding: NotionPeopleBindingId, work: () => T | Promise<T>): Promise<T> => {
       try { return await work(); } catch (error) { const failure = notionPeopleFailure(this.#notion, error); if (failure) { failure.binding ??= binding; throw failure; } throw error; }
     };
@@ -260,10 +285,15 @@ export class PeopleNotion {
       const bound = await this.#call(0, () => this.#notion.binding(binding));
       return bound ? { bound, source: await this.#call(1, () => this.#notion.dataSource(binding)) } : undefined;
     });
-    const people = await read("people");
+    const people = await tagged("people", async () => {
+      const bound = await this.#call(0, () => this.#notion.binding("people"));
+      if (!bound) return undefined;
+      const known = previous && sameNotionId(previous.people.dataSourceId, bound.dataSourceId) ? { known: knownPeopleColumns(previous.people) } : {};
+      return { bound, check: await this.#call(1, () => this.#notion.columns("people", known)) };
+    });
     if (!people) { const error = new NotionPeopleError(codeMessages.notion_unbound!, "notion_unbound"); error.binding = "people"; throw error; }
     // The layout is kept under the data source the binding names, which is what every later call uses.
-    const peopleSchema = { ...await tagged("people", () => mapPeople(people.source, people.bound.databaseId, people.bound.name)), dataSourceId: people.bound.dataSourceId };
+    const peopleSchema = { ...await tagged("people", () => mapPeople(people.check, people.bound.databaseId, people.bound.name)), dataSourceId: people.bound.dataSourceId };
     const task = await read("task");
     const taskSchema = task ? { ...await tagged("task", () => mapTask(task.source, task.bound.databaseId, task.bound.name)), dataSourceId: task.bound.dataSourceId } : undefined;
     if (taskSchema && sameNotionId(taskSchema.dataSourceId, peopleSchema.dataSourceId)) { const error = new NotionPeopleError("The task database must be a different Notion database from People.", "schema"); error.binding = "task"; throw error; }
@@ -533,7 +563,7 @@ export function parseNotionPeopleSchema(json: string | null | undefined): Notion
   try {
     const schema = JSON.parse(json) as NotionPeopleSchema;
     const properties = schema?.people?.properties;
-    if (!formatNotionId(schema?.people?.dataSourceId) || !properties || (Object.keys(peopleLayout) as PeopleField[]).some((field) => typeof properties[field]?.id !== "string")) return undefined;
+    if (!formatNotionId(schema?.people?.dataSourceId) || !properties || peopleFields.some((field) => typeof properties[field]?.id !== "string")) return undefined;
     if (schema.task !== undefined && (!formatNotionId(schema.task?.dataSourceId) || !Array.isArray(schema.task.peoplePropertyIds))) return undefined;
     return schema;
   } catch { return undefined; }
@@ -547,12 +577,18 @@ async function readCore(notion: NotionService): Promise<CoreState> {
   const [status, people, task] = await Promise.all([notion.status(), notion.binding("people"), notion.binding("task")]);
   return { status, bindings: { people, task } };
 }
-/** The saved layouts describe the databases bound now, the optional task database included or left out alike. */
+/**
+ * The saved layouts describe the databases bound now, the optional task database included or left out alike, and People's
+ * columns as an Admin matched them in Core's table. Matches changed since the check (or saved matches missing a column)
+ * need a new check before anything is written by the old IDs. A layout verified before Core kept matches still counts.
+ */
 function verifiedForBindings(row: SettingsRow | null, core: CoreState): boolean {
   const schema = parseNotionPeopleSchema(row?.schemaJson);
   if (!schema || !row?.verifiedMs) return false;
   const checked: Record<NotionPeopleBindingId, string | undefined> = { people: schema.people.dataSourceId, task: schema.task?.dataSourceId };
-  return notionPeopleBindingIds.every((id) => core.bindings[id] ? sameNotionId(checked[id], core.bindings[id]!.dataSourceId) : checked[id] === undefined);
+  if (!notionPeopleBindingIds.every((id) => core.bindings[id] ? sameNotionId(checked[id], core.bindings[id]!.dataSourceId) : checked[id] === undefined)) return false;
+  const matches = core.bindings.people?.columns;
+  return !matches || peopleFields.every((field) => Object.hasOwn(matches, field) && sameNotionPropertyId(matches[field]!.propertyId, schema.people.properties[field].id));
 }
 /** Why people matching cannot use Notion, if anything, in the order an Admin fixes it. */
 function connectionProblem(row: SettingsRow | null, core: CoreState): string | undefined {
@@ -1031,7 +1067,7 @@ export async function verifyNotionPeople(deps: NotionPeopleAdminDeps, value: unk
   if (!isObject(value) || Object.keys(value).length) throw new HttpError(400, "Send an empty body. The databases are chosen above.");
   const previous = parseNotionPeopleSchema((await settingsSelect(db).first<SettingsRow>())?.schemaJson);
   let schema: NotionPeopleSchema;
-  try { schema = await new PeopleNotion(deps.notion).readSchema(); } catch (error) { adminFailure(deps.notion, error); }
+  try { schema = await new PeopleNotion(deps.notion).readSchema(previous); } catch (error) { adminFailure(deps.notion, error); }
   const json = JSON.stringify(schema);
   if (json.length > 8000) throw new HttpError(422, "The databases have too many people properties to keep. Remove some from the task database.", undefined, "schema_mismatch", { binding: "task" });
   await db.batch([

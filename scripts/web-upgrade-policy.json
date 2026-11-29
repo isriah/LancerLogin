@@ -550,6 +550,11 @@
       "name": "0110_notion_people.sql",
       "sha256": "59af53a68bae04b681bc587f910a636837017a8099910e51f8254745de4cdeba",
       "forwardCompatible": true
+    },
+    {
+      "name": "0111_notion_binding_columns.sql",
+      "sha256": "8d5290881a542dced756f1f0a72177ed1d6ba2fe72eac887da87db96b3f10f06",
+      "forwardCompatible": true
     }
   ]
 }

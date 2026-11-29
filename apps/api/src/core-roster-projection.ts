@@ -11,6 +11,18 @@ export async function activeRosterIdentity(db: D1Database, installationId: strin
   return db.prepare("SELECT id,external_id AS externalId,first_name AS firstName,last_name AS lastName,email FROM members WHERE installation_id=? AND id=? AND active=1").bind(installationId, memberId).first<{ id: string; externalId: string; firstName: string; lastName: string; email: string | null }>();
 }
 
+/** One roster label (SDK 1.11.0). `active` is false for a label an Admin archived: it keeps its history but is not offered. */
+export type RosterLabel = { id: string; name: string; active: boolean };
+
+/**
+ * Every roster label of the installation, including labels no member holds yet, ordered by name (at most 500). For a
+ * module setting that refers to labels: store the ID, which survives a rename. One D1 query.
+ */
+export async function listLabels(db: D1Database, installationId: string): Promise<RosterLabel[]> {
+  const rows = await db.prepare("SELECT id,name,active FROM member_labels WHERE installation_id=? ORDER BY name COLLATE NOCASE,id LIMIT 500").bind(installationId).all<{ id: string; name: string; active: number }>();
+  return (rows.results ?? []).map((row) => ({ id: row.id, name: row.name, active: Number(row.active) === 1 }));
+}
+
 /** One dated label change with the label's name, in the order changes take effect (effective date, then creation, then id). */
 export type NamedLabelChange = { memberId: string; labelId: string; labelName: string; action: "add" | "remove" };
 

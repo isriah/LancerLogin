@@ -4,7 +4,7 @@ import { discovered } from "./release-discovery";
 import { mockSetupStatus } from "./api-fixtures";
 
 // The update action exists only while a newer release can be installed, and names it.
-const updateAction = (page: Page) => page.getByRole("button", { name: /^Back up and update to / });
+const updateAction = (page: Page) => page.getByRole("button", { name: /^Update to / });
 const pill = (page: Page) => page.locator(".web-update-pill");
 
 test("Updates shows local information while the release feed stalls, then degrades and recovers", async ({ page }) => {
@@ -79,7 +79,7 @@ test("Updates keeps dashboard versions visible across responsive branded themes"
     await expect(page.locator(".app")).toHaveAttribute("data-theme", item.theme);
     await expect(page.locator(".app")).toHaveCSS("--primary", dashboardConformanceReferences.brand.primary);
     await expect(page.locator(".app")).toHaveCSS("--secondary", dashboardConformanceReferences.brand.secondary);
-    const action = page.getByRole("button", { name: "Back up and update to 0.23.0" });
+    const action = page.getByRole("button", { name: "Update to 0.23.0" });
     await expect(action).toBeEnabled();
     await expect(pill(page)).toHaveText("Update available");
     await expect(page.locator("main h1")).toHaveCount(1);
@@ -139,7 +139,7 @@ for (const scenario of [
     // Nothing newer to install: no Available box, no release notes and no update action.
     await expect(page.locator(".version-grid")).not.toContainText("Available");
     await expect(page.locator(".web-update-card > .web-update-notes")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Update to / })).toHaveCount(0);
     expect(backups).toBe(0);
   });
 }
@@ -195,7 +195,7 @@ test("rate-limit cooldown persists on reload and stale data cannot queue an upda
   await page.route("**/admin/kiosks", (route) => route.fulfill({ json: { kiosks: [{ id: "kiosk-1", active: 1, name: "Front desk", lastSeenAt: new Date().toISOString(), releaseVersion: "0.22.0" }] } }));
   await page.route("**/admin/kiosks/kiosk-1/commands", (route) => { if (route.request().method() === "POST") commands++; return route.fulfill({ json: { commands: [] } }); });
   await page.route("**/admin/releases/latest", (route) => { releases++; return limited ? route.fulfill({ status: 429, json: { fresh: false, code: "rate_limited", retryAt: Date.now() + 3600_000 }, headers: { "retry-after": "3600" } }) : route.fulfill({ json: discovered({ tag_name: "v0.23.0" }) }); });
-  await page.goto("/settings/updates"); await expect(page.getByRole("button", { name: "Back up and update to 0.23.0" })).toBeEnabled();
+  await page.goto("/settings/updates"); await expect(page.getByRole("button", { name: "Update to 0.23.0" })).toBeEnabled();
   limited = true; await page.getByRole("button", { name: "Check for updates", exact: true }).click();
   await expect(page.locator("#release-check-status")).toContainText("Previously checked release");
   await expect(page.getByRole("button", { name: "Check for updates", exact: true })).toBeDisabled();
@@ -218,7 +218,7 @@ test("browser GitHub blocking and the old saved cooldown do not block API releas
   await page.route("**/admin/releases/latest", (route) => { discoveries++; return route.fulfill({ json: discovered({ tag_name: "v1.0.4" }) }); });
   await page.goto("/settings/updates");
   await expect(pill(page)).toHaveText("Update available");
-  await expect(page.getByRole("button", { name: "Back up and update to 1.0.4" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Update to 1.0.4" })).toBeEnabled();
   expect(discoveries).toBe(1); expect(githubReads).toBe(0);
 });
 
@@ -236,7 +236,7 @@ test("small server clock skew keeps the update available across reloads and resp
       : route.fulfill({ json: discovered({ tag_name: "v1.0.8" }, now + 24 * 60 * 60_000) });
   });
   await page.goto("/settings/updates");
-  const action = page.getByRole("button", { name: "Back up and update to 1.0.8" });
+  const action = page.getByRole("button", { name: "Update to 1.0.8" });
   await expect(action).toBeEnabled();
   await expect(page.locator(".version-grid").first()).toContainText("1.0.8");
   await page.reload(); await expect(action).toBeEnabled(); expect(discoveries).toBe(1);

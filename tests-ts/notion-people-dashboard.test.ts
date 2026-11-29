@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  isNotionPeopleStatus, NotionPeopleOverview, notionPeopleBusy, notionPeopleCountRows, notionPeopleErrorLine, notionPeopleErrorText, notionPeoplePath, notionPeoplePill, notionPeopleProblemText,
+  isNotionPeopleStatus, notionBindingKey, NotionPeopleOverview, notionPeopleNeedsAdoption, notionPeopleReady, notionPeopleBusy, notionPeopleCountRows, notionPeopleErrorLine, notionPeopleErrorText, notionPeoplePath, notionPeoplePill, notionPeopleProblemText,
   notionPeopleSummaryText, notionPeopleSyncLine, type NotionPeopleStatus,
 } from "../apps/dashboard/src/notion-people-model.ts";
 
@@ -71,13 +71,35 @@ test("the state pill, the problem to fix first and the counts", () => {
   assert.deepEqual(notionPeoplePill(base), { tone: "success", text: "On" });
   assert.equal(notionPeopleProblemText(base, time), undefined);
   for (const [problem, words] of [["notion_not_configured", /Save the Notion integration token/], ["notion_unreadable", /can't be read/], ["notion_disabled", /turned off/], ["people_unbound", /Choose the People database/],
-    ["not_verified", /Select Verify databases/], ["something_else", /can't use Notion yet/]] as const) assert.match(notionPeopleProblemText({ problem, rejectedAt: null }, time)!, words);
+    ["not_verified", /checked as soon as every People column is matched, or select Verify databases/], ["something_else", /can't use Notion yet/]] as const) assert.match(notionPeopleProblemText({ problem, rejectedAt: null }, time)!, words);
   assert.equal(notionPeopleProblemText({ problem: "notion_token_rejected", rejectedAt: "2026-11-27T11:00:00.000Z" }, time), "Notion rejected the saved token on <2026-11-27T11:00:00.000Z>. Save a new token above.");
   assert.match(notionPeopleProblemText({ problem: "notion_access_lost", rejectedAt: null }, time)!, /^Notion refused access to the People database\. In Notion, add the integration/);
   assert.deepEqual(notionPeopleCountRows(base.counts).map((row) => [row.label, row.value]), [["Active members", 42], ["Matched to a Notion account", 30], ["No Notion account yet", 9], ["Two People rows for one member ID", 1], ["No member ID in the roster", 2], ["Suggested accounts to confirm", 4]]);
   assert.equal(isNotionPeopleStatus(base), true);
   // The Notion card's own status, an error body and nothing at all are not a people matching status.
   for (const other of [{ saved: true, bindings: [] }, { error: "Not found" }, null, "text", { settings: {}, counts: {}, sync: {}, databases: {} }]) assert.equal(isNotionPeopleStatus(other), false);
+});
+
+test("the databases verify by themselves once People's columns are matched, and an upgraded installation adopts the columns it uses first", () => {
+  const people = { id: "people", bound: true, dataSourceId: "a3333333-3333-4333-8333-333333333333", columns: [{}], matches: { name: { propertyId: "title" }, memberId: { propertyId: "mb%3Aid" } } };
+  const task = { id: "task", bound: false, dataSourceId: null, columns: null, matches: null };
+  assert.equal(notionPeopleReady([people, task]), true, "the optional task database need not be chosen");
+  assert.equal(notionPeopleReady([{ ...people, matches: null }, task]), false, "People's columns not matched yet");
+  assert.equal(notionPeopleReady([{ ...people, bound: false, matches: null }, task]), false);
+  assert.equal(notionPeopleReady([{ ...people, columns: null, matches: null }]), true, "a People binding without columns is ready once chosen");
+  // A new match or another database changes the key, so the status is read again and the check runs once more.
+  assert.equal(notionBindingKey(people), "people:a3333333-3333-4333-8333-333333333333:memberId=mb%3Aid,name=title");
+  assert.notEqual(notionBindingKey({ ...people, matches: { ...people.matches, memberId: { propertyId: "new" } } }), notionBindingKey(people));
+  assert.equal(notionBindingKey(task), "task::");
+  // Verified before Core kept matches: adopt once; never for a database that was never verified or already has matches.
+  assert.equal(notionPeopleNeedsAdoption([{ ...people, matches: null }], "2026-11-27T10:00:00.000Z"), true);
+  assert.equal(notionPeopleNeedsAdoption([{ ...people, matches: null }], null), false);
+  assert.equal(notionPeopleNeedsAdoption([people], "2026-11-27T10:00:00.000Z"), false);
+  // The section wires them up: the check runs once per change, and the People table waits for the adoption.
+  const source = readFileSync(new URL("../apps/dashboard/src/notion-people-settings.tsx", import.meta.url), "utf8");
+  assert.match(source, /if \(!usable \|\| !ready \|\| status\?\.problem !== "not_verified" \|\| busy \|\| verifiedFor\.current === chosen\) return;/);
+  assert.match(source, /holding && binding\.id === "people" \?/);
+  assert.equal(source.includes("The People database needs these properties"), false, "the fixed list of names is gone");
 });
 
 test("hostile text from Notion or the server is rendered as text, and only a Notion https link becomes a link", () => {

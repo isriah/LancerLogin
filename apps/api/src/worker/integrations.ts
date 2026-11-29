@@ -1,7 +1,7 @@
 import { calendarCatchUp, calendarRemovalDisconnectStatements, calendarRemovalStatusSql, discordCalendarConnect, discordCalendarLeave, discordCalendarServerForget, discordCalendarServerRecord, discordCredentialsStill, type CalendarProvider } from "../calendar-queue.ts";
 import { decryptIntegration } from "../integration-crypto.ts";
 import { clearFirstCache, firstDataService, firstIntegrationStatus, removeFirstCredential, saveFirstCredential } from "../first-data.ts";
-import { notionCommentName, notionIntegrationStatus, notionService, removeNotionBinding, removeNotionConnection, saveNotionConnection, setNotionBinding, setNotionCommentName } from "../module-notion.ts";
+import { notionCommentName, notionIntegrationStatus, notionService, previewNotionColumns, removeNotionBinding, removeNotionConnection, saveNotionConnection, setNotionBinding, setNotionCommentName } from "../module-notion.ts";
 import { coreNotionCaller, coreNotionModule, notionPeopleStatus, requestNotionPeopleSync, saveNotionPeopleSettings, saveNotionPeopleView, verifyNotionPeople } from "../notion-people.ts";
 import { type D1Database, type D1Result } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
@@ -75,16 +75,22 @@ export async function notionIntegration(request: Request, env: Env, url: URL): P
   const principal = await requireRole(request, env, ["admin"]); const deps = notionDeps(env);
   if (request.method !== "GET" && request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Notion changes require the dashboard origin");
   const modules = notionCallers();
-  const binding = /^\/admin\/integrations\/notion\/bindings\/([a-z0-9-]{1,64})\/([a-z0-9-]{1,40})$/.exec(url.pathname);
+  const binding = /^\/admin\/integrations\/notion\/bindings\/([a-z0-9-]{1,64})\/([a-z0-9-]{1,40})(\/columns)?$/.exec(url.pathname);
   if (url.pathname !== "/admin/integrations/notion" && !binding) throw new HttpError(404, "Not found");
   if (binding) {
     const moduleId = binding[1]!, bindingId = binding[2]!; const target = `notion:${moduleId}:${bindingId}`;
+    // Read-only: the database's columns and Core's suggestions, before an Admin saves anything (SDK 1.12.0).
+    if (binding[3]) {
+      if (request.method !== "POST") throw new HttpError(405, "Method not allowed");
+      return response(await previewNotionColumns(deps, modules, moduleId, bindingId, await parseJson(request, 4096)), 200, { "cache-control": "no-store" });
+    }
+    if (request.method === "POST") throw new HttpError(405, "Method not allowed");
     if (request.method === "DELETE") {
       if (await removeNotionBinding(deps, moduleId, bindingId)) await writeAudit(deps.db, principal, "integration.notion_binding_removed", "integration", target);
       return response({ bound: false, dataSources: [], integration: await notionIntegrationStatus(deps, modules) });
     }
-    const result = await setNotionBinding(deps, modules, moduleId, bindingId, await parseJson(request, 4096));
-    if (result.bound) await writeAudit(deps.db, principal, "integration.notion_binding_set", "integration", target);
+    const result = await setNotionBinding(deps, modules, moduleId, bindingId, await parseJson(request, 32768));
+    if (result.bound) await writeAudit(deps.db, principal, "integration.notion_binding_set", "integration", target, result.created ? { createdColumns: result.created.columns.length, createdOptions: result.created.options } : {});
     return response({ bound: result.bound, dataSources: result.bound ? [] : result.dataSources, integration: await notionIntegrationStatus(deps, modules) });
   }
   if (request.method === "PUT") { const change = await saveNotionConnection(deps, await parseJson(request, 4096)); await writeAudit(deps.db, principal, change === "saved" ? "integration.saved" : `integration.notion_${change}`, "integration", "notion"); }

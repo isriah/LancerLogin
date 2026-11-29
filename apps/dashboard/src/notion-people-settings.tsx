@@ -2,12 +2,15 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "./dashboard-api";
 import { NotionBindingControl, notionUsable, type NotionBindingStatus, type NotionStatus } from "./notion-binding-field";
 import { useTimeFieldTab } from "./use-time-field-tab";
-import { isNotionPeopleStatus, NotionPeopleOverview, notionPeopleBusy, notionPeoplePath, notionPeoplePill, notionPeopleProblemText, type NotionPeopleNotice, type NotionPeopleStatus } from "./notion-people-model";
+import {
+  isNotionPeopleStatus, notionBindingKey, NotionPeopleOverview, notionPeopleBusy, notionPeopleNeedsAdoption, notionPeoplePath, notionPeoplePill, notionPeopleProblemText, notionPeopleReady, type NotionPeopleNotice, type NotionPeopleStatus,
+} from "./notion-people-model";
 
 // Settings > Integrations > Notion > People matching: which roster member is which Notion account. Core keeps a Notion
 // People database in step with the active roster and any module reads the matches. An Admin chooses the People database
-// (and, optionally, a task database to suggest accounts from), verifies their layout, turns people matching on, and
-// leaves dry-run when the counts look right. The section shows where the sync is while it is queued or running.
+// (and, optionally, a task database to suggest accounts from) and matches the People columns in Core's column table, as
+// every Notion link does; the databases are then verified by themselves. The Admin turns people matching on and leaves
+// dry-run when the counts look right. The section shows where the sync is while it is queued or running.
 
 /** The module ID Core's own Notion databases are listed under. */
 export const coreNotionModuleId = "core";
@@ -29,11 +32,14 @@ export function NotionPeopleSettings({ integration, onIntegration }: { integrati
   const [view, setView] = useState("");
   const [busy, setBusy] = useState<"verify" | "settings" | "view" | "sync">();
   const [notice, setNotice] = useState<NotionPeopleNotice>();
+  // The People database last adopted for (see notionPeopleNeedsAdoption), and the bindings last verified by themselves.
+  const [adopted, setAdopted] = useState<string>();
+  const adopting = useRef(""); const verifiedFor = useRef("");
   const mounted = useRef(true); const syncTab = useTimeFieldTab();
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const bindings = coreNotionBindings(integration);
-  // The chosen databases decide whether the saved layout still counts, so the status is read again when one changes.
-  const chosen = bindings.map((binding) => `${binding.id}:${binding.dataSourceId ?? ""}`).join("|");
+  // The chosen databases and their column matches decide whether the saved layout still counts, so the status is read again when one changes.
+  const chosen = bindings.map(notionBindingKey).join("|");
   const connection = `${integration.saved}:${integration.enabled}:${integration.readable}`;
 
   /** Show a status the server sent. The form follows it unless the Admin has unsaved choices for the same revision. */
@@ -71,6 +77,31 @@ export function NotionPeopleSettings({ integration, onIntegration }: { integrati
     } finally { setBusy(undefined); }
   }
   const send = (path: string, method: "PUT" | "POST", body: unknown) => api<unknown>(`${notionPeoplePath}${path}`, { method, body: JSON.stringify(body) });
+  const verify = () => change("verify", () => send("/verify", "POST", {}), "The databases have the columns people matching needs.");
+
+  const usable = notionUsable(integration);
+  const peopleKey = bindings.find((binding) => binding.id === "people")?.dataSourceId ?? "";
+  const adopt = usable && notionPeopleNeedsAdoption(bindings, status?.verifiedAt);
+  useEffect(() => {
+    if (!adopt || adopting.current === peopleKey) return;
+    adopting.current = peopleKey;
+    void (async () => {
+      try {
+        const next = await send("/verify", "POST", {});
+        if (mounted.current && isNotionPeopleStatus(next)) show(next, false);
+        const refreshed = await api<NotionStatus>("/admin/integrations/notion");
+        if (mounted.current) onIntegration(refreshed);
+      } catch { /* The table reads the columns itself and shows what needs attention. */ }
+      finally { if (mounted.current) setAdopted(peopleKey); }
+    })();
+  }, [adopt, peopleKey]);
+  // Every People column matched and the databases not checked as they are now: check them, once for each change.
+  const ready = notionPeopleReady(bindings);
+  useEffect(() => {
+    if (!usable || !ready || status?.problem !== "not_verified" || busy || verifiedFor.current === chosen) return;
+    verifiedFor.current = chosen;
+    void verify();
+  }, [usable, ready, status?.problem, chosen, busy]);
   function saveSettings(event: FormEvent) {
     event.preventDefault();
     if (!draft || !status) return;
@@ -78,7 +109,9 @@ export function NotionPeopleSettings({ integration, onIntegration }: { integrati
   }
 
   if (!bindings.length) return null;
-  const working = busy !== undefined; const usable = notionUsable(integration);
+  const working = busy !== undefined;
+  // Until People's columns are adopted, the table would show guesses from names instead of the columns in use.
+  const holding = usable && !loadError && bindings.some((binding) => binding.id === "people" && binding.bound && binding.columns && !binding.matches) && (status === undefined || adopt && adopted !== peopleKey);
   const pill = status ? notionPeoplePill(status) : undefined;
   const problem = status ? notionPeopleProblemText(status) : undefined;
   const unsaved = Boolean(status && draft && (draft.enabled !== status.settings.enabled || draft.dryRun !== status.settings.dryRun || draft.syncHour !== status.settings.syncHour));
@@ -86,15 +119,15 @@ export function NotionPeopleSettings({ integration, onIntegration }: { integrati
   return <section className="notion-section notion-people" aria-labelledby="notion-people-title">
     <div className="notion-section-heading"><h3 id="notion-people-title">People matching</h3>{pill && <span className="status-pill ui-status" data-tone={pill.tone === "neutral" ? undefined : pill.tone}>{pill.text}</span>}</div>
     <p className="notion-note">LancerLogin keeps a People database in Notion in step with the active roster, so modules know which Notion account belongs to which member. It adds a row for each active member (Name, LancerLogin member ID, Active), corrects names, and unticks Active for members who leave. It never deletes a row and never fills in Notion account: each person does that. A suggestion is never treated as a match.</p>
-    <ul className="notion-bindings">{bindings.map((binding) => <li key={binding.id}><NotionBindingControl binding={binding} usable={usable} onChanged={onIntegration} /></li>)}</ul>
-    <p className="notion-note">The People database needs these properties: Name (title), LancerLogin member ID (text), Notion account (person), Suggested account (person) and Active (checkbox). The task database needs any person property. Other properties are left alone.</p>
+    <ul className="notion-bindings">{bindings.map((binding) => <li key={binding.id}>{holding && binding.id === "people" ? <p className="ui-status" role="status">Reading the People database's columns…</p> : <NotionBindingControl binding={binding} usable={usable} onChanged={onIntegration} />}</li>)}</ul>
+    <p className="notion-note">The People columns can have any names: match each in the table, or let LancerLogin create the ones that are missing. The task database needs any person property. Other columns are left alone.</p>
     {loadError && <p className="ui-status" data-tone="error" role="alert">{loadError}</p>}
     {!status && !loadError && <p className="ui-status" role="status">Loading people matching…</p>}
     {status && <>
       {problem && <p className="ui-status" data-tone="warning" role="status">{problem}</p>}
       {!problem && status.verifiedAt && <p className="notion-note">Databases verified.</p>}
       <div className="notion-actions">
-        <button className={`ui-button${status.problem === "not_verified" ? " ui-button--primary" : ""}`} type="button" disabled={working || !usable || !status.databases.people} onClick={() => void change("verify", () => send("/verify", "POST", {}), "The databases have the properties people matching needs.")}>{busy === "verify" ? "Checking with Notion…" : "Verify databases"}</button>
+        <button className={`ui-button${status.problem === "not_verified" ? " ui-button--primary" : ""}`} type="button" disabled={working || !usable || !status.databases.people} onClick={() => void verify()}>{busy === "verify" ? "Checking with Notion…" : "Verify databases"}</button>
         <button className={`ui-button${canSync && status.problem !== "not_verified" ? " ui-button--primary" : ""}`} type="button" disabled={working || !canSync || notionPeopleBusy(status)} onClick={() => void change("sync", () => send("/sync", "POST", {}), "Sync requested.")}>{busy === "sync" ? "Requesting…" : "Sync people now"}</button>
       </div>
       {!canSync && <p className="notion-note">Sync people now is available once the databases are verified and people matching is on.</p>}

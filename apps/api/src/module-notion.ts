@@ -12,6 +12,10 @@
 // module, every module's calls wait until the time Notion named. Logs carry the module, operation and status only.
 import type { ModuleDefinition, ModuleNotionBindingDefinition, ModuleNotionOperation, ModuleNotionUserOperation } from "../../../packages/shared/src/module-platform.ts";
 import { formatNotionId, notionLink, parseNotionId, sameNotionId, validNotionUrl } from "../../../packages/shared/src/notion-ids.ts";
+import {
+  checkNewNotionColumnName, checkNotionColumns, sameNotionPropertyId, choicesFromMatches, fillUndecidedNotionColumns, pendingNotionProblems, exactNotionColumns, notionColumnProblemText, notionCreateType, notionOptionsCreatable, notionProperties, suggestNotionColumns,
+  type NotionColumnChoice, type NotionColumnChoices, type NotionColumnDefinition, type NotionColumnMatches, type NotionColumnProblem, type NotionColumnSuggestion, type NotionProperty,
+} from "../../../packages/shared/src/notion-columns.ts";
 import type { D1Database, D1Statement } from "./d1-usage.ts";
 import { HttpError } from "./http-error.ts";
 import type { ModuleCredentials } from "./integration-crypto.ts";
@@ -33,7 +37,31 @@ export const notionCallsPerInvocation = 8;
 /** The only module that may hand Core a Notion token it stored itself. */
 export const notionLegacyImportModule = "part-requests";
 
-export type NotionBinding = { readonly id: string; readonly databaseId: string; readonly dataSourceId: string; readonly name: string };
+export type NotionBinding = {
+  readonly id: string; readonly databaseId: string; readonly dataSourceId: string; readonly name: string;
+  /**
+   * For a binding that declared `columns` (SDK 1.12.0): the matches an Admin saved for this database, by column ID, or
+   * undefined until there are some. Read without a Notion request; `columns()` checks them against the database.
+   */
+  readonly columns?: NotionColumnMatches;
+};
+/**
+ * For a module that checked its own layout before SDK 1.12.0: the property IDs (and option IDs) it recorded, by its column
+ * IDs. Used only while Core has no matches saved for the database, before exact names, so a column renamed since the
+ * module last checked stays matched on upgrade. An ID the database no longer has is ignored.
+ */
+export type NotionColumnsOptions = { readonly known?: Readonly<Record<string, { readonly propertyId: string; readonly options?: Readonly<Record<string, string>> }>> };
+/** What `services.notion.columns()` found (SDK 1.12.0). */
+export type NotionColumnsCheck = {
+  /** Every column that is matched and still fits, by the module's column ID. An unused optional column is absent. */
+  readonly matches: NotionColumnMatches;
+  /** What an Admin needs to fix, each on one column or option with its words. Empty when the module can use the database. */
+  readonly problems: readonly (NotionColumnProblem & { readonly message: string })[];
+  /** The same problems in words, for the module's own status messages. */
+  readonly messages: readonly string[];
+  /** The data source as `dataSource()` returns it, so a module needs no second request for its options or title. */
+  readonly source: NotionJson;
+};
 export type NotionServiceStatus = {
   /** A token is saved, turned on and readable. */
   readonly connected: boolean;
@@ -66,6 +94,12 @@ export type NotionService = {
    * it comes without `person` (the email address) on user objects unless the module declared `email`.
    */
   dataSource(bindingId: string): Promise<NotionJson>;
+  /**
+   * Read the bound database's columns (one request, needs `retrieve`) and check the Admin's saved matches against them
+   * (SDK 1.12.0). Only for a binding that declared `columns`. Until an Admin saves matches, columns are matched by their
+   * exact names, and Core saves those matches when every required column is found that way.
+   */
+  columns(bindingId: string, options?: NotionColumnsOptions): Promise<NotionColumnsCheck>;
   /** One page of rows. Needs `query`. Rows carry every property. */
   query(bindingId: string, query?: NotionQuery): Promise<{ readonly results: readonly NotionJson[]; readonly nextCursor?: string }>;
   /** Create a row from properties only. Needs `pages.create`. An uncertain failure may have created it: do not resend. */
@@ -131,10 +165,52 @@ const fallbackCommentName = "LancerLogin";
 const commentsDeclared = (notion: ModuleDefinition["notion"]) => Boolean(notion?.bindings.some((binding) => binding.operations.includes("comments.create")));
 
 type ConnectionRow = { ciphertext: string; iv: string; enabled: number; botName: string; workspaceName: string; checkedAt: string; capabilitiesJson: string; pausedUntilMs: number; revision: number };
-type BindingRow = { moduleId: string; bindingId: string; databaseId: string; dataSourceId: string; name: string };
+type BindingRow = { moduleId: string; bindingId: string; databaseId: string; dataSourceId: string; name: string; columnsJson: string | null };
 const connectionSelect = "SELECT ciphertext,iv,enabled,bot_name AS botName,workspace_name AS workspaceName,checked_at AS checkedAt,capabilities_json AS capabilitiesJson,paused_until_ms AS pausedUntilMs,revision FROM notion_connection WHERE installation_id=?";
 const commentNameSelect = "SELECT name FROM notion_comment_names WHERE installation_id=? AND module_id=?";
-const bindingSelect = "SELECT module_id AS moduleId,binding_id AS bindingId,database_id AS databaseId,data_source_id AS dataSourceId,name FROM notion_bindings WHERE installation_id=?";
+const bindingSelect = "SELECT module_id AS moduleId,binding_id AS bindingId,database_id AS databaseId,data_source_id AS dataSourceId,name,columns_json AS columnsJson FROM notion_bindings WHERE installation_id=?";
+
+/**
+ * The matches stored for a binding, or undefined when there are none for the database it points at now. Matches saved for
+ * another data source (a binding moved by a Worker that does not know about matches) are ignored.
+ */
+function savedColumns(row: Pick<BindingRow, "dataSourceId" | "columnsJson"> | undefined): { matches: NotionColumnMatches; decided: Set<string> } | undefined {
+  if (!row?.columnsJson) return undefined;
+  try {
+    const saved = JSON.parse(row.columnsJson) as { dataSourceId?: unknown; matches?: unknown; decided?: unknown };
+    if (typeof saved.dataSourceId !== "string" || !sameNotionId(saved.dataSourceId, row.dataSourceId) || !isObject(saved.matches)) return undefined;
+    return { matches: saved.matches as NotionColumnMatches, decided: new Set(Array.isArray(saved.decided) ? saved.decided.filter((id): id is string => typeof id === "string") : []) };
+  } catch { return undefined; }
+}
+const savedMatches = (row: Pick<BindingRow, "dataSourceId" | "columnsJson"> | undefined) => savedColumns(row)?.matches;
+/**
+ * The stored form. `decided` lists the columns an Admin saw and chose for, including optional ones left unused; Core fills
+ * any other column from its exact name later (an automatic save decides nothing).
+ */
+const matchesJson = (dataSourceId: string, matches: NotionColumnMatches, decided: Iterable<string> = []) => JSON.stringify({ dataSourceId, matches, decided: [...decided] });
+/** Where each of a module's bindings points, for a relation column that must point at another of them. */
+const relationTargets = (rows: Iterable<Pick<BindingRow, "bindingId" | "dataSourceId">>) => Object.fromEntries([...rows].map((row) => [row.bindingId, row.dataSourceId]));
+/** A module's recorded IDs (`NotionColumnsOptions.known`) as choices: only columns and options the database still has. */
+function knownChoices(columns: readonly NotionColumnDefinition[], properties: readonly NotionProperty[], known: NotionColumnsOptions["known"]): NotionColumnChoices {
+  if (!isObject(known)) return {};
+  const used = new Set<string>();
+  return Object.fromEntries(columns.flatMap((column) => {
+    const entry = Object.hasOwn(known, column.id) ? known[column.id] : undefined;
+    const property = isObject(entry) && typeof entry.propertyId === "string" ? properties.find((item) => sameNotionPropertyId(item.id, entry.propertyId)) : undefined;
+    if (!property || used.has(property.id)) return [];
+    used.add(property.id);
+    const options = column.options && isObject(entry!.options) ? Object.fromEntries(column.options.flatMap((option) => {
+      const id = Object.hasOwn(entry!.options!, option.id) ? entry!.options![option.id] : undefined;
+      return typeof id === "string" && property.options?.some((item) => item.id === id) ? [[option.id, id]] : [];
+    })) : undefined;
+    return [[column.id, { propertyId: property.id, ...(options && Object.keys(options).length ? { options } : {}) }]];
+  }));
+}
+/** Suggestions as choices, without creating anything. */
+const choicesOf = (suggestions: Readonly<Record<string, NotionColumnSuggestion>>): NotionColumnChoices => Object.fromEntries(Object.entries(suggestions).map(([id, suggestion]) => [id, {
+  ...(suggestion.propertyId ? { propertyId: suggestion.propertyId } : {}),
+  ...(suggestion.options ? { options: Object.fromEntries(Object.entries(suggestion.options).flatMap(([option, hit]) => hit.optionId ? [[option, hit.optionId]] : [])) } : {}),
+}]));
 
 /** The saved capability record, with anything missing or malformed read as unknown. */
 export function parseNotionCapabilities(json: string | null | undefined): NotionCapabilities {
@@ -363,7 +439,32 @@ export function notionService(deps: NotionDeps, caller: NotionCaller): NotionSer
     async binding(bindingId) {
       declaredBinding(bindingId);
       const row = (await load()).bindings.get(bindingId);
-      return row ? { id: row.bindingId, databaseId: row.databaseId, dataSourceId: row.dataSourceId, name: row.name } : undefined;
+      if (!row) return undefined;
+      const columns = declaredBinding(bindingId).columns ? savedMatches(row) : undefined;
+      return { id: row.bindingId, databaseId: row.databaseId, dataSourceId: row.dataSourceId, name: row.name, ...(columns ? { columns } : {}) };
+    },
+    async columns(bindingId, options = {}) {
+      const declaredColumns = declaredBinding(bindingId, "retrieve").columns;
+      if (!declaredColumns) throw refusal("notion_not_declared", 403, "This module did not declare columns for that Notion database in its manifest.");
+      const row = await bound(bindingId, "retrieve");
+      const source = shared(await send("retrieve", "read", { path: `/data_sources/${row.dataSourceId}` }));
+      const properties = notionProperties(source);
+      const targets = relationTargets((await load()).bindings.values());
+      const saved = savedColumns(row);
+      // Saved matches, with what the Admin has not decided filled from exact names; without any, exact names only.
+      const exact = exactNotionColumns(declaredColumns, properties, targets);
+      const choices = fillUndecidedNotionColumns(declaredColumns, saved ? choicesFromMatches(declaredColumns, saved.matches) : knownChoices(declaredColumns, properties, options.known), exact, saved?.decided ?? new Set());
+      const { matches, problems } = checkNotionColumns(declaredColumns, properties, choices, targets);
+      if (!problems.length && JSON.stringify(matches) !== JSON.stringify(saved?.matches)) {
+        // Keep these matches by ID, so a rename in Notion later changes nothing. Written only over exactly what this call
+        // read (or nothing, or another database's leftovers), so an Admin's save made meanwhile is never overwritten.
+        try {
+          await deps.db.prepare(`UPDATE notion_bindings SET columns_json=? WHERE installation_id=? AND module_id=? AND binding_id=? AND data_source_id=? AND ${saved ? "columns_json=?" : "(columns_json IS NULL OR json_extract(columns_json,'$.dataSourceId') IS NOT ?)"}`)
+            .bind(matchesJson(row.dataSourceId, matches, saved?.decided), installationId, caller.moduleId, bindingId, row.dataSourceId, saved ? row.columnsJson : row.dataSourceId).run();
+        } catch { /* The matches still hold for this call; the next check saves them. */ }
+      }
+      const messages = problems.map((problem) => notionColumnProblemText(problem, declaredColumns));
+      return { matches, problems: problems.map((problem, index) => ({ ...problem, message: messages[index]! })), messages, source };
     },
     async dataSource(bindingId) {
       const row = await bound(bindingId, "retrieve");
@@ -510,6 +611,10 @@ export function notionService(deps: NotionDeps, caller: NotionCaller): NotionSer
 export type NotionBindingStatus = {
   readonly moduleId: string; readonly moduleLabel: string; readonly id: string; readonly label: string; readonly reason: string; readonly required: boolean;
   readonly operations: readonly ModuleNotionOperation[]; readonly bound: boolean; readonly databaseId: string | null; readonly dataSourceId: string | null; readonly name: string; readonly link: string | null;
+  /** The columns the module declared (SDK 1.12.0), or null when it checks the layout itself. */
+  readonly columns: readonly NotionColumnDefinition[] | null;
+  /** For a binding with columns and a database: the saved matches, or null until an Admin (or an exact-name check) saves them. */
+  readonly matches: NotionColumnMatches | null;
 };
 export type NotionIntegrationStatus = {
   readonly saved: boolean; readonly enabled: boolean; readonly readable: boolean; readonly encryption: boolean;
@@ -530,7 +635,11 @@ export async function notionIntegrationStatus(deps: NotionDeps, modules: NotionM
     capabilities: connection ? parseNotionCapabilities(connection.capabilitiesJson) : unknownCapabilities, revision: connection?.revision ?? 0,
     bindings: modules.filter((module) => module.available).flatMap((module) => (module.notion?.bindings ?? []).map((binding): NotionBindingStatus => {
       const row = rows.get(`${module.id}:${binding.id}`);
-      return { moduleId: module.id, moduleLabel: module.label, id: binding.id, label: binding.label, reason: binding.reason, required: binding.required, operations: [...binding.operations], bound: Boolean(row), databaseId: row?.databaseId ?? null, dataSourceId: row?.dataSourceId ?? null, name: row?.name ?? "", link: row ? notionLink(row.databaseId) : null };
+      return {
+        moduleId: module.id, moduleLabel: module.label, id: binding.id, label: binding.label, reason: binding.reason, required: binding.required, operations: [...binding.operations],
+        bound: Boolean(row), databaseId: row?.databaseId ?? null, dataSourceId: row?.dataSourceId ?? null, name: row?.name ?? "", link: row ? notionLink(row.databaseId) : null,
+        columns: binding.columns ? [...binding.columns] : null, matches: binding.columns ? savedMatches(row) ?? null : null,
+      };
     })),
   };
 }
@@ -647,51 +756,238 @@ export async function removeNotionConnection(deps: NotionDeps): Promise<void> {
   await deps.db.prepare("DELETE FROM notion_connection WHERE installation_id=?").bind(installationId).run();
 }
 
-export type NotionBindingResult = { readonly bound: true } | { readonly bound: false; readonly dataSources: readonly { readonly id: string; readonly name: string }[] };
+export type NotionBindingResult =
+  | { readonly bound: true; readonly created?: { readonly columns: readonly string[]; readonly options: number } }
+  | { readonly bound: false; readonly dataSources: readonly { readonly id: string; readonly name: string }[] };
+/** What an Admin sees before matching columns: the database, its columns, Core's suggestions and any saved matches. */
+export type NotionColumnsPreview =
+  | { readonly bound: false; readonly dataSources: readonly { readonly id: string; readonly name: string }[] }
+  | {
+    readonly bound: true;
+    readonly database: { readonly databaseId: string; readonly dataSourceId: string; readonly name: string; readonly link: string };
+    readonly properties: readonly NotionProperty[];
+    readonly suggestions: Readonly<Record<string, NotionColumnSuggestion>>;
+    /** The saved matches when this is the database already chosen, else null. */
+    readonly matches: NotionColumnMatches | null;
+    /** The columns an Admin decided when saving them; others are filled from their exact names. Null without matches. */
+    readonly decided: readonly string[] | null;
+    /** Problems with the saved matches against the database as it is now; empty without saved matches. */
+    readonly problems: readonly NotionColumnProblem[];
+    /** Where the module's other bindings point, for relation columns. */
+    readonly relationTargets: Readonly<Record<string, string>>;
+  };
 
-/**
- * `PUT /admin/integrations/notion/bindings/{moduleId}/{bindingId}` with `{ database, dataSourceId? }`: choose the Notion
- * database for a binding a module declared. `database` is a Notion link or ID. Core reads the database (which the
- * connection must have been added to) and its data source, so a saved binding is one the token can read. A database with
- * several data sources answers with the list until `dataSourceId` names one.
- */
-export async function setNotionBinding(deps: NotionDeps, modules: NotionModules, moduleId: string, bindingId: string, value: unknown): Promise<NotionBindingResult> {
+/** The declared binding an Admin route names, or 404. */
+function declaredFor(modules: NotionModules, moduleId: string, bindingId: string) {
   const module = modules.find((item) => item.id === moduleId && item.available);
   const binding = module?.notion?.bindings.find((item) => item.id === bindingId);
   if (!binding) throw new HttpError(404, "That module did not declare this Notion database");
-  if (!isObject(value) || Object.keys(value).some((key) => key !== "database" && key !== "dataSourceId")) throw new HttpError(400, "Send only database and dataSourceId");
-  const parsed = parseNotionId(value.database);
-  if (!parsed.ok) throw new HttpError(400, parsed.error);
-  const wantedSource = value.dataSourceId === undefined ? undefined : formatNotionId(value.dataSourceId);
-  if (value.dataSourceId !== undefined && !wantedSource) throw new HttpError(400, "Choose one of the database's data sources");
+  return binding;
+}
+
+/** The saved token for an Admin request, refused in words an Admin can act on when there is none to use. */
+async function adminConnection(deps: NotionDeps, action: string) {
   const connection = await deps.db.prepare(connectionSelect).bind(installationId).first<ConnectionRow>();
-  if (!connection) throw new HttpError(409, "Connect Notion before choosing a database");
-  if (connection.enabled !== 1) throw new HttpError(409, "Turn the Notion connection on before choosing a database");
+  if (!connection) throw new HttpError(409, `Connect Notion before ${action}`);
+  if (connection.enabled !== 1) throw new HttpError(409, `Turn the Notion connection on before ${action}`);
   const token = await tokenOf(deps.credentials, connection.ciphertext, connection.iv);
-  if (!token) throw new HttpError(409, "The saved Notion token can't be read. Save it again before choosing a database.");
+  if (!token) throw new HttpError(409, `The saved Notion token can't be read. Save it again before ${action}.`);
   const known = { ...parseNotionCapabilities(connection.capabilitiesJson) };
-  const read = async (operation: string, path: string) => {
-    try { const body = await adminRequest(deps, token, connection.ciphertext, operation, { path }); await connectionRecords(deps, connection.ciphertext).capability(known, "read", "ok"); return body; }
+  /** One Admin request, recording what it shows about `capability`; Notion's refusals become fixed text an Admin can act on. */
+  const call = async (operation: string, capability: NotionCapability, request: NotionRequest) => {
+    try { const body = await adminRequest(deps, token, connection.ciphertext, operation, request); await connectionRecords(deps, connection.ciphertext).capability(known, capability, "ok"); return body; }
     catch (error) {
       if (!(error instanceof NotionError)) throw error;
-      if (error.providerStatus === 403) await connectionRecords(deps, connection.ciphertext).capability(known, "read", "refused");
+      if (error.providerStatus === 403) await connectionRecords(deps, connection.ciphertext).capability(known, capability, "refused");
       // The client's messages are fixed text an Admin can act on; 4xx answers are about this database or the connection.
       throw new HttpError(error.providerStatus === 429 ? 429 : error.providerStatus !== undefined && error.providerStatus >= 400 && error.providerStatus < 500 ? 400 : 502, error.message);
     }
   };
-  const database = await read("bind.database", `/databases/${parsed.id}`);
-  const dataSources = (Array.isArray(database.data_sources) ? database.data_sources as NotionJson[] : []).flatMap((source) => { const id = formatNotionId(source?.id); return id ? [{ id, name: String(source?.name ?? "").trim().slice(0, 200) }] : []; });
-  if (!dataSources.length) throw new HttpError(400, "No data source was found. Use the original database's link, not a page containing a linked view.");
-  const selected = wantedSource ? dataSources.find((source) => source.id === wantedSource) : dataSources.length === 1 ? dataSources[0] : undefined;
-  if (wantedSource && !selected) throw new HttpError(400, "Choose one of the database's data sources");
-  if (!selected) return { bound: false, dataSources };
-  const source = await read("bind.data_source", `/data_sources/${selected.id}`);
-  const name = (selected.name || plainTitle(source.title)).trim().slice(0, 200);
+  return { read: (operation: string, path: string) => call(operation, "read", { path }), call };
+}
+
+/**
+ * Read the database a link names and pick its data source: `{ dataSources }` when it has several and none was named.
+ * Two requests (one when it stops at the list).
+ */
+async function readChosenDatabase(read: (operation: string, path: string) => Promise<NotionJson>, value: Record<string, unknown>) {
+  const parsed = parseNotionId(value.database);
+  if (!parsed.ok) throw new HttpError(400, parsed.error);
+  const wantedSource = value.dataSourceId === undefined ? undefined : formatNotionId(value.dataSourceId);
+  if (value.dataSourceId !== undefined && !wantedSource) throw new HttpError(400, "Choose one of the database's data sources");
+  return { parsed, wantedSource, async load() {
+    const database = await read("bind.database", `/databases/${parsed.id}`);
+    const dataSources = (Array.isArray(database.data_sources) ? database.data_sources as NotionJson[] : []).flatMap((source) => { const id = formatNotionId(source?.id); return id ? [{ id, name: String(source?.name ?? "").trim().slice(0, 200) }] : []; });
+    if (!dataSources.length) throw new HttpError(400, "No data source was found. Use the original database's link, not a page containing a linked view.");
+    const selected = wantedSource ? dataSources.find((source) => source.id === wantedSource) : dataSources.length === 1 ? dataSources[0] : undefined;
+    if (wantedSource && !selected) throw new HttpError(400, "Choose one of the database's data sources");
+    if (!selected) return { dataSources } as const;
+    const source = await read("bind.data_source", `/data_sources/${selected.id}`);
+    return { selected, source, name: (selected.name || plainTitle(source.title)).trim().slice(0, 200) } as const;
+  } };
+}
+
+/** Where a module's bindings other than `bindingId` point now. */
+async function otherTargets(deps: NotionDeps, moduleId: string, bindingId: string): Promise<Record<string, string>> {
+  const rows = rowsOf<BindingRow>(await deps.db.prepare(`${bindingSelect} AND module_id=?`).bind(installationId, moduleId).all());
+  return relationTargets(rows.filter((row) => row.bindingId !== bindingId));
+}
+
+/**
+ * `POST /admin/integrations/notion/bindings/{moduleId}/{bindingId}/columns` with `{ database?, dataSourceId? }`, for a
+ * binding that declared columns: the database's columns and Core's suggestion for each module column, so the Admin can
+ * confirm them before anything is saved. Without `database`, the database chosen now. Nothing is written. At most two
+ * Notion requests.
+ */
+export async function previewNotionColumns(deps: NotionDeps, modules: NotionModules, moduleId: string, bindingId: string, value: unknown): Promise<NotionColumnsPreview> {
+  const binding = declaredFor(modules, moduleId, bindingId);
+  if (!binding.columns) throw new HttpError(404, "That Notion database has no columns to match");
+  if (!isObject(value) || Object.keys(value).some((key) => key !== "database" && key !== "dataSourceId")) throw new HttpError(400, "Send only database and dataSourceId");
+  const row = await deps.db.prepare(`${bindingSelect} AND module_id=? AND binding_id=?`).bind(installationId, moduleId, bindingId).first<BindingRow>();
+  if (value.database === undefined && !row) throw new HttpError(409, "Choose the database first");
+  const { read } = await adminConnection(deps, "reading a database");
+  const chosen = await readChosenDatabase(read, value.database === undefined ? { database: row!.databaseId, dataSourceId: row!.dataSourceId } : value);
+  const loaded = await chosen.load();
+  if (!("selected" in loaded)) return { bound: false, dataSources: loaded.dataSources! };
+  const properties = notionProperties(loaded.source);
+  const targets = await otherTargets(deps, moduleId, bindingId);
+  const saved = row && sameNotionId(row.dataSourceId, loaded.selected!.id) ? savedColumns(row) : undefined;
+  const matches = saved?.matches ?? null;
+  const problems = saved ? checkNotionColumns(binding.columns, properties, fillUndecidedNotionColumns(binding.columns, choicesFromMatches(binding.columns, saved.matches), exactNotionColumns(binding.columns, properties, targets), saved.decided), targets).problems : [];
+  return {
+    bound: true, database: { databaseId: chosen.parsed.id, dataSourceId: loaded.selected!.id, name: loaded.name!, link: notionLink(chosen.parsed.id) },
+    properties, suggestions: suggestNotionColumns(binding.columns, properties, targets), matches, decided: saved ? [...saved.decided] : null, problems, relationTargets: targets,
+  };
+}
+
+const maximumChoiceText = 200;
+/** An Admin's column choices, checked for shape against what the module declared. */
+function choicesIn(value: unknown, columns: readonly NotionColumnDefinition[]): NotionColumnChoices {
+  const bad = () => new HttpError(400, "The column choices are not valid. Reload the page and choose again.");
+  if (!isObject(value) || Object.keys(value).some((id) => !columns.some((column) => column.id === id))) throw bad();
+  const choices: Record<string, NotionColumnChoice> = {};
+  for (const column of columns) {
+    const choice = value[column.id];
+    if (choice === undefined) { choices[column.id] = {}; continue; }
+    if (!isObject(choice) || Object.keys(choice).some((key) => !["propertyId", "create", "options"].includes(key))) throw bad();
+    if (choice.propertyId !== undefined && (typeof choice.propertyId !== "string" || !choice.propertyId || choice.propertyId.length > maximumChoiceText)) throw bad();
+    if (choice.create !== undefined && (typeof choice.create !== "string" || choice.create.length > maximumChoiceText)) throw bad();
+    if (choice.propertyId !== undefined && choice.create !== undefined) throw bad();
+    let options: Record<string, string | { create: true }> | undefined;
+    if (choice.options !== undefined) {
+      if (!isObject(choice.options) || !column.options || Object.keys(choice.options).some((id) => !column.options!.some((option) => option.id === id))) throw bad();
+      options = {};
+      for (const [id, picked] of Object.entries(choice.options)) {
+        if (typeof picked === "string" && picked && picked.length <= maximumChoiceText) options[id] = picked;
+        else if (isObject(picked) && Object.keys(picked).length === 1 && picked.create === true) options[id] = { create: true };
+        else throw bad();
+      }
+    }
+    choices[column.id] = { ...(choice.propertyId !== undefined ? { propertyId: choice.propertyId } : {}), ...(choice.create !== undefined ? { create: choice.create } : {}), ...(options ? { options } : {}) };
+  }
+  return choices;
+}
+
+/** Notion's property settings for a new column of one type, with any options the module writes. */
+function newColumnSettings(type: string, optionLabels: readonly string[]): Record<string, unknown> {
+  if (type === "number") return { number: { format: "number" } };
+  if (type === "select" || type === "multi_select") return { [type]: { options: optionLabels.map((name) => ({ name })) } };
+  return { [type]: {} };
+}
+
+/**
+ * `PUT /admin/integrations/notion/bindings/{moduleId}/{bindingId}` with `{ database, dataSourceId?, columns? }`: choose
+ * the Notion database for a binding a module declared. `database` is a Notion link or ID. Core reads the database (which
+ * the connection must have been added to) and its data source, so a saved binding is one the token can read. A database
+ * with several data sources answers with the list until `dataSourceId` names one.
+ *
+ * For a binding that declared columns, `columns` holds the Admin's choice for each (SDK 1.12.0): an existing column, a
+ * new column to create, or none for an optional one, and for declared options an existing option or one to create. Core
+ * checks every choice against the database as it is now, creates what was asked for in one request (it only ever adds
+ * columns and options; it never renames, retypes or removes anything), and saves the database with the matches. Any
+ * problem refuses the whole save before anything is created. Without `columns`, the database is saved with no matches
+ * and columns are matched by their exact names on the module's next check.
+ */
+export async function setNotionBinding(deps: NotionDeps, modules: NotionModules, moduleId: string, bindingId: string, value: unknown): Promise<NotionBindingResult> {
+  const binding = declaredFor(modules, moduleId, bindingId);
+  if (!isObject(value) || Object.keys(value).some((key) => key !== "database" && key !== "dataSourceId" && key !== "columns")) throw new HttpError(400, "Send only database, dataSourceId and columns");
+  if (value.columns !== undefined && !binding.columns) throw new HttpError(400, "That Notion database has no columns to match");
+  const choices = value.columns === undefined ? undefined : choicesIn(value.columns, binding.columns!);
+  const { read, call } = await adminConnection(deps, "choosing a database");
+  const chosen = await readChosenDatabase(read, value);
+  const loaded = await chosen.load();
+  if (!("selected" in loaded)) return { bound: false, dataSources: loaded.dataSources! };
+  const selected = loaded.selected!;
+  let columnsJson: string | null = null;
+  let created: { columns: string[]; options: number } | undefined;
+  if (choices && binding.columns) {
+    const columns = binding.columns;
+    const targets = await otherTargets(deps, moduleId, bindingId);
+    let properties = notionProperties(loaded.source);
+    // What to create. Names are checked against the columns as they are now, and against each other.
+    const additions: Record<string, unknown> = {}; const newNames = new Set<string>(); let optionCount = 0;
+    for (const column of columns) {
+      const choice = choices[column.id]!;
+      if (choice.create !== undefined) {
+        const type = notionCreateType(column);
+        if (!type) throw new HttpError(400, `Core can't create a column for ${column.label}. Create it in Notion, then read the columns again.`);
+        let name: string;
+        try { name = checkNewNotionColumnName(choice.create, properties); } catch (error) { throw new HttpError(400, (error as Error).message); }
+        if (newNames.has(name.toLowerCase())) throw new HttpError(400, `Two new columns can't both be named "${name}".`);
+        newNames.add(name.toLowerCase());
+        const labels = (column.options ?? []).filter((option) => isObject(choice.options?.[option.id])).map((option) => option.label);
+        if (labels.length && !notionOptionsCreatable(type)) throw new HttpError(400, `Add the ${column.label} options in Notion.`);
+        optionCount += labels.length;
+        additions[name] = newColumnSettings(type, labels);
+        continue;
+      }
+      const wanted = (column.options ?? []).filter((option) => isObject(choice.options?.[option.id]));
+      if (!wanted.length || !choice.propertyId) continue;
+      const property = properties.find((item) => item.id === choice.propertyId);
+      if (!property) continue; // Reported as missing by the check below.
+      if (!notionOptionsCreatable(property.type)) throw new HttpError(400, `Core can't add options to the ${property.name} column. Add them in Notion, then read the columns again.`);
+      const existing = property.options ?? [];
+      const names = wanted.map((option) => option.label);
+      const clash = names.find((name) => existing.some((item) => item.name.toLowerCase() === name.toLowerCase()));
+      if (clash) throw new HttpError(400, `The ${property.name} column already has the option "${clash}". Choose it.`);
+      optionCount += names.length;
+      // Notion replaces a select's options with the list it is sent, so every existing option is sent back by its ID.
+      // Keyed by the column's name, unique in its database, rather than by its ID, which Notion may report percent-encoded.
+      additions[property.name] = { [property.type]: { options: [...existing.map((option) => ({ id: option.id, name: option.name })), ...names.map((name) => ({ name }))] } };
+    }
+    // Everything but what is about to be created must already fit; nothing is created for a save that would be refused.
+    const before = pendingNotionProblems(columns, properties, choices, targets);
+    if (before.length) throw new HttpError(422, "Some columns need another choice. Nothing was changed in Notion.", before.map((problem) => notionColumnProblemText(problem, columns)), "notion_columns_unmatched");
+    if (Object.keys(additions).length) {
+      const until = await deps.deliveryPausedUntil?.();
+      if (until !== null && until !== undefined) throw new HttpError(409, "Outbound delivery is paused, so nothing was created in Notion. Try again once it resumes.");
+      const updated = await call("bind.columns", "update", { path: `/data_sources/${selected.id}`, method: "PATCH", body: { properties: additions } });
+      // The answer is the data source with its new columns; read it again if Notion left them out.
+      properties = notionProperties(isObject(updated.properties) ? updated : await read("bind.data_source", `/data_sources/${selected.id}`));
+      created = { columns: [...newNames].map((lower) => Object.keys(additions).find((name) => name.toLowerCase() === lower)!), options: optionCount };
+    }
+    // Every created column and option now has an ID: resolve them by name and check the whole set again.
+    const final: Record<string, NotionColumnChoice> = {};
+    for (const column of columns) {
+      const choice = choices[column.id]!;
+      const propertyId = choice.create !== undefined ? properties.find((item) => item.name.toLowerCase() === choice.create!.trim().toLowerCase())?.id : choice.propertyId;
+      const property = properties.find((item) => item.id === propertyId);
+      const options = choice.options && Object.fromEntries(Object.entries(choice.options).map(([id, picked]) => {
+        if (typeof picked === "string") return [id, picked];
+        const label = column.options!.find((option) => option.id === id)!.label;
+        return [id, property?.options?.find((option) => option.name === label)?.id ?? ""];
+      }).filter(([, picked]) => picked));
+      final[column.id] = { ...(propertyId ? { propertyId } : {}), ...(options ? { options } : {}) };
+    }
+    const checked = checkNotionColumns(columns, properties, final, targets);
+    if (checked.problems.length) throw new HttpError(502, "Notion did not confirm every new column. Read the columns again and check them.", checked.problems.map((problem) => notionColumnProblemText(problem, columns)), "notion_columns_unconfirmed");
+    columnsJson = matchesJson(selected.id, checked.matches, columns.map((column) => column.id));
+  }
   const at = new Date(deps.now()).toISOString();
-  await deps.db.prepare(`INSERT INTO notion_bindings(installation_id,module_id,binding_id,database_id,data_source_id,name,revision,updated_at) VALUES(?,?,?,?,?,?,0,?)
-    ON CONFLICT(installation_id,module_id,binding_id) DO UPDATE SET database_id=excluded.database_id,data_source_id=excluded.data_source_id,name=excluded.name,revision=notion_bindings.revision+1,updated_at=excluded.updated_at`)
-    .bind(installationId, moduleId, bindingId, parsed.id, selected.id, name, at).run();
-  return { bound: true };
+  await deps.db.prepare(`INSERT INTO notion_bindings(installation_id,module_id,binding_id,database_id,data_source_id,name,revision,updated_at,columns_json) VALUES(?,?,?,?,?,?,0,?,?)
+    ON CONFLICT(installation_id,module_id,binding_id) DO UPDATE SET database_id=excluded.database_id,data_source_id=excluded.data_source_id,name=excluded.name,revision=notion_bindings.revision+1,updated_at=excluded.updated_at,columns_json=excluded.columns_json`)
+    .bind(installationId, moduleId, bindingId, chosen.parsed.id, selected.id, loaded.name!, at, columnsJson).run();
+  return { bound: true, ...(created ? { created } : {}) };
 }
 
 /** `DELETE /admin/integrations/notion/bindings/{moduleId}/{bindingId}`: the module loses that database until one is chosen again. */

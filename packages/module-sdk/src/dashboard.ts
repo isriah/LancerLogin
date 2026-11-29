@@ -51,7 +51,8 @@ export { ReportingStartDateField } from "../../../apps/dashboard/src/reporting-s
 /**
  * The picker for one Notion database a module declared in its manifest `notion.bindings`, for an Admin-only setup or
  * settings page. The Admin pastes the database's link; Core checks that its Notion connection can read it and stores the
- * choice. `onChanged` reports whether the binding has a database. Since module SDK 1.8.0.
+ * choice. `onChanged` reports whether the binding has a database. Since module SDK 1.8.0. From SDK 1.12.0, a binding that
+ * declared `columns` shows the column-matching table, and `onChanged` gets a second argument, `ready`: chosen and matched.
  */
 export { NotionBindingField } from "../../../apps/dashboard/src/notion-binding-field.tsx";
 /**

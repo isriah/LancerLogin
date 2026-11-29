@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useFocusAfterRender, useModalFocus } from "./modal-focus";
-import { confirmIdentityWithPassword, IdentityConfirmation, request, RequestError, type PluginState } from "./plugin-management";
+import { confirmIdentityWithPassword, IdentityConfirmation, request, RequestError, type IdentityOptions } from "./plugin-management";
 
 type ProviderState = "missing" | "unsupported" | "disabled" | "setup-required" | "ready";
 export type ModuleAccessUse = {
@@ -13,7 +13,7 @@ export type ModuleAccessUse = {
   grantable: string[];
   grant: { id: string; operations: string[]; grantedAt: string; grantedBy: string | null; current: boolean } | null;
 };
-export type ModuleAccessState = { uses: ModuleAccessUse[]; reauthentication: PluginState["reauthentication"] };
+export type ModuleAccessState = { uses: ModuleAccessUse[]; reauthentication: IdentityOptions };
 type Review = { action: "grant" | "revoke"; use: ModuleAccessUse };
 
 const providerName = (use: ModuleAccessUse) => use.provider.label ?? use.provider.id;

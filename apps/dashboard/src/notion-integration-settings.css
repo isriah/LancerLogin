@@ -37,3 +37,43 @@
 .notion-people-form > label { display: grid; gap: var(--space-1); min-width: 0; margin: 0; }
 .notion-people-form > label.integration-toggle,.notion-people-form > label.notion-people-choice { display: flex; align-items: center; gap: var(--space-2); }
 .notion-people-overview .notion-capabilities strong { font-variant-numeric: tabular-nums; }
+/* Column matching (SDK 1.12.0): what a module needs, the Admin's column for each, and whether it matches. */
+.notion-columns-form { display: grid; gap: var(--space-3); min-width: 0; }
+.notion-columns-form > p,.notion-columns > div.ui-status p { margin: 0; }
+.notion-columns > div.ui-status { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid currentColor; border-radius: var(--radius-control); font-size: var(--text-small); }
+.notion-columns > div.ui-status ul { margin: var(--space-2) 0 0; padding-left: 1.25rem; }
+.notion-columns-form p.ui-status { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid currentColor; border-radius: var(--radius-control); font-size: var(--text-small); }
+.notion-columns-form p.ui-status:not([data-tone]),.notion-columns-form p.ui-status[data-tone="neutral"] { border-color: var(--ui-border); color: var(--ui-text-muted); }
+.notion-columns-link-button { min-height: 0 !important; margin: 0 0 0 var(--space-3) !important; padding: 0 !important; border: 0 !important; color: var(--primary) !important; background: none !important; font-size: var(--text-small); font-weight: 750; text-decoration: underline; cursor: pointer; }
+.notion-columns-table-wrap { min-width: 0; border: 1px solid var(--ui-border); border-radius: var(--radius-card); overflow: hidden; }
+.notion-columns-table { table-layout: fixed; }
+.notion-columns-table th:nth-child(1) { width: 34%; }
+.notion-columns-table th:nth-child(3) { width: 11rem; }
+.notion-columns-table tbody th { color: var(--ui-text); font-size: var(--text-body); font-weight: 400; vertical-align: top; }
+.notion-columns-table td { vertical-align: top; }
+.notion-columns-table tbody tr:last-child > * { border-bottom: 0; }
+.notion-columns-need { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.notion-columns-type { padding: 0 var(--space-2); border: 1px solid var(--ui-border); border-radius: var(--radius-pill); color: var(--ui-text-muted); font-size: var(--text-caption); font-weight: 800; }
+.notion-columns-help { display: block; margin-top: var(--space-1); }
+.notion-columns-pick { display: grid; gap: var(--space-2); }
+.notion-columns-pick .field-help { margin: 0; }
+.notion-columns-new-name { display: grid; gap: var(--space-1); margin: 0; color: var(--ui-text-muted); font-size: var(--text-small); }
+.notion-columns-table .status-pill { border: 1px solid currentColor; }
+.notion-columns-table .status-pill:not([data-tone]) { color: var(--ui-text-muted); background: var(--ui-surface-subtle); }
+.notion-columns-option > * { background: var(--ui-surface-subtle); }
+.notion-columns-option th { padding-left: var(--space-6); font-size: var(--text-small); }
+.notion-columns-flagged > * { background: var(--ui-error-surface); }
+.notion-columns-unused > summary { width: fit-content; font-size: var(--text-small); font-weight: 750; }
+.notion-columns-unused ul { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-3) 0; padding: 0; list-style: none; }
+.notion-columns-unused li { padding: var(--space-1) var(--space-3); border: 1px solid var(--ui-border); border-radius: var(--radius-pill); color: var(--ui-text-muted); font-size: var(--text-small); }
+.notion-columns-unused li strong { color: var(--ui-text); }
+.notion-columns-unused p { margin: 0; }
+@media (max-width: 720px) {
+  .notion-columns-table,.notion-columns-table tbody,.notion-columns-table tr,.notion-columns-table th,.notion-columns-table td { display: block; width: auto !important; }
+  .notion-columns-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+  .notion-columns-table tr { display: grid; gap: var(--space-2); padding: var(--space-3); border-bottom: 1px solid var(--ui-border); }
+  .notion-columns-table tr > * { padding: 0; border: 0; background: none; }
+  .notion-columns-option,.notion-columns-option > * { background: var(--ui-surface-subtle); }
+  .notion-columns-option th { padding-left: 0; }
+  .notion-columns-flagged { background: var(--ui-error-surface); }
+}

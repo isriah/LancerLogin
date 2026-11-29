@@ -7,6 +7,17 @@ import { validNotionUrl } from "../../../packages/shared/src/notion-ids.ts";
 // rendered as text; a link is used only when it is an https link on one of Notion's own hosts.
 
 export const notionPeoplePath = "/admin/integrations/notion/people";
+/** What these helpers read of one of Core's Notion bindings on the Notion card's status (NotionBindingStatus). */
+export type CoreNotionBinding = { id: string; bound: boolean; dataSourceId: string | null; columns: readonly unknown[] | null; matches: Readonly<Record<string, { propertyId: string }>> | null };
+/** A binding's database and its saved column matches as one key, so a change to either is noticed. */
+export const notionBindingKey = (binding: CoreNotionBinding) => `${binding.id}:${binding.dataSourceId ?? ""}:${binding.matches ? Object.entries(binding.matches).map(([column, match]) => `${column}=${match.propertyId}`).sort().join(",") : ""}`;
+/** People is chosen and, where it declares columns, its matches are saved: what the verify needs before it can pass. */
+export const notionPeopleReady = (bindings: readonly CoreNotionBinding[]) => { const people = bindings.find((binding) => binding.id === "people"); return Boolean(people?.bound && (!people.columns || people.matches)); };
+/**
+ * People was verified before Core kept column matches (an installation upgraded from before): one verify records, by ID,
+ * the columns People matching already uses, even ones renamed since, before the table is shown.
+ */
+export const notionPeopleNeedsAdoption = (bindings: readonly CoreNotionBinding[], verifiedAt: string | null | undefined) => { const people = bindings.find((binding) => binding.id === "people"); return Boolean(people?.bound && people.columns && !people.matches && verifiedAt); };
 
 export type NotionPeoplePhase = "read" | "write" | "scan" | "suggest";
 export type NotionPeopleCounts = { created: number; updated: number; unticked: number; suggested: number };
@@ -50,8 +61,8 @@ export function notionPeopleProblemText(status: Pick<NotionPeopleStatus, "proble
     case "notion_not_configured": return "Save the Notion integration token above first.";
     case "notion_unreadable": return "The saved Notion token can't be read. Save it again above first.";
     case "notion_disabled": return "The Notion connection is turned off. Turn it on above first.";
-    case "people_unbound": return "Choose the People database, then select Verify databases.";
-    case "not_verified": return "The chosen databases have not been checked yet, or one was changed since. Select Verify databases.";
+    case "people_unbound": return "Choose the People database and match its columns.";
+    case "not_verified": return "The chosen databases or the People columns changed since they were last checked. They are checked as soon as every People column is matched, or select Verify databases.";
     case "notion_token_rejected": return `Notion rejected the saved token${when}. Save a new token above.`;
     case "notion_access_lost": return `Notion refused access to the People database${when}. In Notion, add the integration to the database and check what it may do, then select Verify databases.`;
     default: return "People matching can't use Notion yet. Select Verify databases.";

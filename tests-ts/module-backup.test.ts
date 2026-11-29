@@ -160,7 +160,8 @@ test("installation backups carry the Notion connection and chosen databases from
   db.raw.exec("INSERT INTO notion_comment_names(installation_id,module_id,name,updated_at) VALUES ('primary','attendance','Test Team 0000','2026-11-26T00:00:00.000Z'),('primary','part-requests','Test Parts Desk','2026-11-26T00:00:00.000Z')");
   const commentName = db.rows("SELECT * FROM notion_comment_names WHERE module_id='attendance'")[0];
   const { paused_until_ms: _paused, ...connection } = db.rows("SELECT * FROM notion_connection")[0]!;
-  const binding = db.rows("SELECT * FROM notion_bindings WHERE module_id='attendance'")[0];
+  // Column matches (migration 0111) never travel: after a restore, exact names are matched again on the module's next check.
+  const { columns_json: _matches, ...binding } = db.rows("SELECT * FROM notion_bindings WHERE module_id='attendance'")[0]!;
   const backup = await client.backup("installation");
   assert.equal(backup.schemaVersion, 55);
   assert.deepEqual(backup.tables.notion_connection, [connection], "the ciphertext, IV, switch and record travel; the rate-limit pause does not");
@@ -183,7 +184,7 @@ test("installation backups carry the Notion connection and chosen databases from
   db.raw.exec("DELETE FROM notion_connection; DELETE FROM notion_bindings; DELETE FROM notion_comment_names");
   assert.equal((await client.restore(backup)).status, 200);
   assert.deepEqual(db.rows("SELECT * FROM notion_connection"), [{ ...connection, paused_until_ms: 0 }], "the connection restores unchanged, with no pause");
-  assert.deepEqual(db.rows("SELECT * FROM notion_bindings"), [binding]);
+  assert.deepEqual(db.rows("SELECT * FROM notion_bindings"), [{ ...binding, columns_json: null }], "restored without column matches");
   assert.deepEqual(db.rows("SELECT * FROM notion_comment_names"), [commentName], "the comment name restores unchanged");
   // This installation's integration key cannot decrypt the restored token: saved, but unreadable until saved again.
   const status = await (await client.call("/admin/integrations/notion")).json() as Record<string, any>;
@@ -200,7 +201,7 @@ test("installation backups carry the Notion connection and chosen databases from
   assert.deepEqual(schema53Backup.ownership, schema53Golden.installation.ownership, "the shaped archive carries the schema 53 ownership");
   assert.equal("notion_comment_names" in schema53Backup.tables, false);
   const restored53 = await client.restore(schema53Backup); assert.equal(restored53.status, 200, await restored53.clone().text());
-  assert.deepEqual(db.rows("SELECT * FROM notion_connection"), [{ ...connection, paused_until_ms: 0 }]); assert.deepEqual(db.rows("SELECT * FROM notion_bindings"), [binding]);
+  assert.deepEqual(db.rows("SELECT * FROM notion_connection"), [{ ...connection, paused_until_ms: 0 }]); assert.deepEqual(db.rows("SELECT * FROM notion_bindings"), [{ ...binding, columns_json: null }]);
   assert.equal(db.count("SELECT COUNT(*) AS n FROM notion_comment_names"), 0, "a schema 53 backup restores with no comment names");
 
   const legacy = structuredClone(backup); legacy.schemaVersion = 52; omitContestResubmissionFields(legacy);

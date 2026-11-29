@@ -23,7 +23,7 @@ async function setup(page: Page, installed = "1.2.6", setting = { channel: "stab
 }
 const track = (page: Page) => page.getByLabel("Track", { exact: true });
 const confirmBeta = async (page: Page) => { await page.getByRole("checkbox", { name: /I understand beta/ }).check(); await page.getByRole("button", { name: "Switch to Beta" }).click(); };
-const updateAction = (page: Page) => page.getByRole("button", { name: /^Back up and update to / });
+const updateAction = (page: Page) => page.getByRole("button", { name: /^Update to / });
 
 test("track selection requires consent, starts no update and never offers a downgrade on opt-out", async ({ page }) => {
   const state = await setup(page, "2.0.0-beta.1"); await page.goto("/settings/updates");
@@ -86,7 +86,7 @@ test("other tabs refresh server settings without accepting browser authority, an
 test("beta option reveals matching notes and preserves backup-first and controller bootstrap errors", async ({ page }) => {
   const state = await setup(page); await page.goto("/settings/updates");
   await track(page).selectOption("beta"); await confirmBeta(page);
-  const prepare = page.getByRole("button", { name: "Back up and update to 2.0.0-beta.1" }); await expect(prepare).toBeEnabled();
+  const prepare = page.getByRole("button", { name: "Update to 2.0.0-beta.1" }); await expect(prepare).toBeEnabled();
   await expect(page.locator(".web-update-pill")).toHaveText("Update available");
   await expect(page.getByText("Example beta notes")).toBeVisible(); await prepare.click();
   await expect(page.getByText(/Beta updates need the current update controller/)).toBeVisible();

@@ -209,12 +209,12 @@ test("an Admin sets up people matching and watches a sync from queued to finishe
   // A database name from Notion is text, never markup.
   await expect(section.getByRole("link", { name: /<img src=x/ })).toBeVisible();
   expect(await page.evaluate(() => document.body.dataset.injected)).toBeUndefined();
-  await expect(section.getByRole("status").filter({ hasText: "Verify databases" })).toHaveText("The chosen databases have not been checked yet, or one was changed since. Select Verify databases.");
+  // A People database chosen before column matching is checked by itself once, which records the columns it uses: no
+  // Verify databases press is needed (the single verify in the writes below).
+  await expect(section.getByRole("status").filter({ hasText: "columns people matching needs" })).toHaveText("The databases have the columns people matching needs.");
+  await expect(section.getByText("Databases verified.")).toBeVisible();
   const sync = section.getByRole("button", { name: "Sync people now" });
   await expect(sync).toBeDisabled();
-
-  await section.getByRole("button", { name: "Verify databases" }).click();
-  await expect(section.getByRole("status").filter({ hasText: "properties" })).toHaveText("The databases have the properties people matching needs.");
   const settings = section.getByRole("form", { name: "People matching settings" });
   await expect(settings.getByRole("button", { name: "Save settings" })).toBeDisabled();
   await expect(settings.getByRole("checkbox", { name: /Dry-run/ })).toBeChecked();

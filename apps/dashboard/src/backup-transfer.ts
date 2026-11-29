@@ -7,8 +7,8 @@
 // page, so the same code drives the API in tests.
 
 export type TransferScope = "meetings" | "roster" | "installation";
-/** Sends one API request: a path below the API root, with the session cookie. */
-export type TransferRequest = (path: string, init?: { method?: string; body?: string | Uint8Array }) => Promise<Response>;
+/** Sends one API request: a path below the API root, with the session cookie. `signal` stops a download that was cancelled. */
+export type TransferRequest = (path: string, init?: { method?: string; body?: string | Uint8Array; signal?: AbortSignal }) => Promise<Response>;
 export type TransferProgress = (done: number, total: number) => void;
 
 /**
@@ -24,6 +24,8 @@ const inlineTableBytes = 16_384;
 const parallelRequests = 4;
 const attempts = 3;
 
+/** A transfer the caller cancelled: it is never retried or resumed. */
+const isAbort = (error: unknown) => (error as { name?: string } | undefined)?.name === "AbortError";
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const encoder = new TextEncoder();
 
@@ -101,7 +103,7 @@ async function sendWithRetry(send: () => Promise<Response>, wait: (milliseconds:
     try {
       const result = await send();
       if ((result.status < 500 && result.status !== 429) || attempt === attempts) return result;
-    } catch (error) { if (attempt === attempts) throw error; }
+    } catch (error) { if (attempt === attempts || isAbort(error)) throw error; }
     await wait(400 * attempt);
   }
 }
@@ -122,9 +124,9 @@ async function moveAll<T>(items: readonly T[], work: (item: T) => Promise<void>,
   for (let round = 0; ; round += 1) {
     try { await inParallel(pending, work); return; }
     catch (error) {
-      if (error instanceof TransferRefused || round === resumes) throw error;
+      if (error instanceof TransferRefused || isAbort(error) || round === resumes) throw error;
       await wait(1_000 * 2 ** round);
-      try { pending = await remaining(); } catch (inner) { if (inner instanceof TransferRefused) throw inner; /* Still unreachable: the next round tries the same items. */ }
+      try { pending = await remaining(); } catch (inner) { if (inner instanceof TransferRefused || isAbort(inner)) throw inner; /* Still unreachable: the next round tries the same items. */ }
     }
   }
 }
@@ -192,7 +194,11 @@ export async function restoreInParts(request: TransferRequest, input: RestoreInp
 }
 
 type BackupSession = { id: string; filename: string; document: { tables: Record<string, unknown[]>; externalModules?: { id: string; tables: Record<string, unknown[]> }[] }; columns: Record<string, string[]>; parts: { seq: number; rows: number; table: string; module?: string }[] };
-export type DownloadInput = { scope: TransferScope; updateRequestId?: string; onProgress?: TransferProgress; wait?: (milliseconds: number) => Promise<void> };
+/**
+ * `signal` cancels the download: the parts stop, the staged copy is removed and the download is never completed, so a web
+ * update's backup is not recorded. Once the completing request has been sent, the download finishes regardless.
+ */
+export type DownloadInput = { scope: TransferScope; updateRequestId?: string; onProgress?: TransferProgress; wait?: (milliseconds: number) => Promise<void>; signal?: AbortSignal };
 /**
  * Download a backup in parts and return the file: the same JSON document the single-request backup produces. The API
  * copied every table in one snapshot when the download started, so the parts agree with each other however long they
@@ -203,14 +209,17 @@ export type DownloadInput = { scope: TransferScope; updateRequestId?: string; on
  */
 export async function downloadBackup(request: TransferRequest, input: DownloadInput): Promise<{ filename: string; text: string } | undefined> {
   const wait = input.wait ?? pause;
-  const begun = await request("/admin/data/backup/sessions", { method: "POST", body: JSON.stringify({ scope: input.scope, ...(input.updateRequestId ? { updateRequestId: input.updateRequestId } : {}) }) });
+  const signal = input.signal; signal?.throwIfAborted();
+  const begun = await request("/admin/data/backup/sessions", { method: "POST", body: JSON.stringify({ scope: input.scope, ...(input.updateRequestId ? { updateRequestId: input.updateRequestId } : {}) }), ...(signal ? { signal } : {}) });
   if (begun.status === 404 || begun.status === 503) return undefined;
   if (begun.status !== 201) throw new TransferRefused(begun);
   const session = await begun.json() as BackupSession; const base = `/admin/data/backup/sessions/${session.id}`; const total = session.parts.length;
   const received = new Map<number, Record<string, unknown>[]>(); input.onProgress?.(0, total);
+  // Sent without the signal, so the staged copy is still removed after a cancellation.
   const cancel = () => request(base, { method: "DELETE" }).then(() => undefined, () => undefined);
   const fetchPart = async (part: BackupSession["parts"][number]) => {
-    const result = await sendWithRetry(() => request(`${base}/parts/${part.seq}`), wait);
+    signal?.throwIfAborted();
+    const result = await sendWithRetry(() => request(`${base}/parts/${part.seq}`, signal ? { signal } : undefined), wait);
     if (!result.ok) throw new TransferRefused(result);
     const rows = await result.json() as unknown[][];
     const columns = session.columns[part.table];
@@ -232,6 +241,7 @@ export async function downloadBackup(request: TransferRequest, input: DownloadIn
     for (const tables of [session.document.tables, ...(session.document.externalModules ?? []).map((module) => module.tables)]) for (const rows of Object.values(tables)) assembled += rows.length;
     if (assembled !== expected) throw new Error("The backup's parts do not match its tables.");
     text = JSON.stringify(session.document);
+    signal?.throwIfAborted();
   } catch (error) { await cancel(); throw error; }
   // Only now is the download complete. For a web update this records its backup, so it must succeed; otherwise it only
   // removes the staged parts, which expire by themselves.

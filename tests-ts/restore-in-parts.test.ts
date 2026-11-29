@@ -445,6 +445,27 @@ test("the backup file is put together and checked before the download is complet
   assert.ok(await transfer.downloadBackup(untidy, { scope: "roster", wait: async () => undefined }));
 });
 
+test("a cancelled update backup download never completes, so the update's backup is not recorded", async () => {
+  const f = await fixture(); const calls: string[] = [];
+  f.db.raw.exec(`INSERT INTO web_update_requests(id,installation_id,release_tag,release_sha,release_notes,previous_version,state,created_at,expires_at,updated_at,maintenance) VALUES('7a1f0c7e-4c1b-4d5e-9f3a-2b6c8d0e1f2e','primary','v9.9.9','${"a".repeat(40)}','Synthetic','9.9.8','prepared','2026-01-01','2099-01-01','2026-01-01',0)`);
+  const exportedAt = () => f.db.rows<{ at: string | null }>("SELECT backup_exported_at AS at FROM web_update_requests")[0]!.at;
+  // The Admin cancels while the parts arrive: a part request sees the cancelled signal, like fetch does.
+  const controller = new AbortController();
+  const cancelling: TransferRequest = async (path, init) => {
+    calls.push(`${init?.method ?? "GET"} ${path.split("/").at(-2) === "parts" ? "part" : path.split("/").at(-1)}`);
+    if (path.includes("/parts/")) controller.abort();
+    init?.signal?.throwIfAborted();
+    return f.request(path, init);
+  };
+  await assert.rejects(transfer.downloadBackup(cancelling, { scope: "installation", updateRequestId: "7a1f0c7e-4c1b-4d5e-9f3a-2b6c8d0e1f2e", signal: controller.signal, wait: async () => { throw new Error("a cancelled download is never retried"); } }), { name: "AbortError" });
+  assert.ok(!calls.includes("POST complete"), "a cancelled download is never completed"); assert.ok(calls.some((call) => call.startsWith("DELETE")), "the staged copy is removed");
+  assert.equal(exportedAt(), null); assert.equal(f.stagedRows(), 0);
+  // Cancelled before it starts: nothing is sent at all.
+  calls.length = 0;
+  await assert.rejects(transfer.downloadBackup(cancelling, { scope: "installation", updateRequestId: "7a1f0c7e-4c1b-4d5e-9f3a-2b6c8d0e1f2e", signal: controller.signal }), { name: "AbortError" });
+  assert.deepEqual(calls, []);
+});
+
 test("each Admin has one restore and one download staged, another Admin's is left alone, and their number is bounded", async () => {
   const f = await fixture();
   const admins = ["admin-b", "admin-c", "admin-d", "admin-e"];

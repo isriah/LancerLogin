@@ -30,7 +30,7 @@ type Principal = { userId: string; expiresAt: number; authenticatedAt?: number }
 // its rules are shared with composition, which enforces the same file at build time.
 export { allowlistFileName, parseAllowlist, sourceAllowed, type AllowedSource, type Allowlist };
 export const selectionBranch = "main";
-/** A change needs a sign-in or re-authentication within this window. */
+/** A module access grant needs a sign-in or re-authentication within this window. */
 export const reauthenticationWindowMs = 10 * 60_000;
 export const trustStatement = "A module from a git repository runs inside this installation's Worker and dashboard with the same access as LancerLogin: it can read and change all installation data and make network requests. LancerLogin does not review modules from other repositories. Add only modules whose source you trust, pinned to a commit you have reviewed.";
 export const undeclaredNote = "Routes, jobs and Discord commands are declared in the module's code. LancerLogin does not run module code to show them here; composition checks them for conflicts before the change is applied, and refuses the change if any conflict.";
@@ -186,8 +186,8 @@ export function pendingChanges(document: SelectionDocument, installed: Installed
   return changes;
 }
 
-export type PluginStateOptions = { installed?: InstalledPlugins; principal: Principal; passwordAvailable: boolean; googleAvailable: boolean };
-export async function pluginManagementState(env: PluginSelectionEnv, options: PluginStateOptions) {
+export type PluginStateOptions = { installed?: InstalledPlugins };
+export async function pluginManagementState(env: PluginSelectionEnv, options: PluginStateOptions = {}) {
   const installed = options.installed ?? externalModuleSources;
   const db = env.DB ?? fail(503, "not_configured", "D1 is not linked.");
   const credential = selectionCredentialState(env);
@@ -227,12 +227,14 @@ export async function pluginManagementState(env: PluginSelectionEnv, options: Pl
     allowlist: allowlist.state === "configured" ? { state: "configured", sources: allowlist.sources.map((entry) => entry.owner ? `${entry.host}/${entry.owner}` : entry.host) } : { state: allowlist.state },
     activeUpdate: active ? { requestId: active.id, mode: active.mode ?? "release", state: active.state } : null,
     updateFailures,
-    reauthentication: { freshUntil: freshUntil(options.principal), password: options.passwordAvailable, google: options.googleAvailable },
     error,
   };
 }
 
-/** Only a full sign-in session counts; short-lived signed state tokens never prove fresh authentication. */
+/**
+ * Only a full sign-in session counts; short-lived signed state tokens never prove fresh authentication. Module access
+ * grants need it; module changes do not (the maintainer removed that requirement on 2026-11-28).
+ */
 export function freshUntil(principal: Principal, sessionTtlMs = 8 * 60 * 60_000): number | null {
   if (typeof principal.authenticatedAt !== "number" || principal.expiresAt - principal.authenticatedAt !== sessionTtlMs) return null;
   const until = principal.authenticatedAt + reauthenticationWindowMs;
@@ -299,10 +301,12 @@ function proposedSelection(current: SelectionDocument, change: ChangeInput, inst
  * Why a plugin's metadata is incompatible with this installation. Each is the stable `code` of the refusal when a change
  * that would newly pin that commit is committed; `multiple_modules` is refused at review too.
  */
-export type PluginIncompatibility = "module_package_invalid" | "module_metadata_missing" | "multiple_modules" | "module_id_mismatch" | "module_upgrade_requirements_invalid" | "module_contract_unsupported" | "module_core_range_invalid" | "module_core_unsupported";
+export type PluginIncompatibility = "module_package_invalid" | "module_metadata_missing" | "multiple_modules" | "module_id_mismatch" | "module_id_invalid" | "module_upgrade_requirements_invalid" | "module_contract_unsupported" | "module_core_range_invalid" | "module_core_unsupported";
 export type PluginMetadata = {
   /** `code` is set exactly when the state is incompatible; `reason` is the plain sentence the dashboard shows. */
   state: "compatible" | "incompatible" | "unknown"; reason?: string; code?: PluginIncompatibility;
+  /** The valid module ID package.json declares, when it could be read. */
+  moduleId?: string;
   version?: string; contract?: number; core?: string; tablePrefix?: string; migrations?: string[]; adoptedCoreMigrations?: number;
   /** The plugin's earlier migrations an installation must already have applied before upgrading to this commit. */
   upgradeRequiresMigrations?: string[];
@@ -313,8 +317,10 @@ export type PluginMetadata = {
  * Read a plugin's package.json and migration names at the pinned commit through GitHub's contents API on api.github.com
  * (never raw.githubusercontent.com, codeload or the plugin's host), without running any plugin code. `token` only raises
  * the rate limit; see publicGitHub. Other hosts, private repositories and provider failures are reported as unknown.
+ * `moduleId` null (adding a module from its repository URL alone) takes the module ID package.json declares, and reports
+ * `module_id_invalid` when that is not a valid module ID.
  */
-export async function readPluginMetadata(source: string, commit: string, moduleId: string, coreVersion: string | undefined, token?: string): Promise<PluginMetadata> {
+export async function readPluginMetadata(source: string, commit: string, moduleId: string | null, coreVersion: string | undefined, token?: string): Promise<PluginMetadata> {
   const url = new URL(source);
   if (url.hostname !== "github.com") return { state: "unknown", reason: "Compatibility is checked during composition. Only github.com sources can be inspected here." };
   const [, owner, name] = url.pathname.replace(/\.git$/, "").split("/");
@@ -333,6 +339,10 @@ export async function readPluginMetadata(source: string, commit: string, moduleI
   const declared = declaredModuleIds(field);
   if (declared) return { state: "incompatible", code: "multiple_modules", reason: multipleModulesMessage(declared), multipleModules: declared };
   const metadata: PluginMetadata = { state: "compatible", version: typeof pkg.version === "string" ? pkg.version.slice(0, 40) : undefined, contract: typeof field.contract === "number" ? field.contract : undefined, core: typeof field.core === "string" ? field.core.slice(0, 200) : undefined, tablePrefix: typeof field.tablePrefix === "string" ? field.tablePrefix.slice(0, 40) : undefined, adoptedCoreMigrations: Array.isArray(field.adoptedCoreMigrations) ? field.adoptedCoreMigrations.length : undefined };
+  const declaredId = typeof field.moduleId === "string" && field.moduleId.length <= 64 && moduleIdPattern.test(field.moduleId) ? field.moduleId : undefined;
+  if (moduleId === null && !declaredId) return { ...metadata, state: "incompatible", code: "module_id_invalid", reason: `The repository's package.json declares ${field.moduleId === undefined ? "no module ID" : `module ID ${JSON.stringify(field.moduleId).slice(0, 80)}, which is not valid`}. A module ID is lowercase letters, digits and single hyphens.` };
+  if (declaredId) metadata.moduleId = declaredId;
+  moduleId ??= declaredId!;
   if (field.moduleId !== moduleId) return { ...metadata, state: "incompatible", code: "module_id_mismatch", reason: `The repository declares module ID ${JSON.stringify(field.moduleId)}, not ${moduleId}.` };
   const required = field.upgradeRequiresMigrations;
   if (required !== undefined) {
@@ -381,7 +391,7 @@ async function refuseSkippedUpgrade(db: Db, moduleId: string, metadata: PluginMe
   if (missing.length) fail(409, "upgrade_path_required", upgradePathMessage({ label: bundledModuleRegistry.get(moduleId)?.label ?? moduleId, version: metadata?.version, missing, lastApplied: applied.at(-1)?.name }));
 }
 
-/** How long a review stays confirmable: long enough to read it and confirm identity, short enough to still be the review. */
+/** How long a review stays confirmable: long enough to read it, short enough to still be the review. */
 export const reviewValidityMs = 30 * 60_000;
 const reviewTokenPattern = /^(\d{13})\.([A-Za-z0-9_-]{43})$/;
 
@@ -414,22 +424,61 @@ async function requireReviewed(env: PluginSelectionEnv, userId: string, change: 
   if (expected.length !== (token as string).length || difference) fail(409, "review_required", refused);
 }
 
+/** A source given without a module ID: checked as composition checks it, with a message that names no module. */
+function readNewSource(value: unknown): string {
+  try { return parseModuleSource(value, "new").href; }
+  catch (error) { if (error instanceof SelectionError) fail(400, "invalid_request", "Enter the repository's https URL ending in .git, without credentials, for example https://github.com/owner/repository.git."); throw error; }
+}
+
+/**
+ * The module an addition by repository URL alone would add: package.json at the commit names it. A repository that
+ * declares several modules, or whose ID is missing or invalid, is refused; one that cannot be read here (another host,
+ * a private repository, GitHub unavailable) needs the Admin to enter the ID.
+ */
+async function declaredModule(env: PluginSelectionEnv, input: Record<string, unknown>): Promise<PluginMetadata & { moduleId: string }> {
+  const source = readNewSource(input.source);
+  if (typeof input.commit !== "string" || !commitPattern.test(input.commit)) fail(400, "invalid_request", "Enter the full 40-character lowercase commit SHA. Branches, tags and shortened SHAs are not accepted.");
+  const metadata = await readPluginMetadata(source, input.commit as string, null, env.RELEASE_VERSION, lookupToken(env));
+  refuseMultipleModules(metadata);
+  if (metadata.moduleId) return metadata as PluginMetadata & { moduleId: string };
+  if (metadata.state === "incompatible") fail(422, metadata.code ?? "module_id_invalid", metadata.reason ?? "The repository does not declare a valid module ID.");
+  fail(422, "module_id_required", `LancerLogin could not read the module ID from the repository. ${metadata.reason ?? ""} Enter the module ID under Details.`.replace(/\s+/g, " ").trim());
+}
+
+/**
+ * Whether committing a change needs the Admin's trust acknowledgement. Adding a module, or pointing one at another
+ * source, does. Updating a module from the source it already has does not: that is the source in the committed selection,
+ * or, for a module the selection does not list (one included with LancerLogin), the source this build runs.
+ */
+function trustRequired(change: ChangeInput, previous: SelectionEntry | undefined, installed: InstalledPlugins): boolean {
+  if (change.action === "remove") return false;
+  if (change.action === "add") return true;
+  const current = previous ? previous.source : installed[change.id]?.source;
+  return current !== change.source;
+}
+
 /**
  * Confirmation details for a proposed change. Nothing is committed. For the reviewing Admin (`reviewer`), the details carry
  * the `reviewToken` that commit requires for this exact change.
  */
 export async function reviewPluginChange(env: PluginSelectionEnv, input: Record<string, unknown>, installed: InstalledPlugins = externalModuleSources, reviewer?: { readonly userId: string }) {
-  const change = readChangeInput(input, []);
   const db = env.DB ?? fail(503, "not_configured", "D1 is not linked.");
+  // Adding a module needs only its repository: without an ID, the review reads the one package.json declares.
+  const derived = input.action === "add" && input.id === undefined ? await declaredModule(env, input) : undefined;
+  const change = readChangeInput(derived ? { ...input, id: derived.moduleId } : input, []);
   const [selection, phases] = [await readSelection(env), await modulePhases(db)];
   const allowlist = await readAllowlist(env);
   const { previous } = proposedSelection(selection.document, change, installed, phases);
   if (change.source && !sourceAllowed(change.source, allowlist)) fail(403, "source_not_allowed", allowlist.state === "invalid" ? `${allowlistFileName} is invalid, so no module source can be selected. Repair it in the private deployment repository.` : "This installation's source allowlist does not include that plugin host and owner.");
-  const metadata = change.action === "remove" ? undefined : await readPluginMetadata(change.source!, change.commit!, change.id, env.RELEASE_VERSION, lookupToken(env));
+  const metadata = change.action === "remove" ? undefined : derived ?? await readPluginMetadata(change.source!, change.commit!, change.id, env.RELEASE_VERSION, lookupToken(env));
   refuseMultipleModules(metadata);
   await refuseSkippedUpgrade(db, change.id, metadata);
   return {
-    action: change.action, id: change.id, source: change.source ?? previous?.source ?? installed[change.id]?.source ?? null, commit: change.commit ?? null,
+    action: change.action, id: change.id, label: bundledModuleRegistry.get(change.id)?.label ?? knownModule(change.id)?.label ?? change.id,
+    // Whether committing needs the trust acknowledgement: an addition or a change of source does; an update from the
+    // source the selection already records does not. Commit decides this again from the selection, never from the request.
+    trustRequired: trustRequired(change, previous, installed),
+    source: change.source ?? previous?.source ?? installed[change.id]?.source ?? null, commit: change.commit ?? null,
     previousCommit: previous?.commit ?? installed[change.id]?.commit ?? null, official: installed[change.id]?.official === true,
     track: change.action === "remove" ? null : change.track ?? (change.action === "upgrade" ? entryTrack(previous) : "stable"), previousTrack: previous || installed[change.id] ? entryTrack(previous) : null,
     selectionSha: selection.sha, ...(reviewer ? { reviewToken: await pluginReviewToken(env, reviewer.userId, change, selection.sha) } : {}), metadata: metadata ?? null, declaredNote: undeclaredNote, trustStatement,
@@ -444,9 +493,8 @@ export async function reviewPluginChange(env: PluginSelectionEnv, input: Record<
 export async function commitPluginChange(env: PluginSelectionEnv, principal: Principal, input: Record<string, unknown>, installed: InstalledPlugins = externalModuleSources) {
   const change = readChangeInput(input, ["selectionSha", "trustConfirmed", "reviewToken"]);
   if (typeof input.selectionSha !== "string" || !commitPattern.test(input.selectionSha)) fail(400, "invalid_request", "Review the change before confirming it.");
-  if (change.action !== "remove" && input.trustConfirmed !== true) fail(400, "trust_confirmation_required", "Confirm that you trust this module's source and reviewed the pinned commit.");
-  if (change.action === "remove" && input.trustConfirmed !== undefined && input.trustConfirmed !== true) fail(400, "invalid_request", "Removal needs no trust confirmation.");
-  if (!freshUntil(principal)) fail(401, "reauthentication_required", "Confirm your identity again before adding, updating or removing modules.");
+  if (input.trustConfirmed !== undefined && input.trustConfirmed !== true) fail(400, "invalid_request", change.action === "remove" ? "Removal needs no trust confirmation." : "Send trustConfirmed as true, or leave it out.");
+  // A signed-in Admin session on the dashboard origin is enough: since 2026-11-28 module changes need no password again.
   await requireReviewed(env, principal.userId, change, input.selectionSha as string, input.reviewToken);
   const db = env.DB ?? fail(503, "not_configured", "D1 is not linked.");
   if (await startedUpdate(env)) fail(409, "update_active", "A web update is in progress. Change modules after it finishes.");
@@ -455,6 +503,8 @@ export async function commitPluginChange(env: PluginSelectionEnv, principal: Pri
   const allowlist = await readAllowlist(env);
   if (change.source && !sourceAllowed(change.source, allowlist)) fail(403, "source_not_allowed", "This installation's source allowlist does not permit that module source.");
   const { document, previous } = proposedSelection(selection.document, change, installed, await modulePhases(db));
+  // The trust acknowledgement is decided here from the selection just read, never from anything the request claims.
+  if (trustRequired(change, previous, installed) && input.trustConfirmed !== true) fail(400, "trust_confirmation_required", change.action === "add" ? "Confirm that you trust this module's source and reviewed the pinned commit." : "This update changes the module's source. Confirm that you trust the new source and reviewed the pinned commit.");
   // Checked again at commit, so a direct request cannot pin a repository the review would refuse.
   if (change.action !== "remove") {
     const metadata = await readPluginMetadata(change.source!, change.commit!, change.id, env.RELEASE_VERSION, lookupToken(env));
@@ -496,8 +546,8 @@ export type PluginRelease = { tag: string; kind: "stable" | "beta" | "nightly"; 
  * The newest published, immutable release on a plugin's release track, resolved to its full commit SHA, for the Upgrade
  * dialog to offer. Stable offers stable releases only; Nightly (testing only) also offers beta and nightly prereleases,
  * exactly as `npm run plugins:resolve` does. Other hosts and private repositories report a reason instead, and the Admin
- * enters the reviewed commit. Nothing is committed: the chosen commit goes through review, trust confirmation and fresh
- * authentication like any change.
+ * enters the reviewed commit. Nothing is committed: the chosen commit goes through review (and, for an addition or a new
+ * source, the trust acknowledgement) like any change.
  *
  * Releases are public, so `token` (from lookupToken) only raises GitHub's rate limit; see publicGitHub for the fixed
  * origin, refused redirects and the anonymous fallback. Only 429, or 403 with no remaining quota or a Retry-After, is
@@ -617,10 +667,12 @@ export async function pluginVersionAt(source: string | undefined, commit: string
  */
 export async function lookupPluginRelease(input: Record<string, unknown>, env?: PluginSelectionEnv) {
   if (Object.keys(input).some((key) => !["id", "source", "track"].includes(key))) fail(400, "invalid_request", "Only the module ID, source and release track are accepted.");
-  if (typeof input.id !== "string" || !moduleIdPattern.test(input.id) || input.id.length > 64) fail(400, "invalid_request", "Enter a module ID of lowercase letters, digits and single hyphens.");
+  // Adding a module looks up its release from the repository URL alone, before the module ID is known.
+  if (input.id !== undefined && (typeof input.id !== "string" || !moduleIdPattern.test(input.id) || input.id.length > 64)) fail(400, "invalid_request", "Enter a module ID of lowercase letters, digits and single hyphens.");
   const track = readTrack(input.track) ?? fail(400, "invalid_request", "Choose the Stable or Nightly release track.");
   let source: string;
-  try { source = parseModuleSource(input.source, input.id).href; }
+  if (input.id === undefined) source = readNewSource(input.source);
+  else try { source = parseModuleSource(input.source, input.id as string).href; }
   catch (error) { if (error instanceof SelectionError) fail(400, "invalid_request", error.message); throw error; }
   return newestTrackRelease(source, track, lookupToken(env));
 }

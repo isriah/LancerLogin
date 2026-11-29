@@ -369,7 +369,7 @@ test("update assistant uses backup-confirmed durable web updates and separate ki
   const source = await readFile("apps/dashboard/src/updates-page.tsx", "utf8");
   const card = await readFile("apps/dashboard/src/web-update-card.tsx", "utf8");
   assert.match(source, /<WebUpdateCard/);
-  assert.match(card, /fetchBackup\(\{ scope: "installation", updateRequestId: id \}\)/);
+  assert.match(card, /fetchBackup\(\{ scope: "installation", updateRequestId: id, signal: controller\.signal,/);
   assert.match(card, /requestId: id, backupSaved: true/);
   assert.match(source, /readDashboardReleaseState/);
   assert.match(card, /reloadAvailable/);

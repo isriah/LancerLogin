@@ -129,7 +129,8 @@ export function reportBaselineStarted(baseline: string | null, today: string): b
 /** Reporting start dates (operational baselines) by module ID; Attendance's comes from organization_settings. */
 export type ReportBaselines = Readonly<Record<string, string | null>>;
 type BaselineDefinition = { dataset: string; columns: readonly ReportColumn[]; period: ReportPeriod };
-const periodDatasetOwner = (dataset: ReportDatasetDefinition) => dataset.filters.includes("period") ? bundledModuleRegistry.reportDatasetOwner(dataset.id)?.id : undefined;
+/** The module whose reporting start date a dated dataset uses: the one it names in `baselineModule`, else its owner. */
+const periodDatasetOwner = (dataset: ReportDatasetDefinition) => dataset.filters.includes("period") ? dataset.baselineModule ?? bundledModuleRegistry.reportDatasetOwner(dataset.id)?.id : undefined;
 /** Modules with a reporting start date: those owning a report dataset with a period filter, Attendance first. */
 export const reportBaselineModuleIds: readonly string[] = Object.freeze([...new Set(contributedReportDatasets.map(periodDatasetOwner).filter((id): id is string => Boolean(id)))].sort((a, b) => Number(b === "attendance") - Number(a === "attendance")));
 /** A module's short name for baseline labels: its settings entry ("Outreach"), else its label. */

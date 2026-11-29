@@ -1,3 +1,4 @@
+import { purgedNoticeCleanup } from "../meeting-data-deletion.ts";
 import { memberDateText } from "../member-date-text.ts";
 import { attendanceAnomalyMinutes, attendanceClosesAt, DEFAULT_ANOMALY_THRESHOLD_MINUTES } from "../attendance-lifecycle.ts";
 import { evaluateAttendance, localDate as policyLocalDate, participationStartDate } from "../attendance-policy.ts";
@@ -205,7 +206,7 @@ async function createDiscordAttendanceThread(db: D1Database, config: Record<stri
   const createdAt = new Date().toISOString();
   await db.prepare("UPDATE discord_attendance_notifications SET thread_created_at = ?, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND message_id = ?").bind(createdAt, createdAt, notice.meetingId, notice.messageId).run();
 }
-// Per pass: an expiry costs 2 or more Discord deletions and about 5 D1 queries, and a thread retry one Discord request.
+// Per pass: an expiry costs 2 or more Discord deletions and about 7 D1 queries, and a thread retry one Discord request.
 // A notice costs up to 13 D1 queries when it fits one message: its own row (2), the absence evaluation (the report
 // revision before and after, the policy reads as one batch, and the linked members), the recipients already delivered
 // when it resumes, one batch per message, the delivered update and the thread's update, and the module authority check
@@ -217,7 +218,7 @@ const DISCORD_ATTENDANCE_NOTICES_PER_PASS = 2;
 const DISCORD_ATTENDANCE_EXPIRIES_PER_PASS = 2;
 const DISCORD_ATTENDANCE_THREAD_RETRIES_PER_PASS = 2;
 const DISCORD_ATTENDANCE_NOTICE_COST: PassCost = { d1: 13, external: 3 };
-const DISCORD_ATTENDANCE_EXPIRY_COST: PassCost = { d1: 6, external: 3 };
+const DISCORD_ATTENDANCE_EXPIRY_COST: PassCost = { d1: 8, external: 3 };
 const DISCORD_ATTENDANCE_THREAD_COST: PassCost = { d1: 3, external: 1 };
 async function retryDiscordAttendanceThreads(env: Env, config: Record<string, string>, now: number): Promise<void> {
   const db = requireDatabase(env);
@@ -236,7 +237,8 @@ async function expireDiscordAttendanceNotifications(env: Env, config: Record<str
     attempted += 1;
     if (!(await deleteDiscordAttendanceMessages(db, config, notice))) continue;
     const deletedAt = new Date(now).toISOString();
-    await db.prepare("UPDATE discord_attendance_notifications SET deleted_at = ?, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND message_id = ?").bind(deletedAt, deletedAt, notice.meetingId, notice.messageId).run();
+    // One batch: mark the notice deleted, then, when the meeting's data was deleted, drop the notice's records as well.
+    await db.batch([db.prepare("UPDATE discord_attendance_notifications SET deleted_at = ?, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND message_id = ?").bind(deletedAt, deletedAt, notice.meetingId, notice.messageId), ...purgedNoticeCleanup(db, notice.meetingId)]);
   }
 }
 // Deletes every chunk of a delivered notice and its question thread. A refused deletion is recorded on the notice and reported as false.

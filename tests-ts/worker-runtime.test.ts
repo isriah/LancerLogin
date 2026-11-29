@@ -2623,7 +2623,8 @@ test("channel manager deletes only an expired tracked absence message and record
   try {
     await worker.scheduled({ cron: "*/5 * * * *" }, env);
     assert.deepEqual(deletes, ["https://discord.com/api/v10/channels/223456789012345678/messages/absence-1", "https://discord.com/api/v10/channels/223456789012345678/messages/absence-2", "https://discord.com/api/v10/channels/absence-1"]);
-    assert.ok(database.calls.some((call) => call.sql.includes("SET deleted_at = ?") && call.values.includes("meeting-1") && call.values.includes("absence-1")));
+    // The notice is marked deleted in one batch with the cleanup for a meeting whose data was deleted.
+    assert.ok(everyCall(database).some((call) => call.sql.includes("SET deleted_at = ?") && call.values.includes("meeting-1") && call.values.includes("absence-1")));
     assert.equal(deletes.some((url) => url.includes("unrelated")), false);
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -2669,7 +2670,7 @@ async function expiredNoticeThreadFixture(threadStatus: number, threadCode?: num
 test("expired notice cleanup treats an already deleted question thread as removed", async () => {
   const { database, deletes } = await expiredNoticeThreadFixture(404, 10_003);
   assert.ok(deletes.includes("https://discord.com/api/v10/channels/absence-1"));
-  assert.ok(database.calls.some((call) => call.sql.includes("SET deleted_at = ?") && call.values.includes("absence-1")));
+  assert.ok(everyCall(database).some((call) => call.sql.includes("SET deleted_at = ?") && call.values.includes("absence-1")));
 });
 
 test("a refused question thread deletion keeps the expired notice for the next cleanup pass", async () => {

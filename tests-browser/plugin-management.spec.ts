@@ -106,6 +106,14 @@ test("Admin adds a module from a git repository with review, trust confirmation 
   await expect(officialRow).not.toHaveAttribute("data-track", /.*/);
   await expect(officialRow.getByRole("button", { name: /^Update / })).toBeEnabled();
   await expect(officialRow.locator(".module-pending-badge")).toHaveCount(0);
+  // The source, commit and pin sit behind a Details disclosure that is closed by default and opens from the keyboard.
+  const details = officialRow.locator(".module-source-details");
+  await expect(details).not.toHaveAttribute("open", /.*/);
+  await expect(officialRow.getByText(official.source)).toBeHidden();
+  await details.getByText("Details", { exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(details).toHaveAttribute("open", "");
+  await expect(officialRow.getByText(official.source)).toBeVisible();
   await expect(card.getByText("No pending changes.")).toBeVisible();
   // Nothing is pending, so the card must not claim undeployed work.
   await expect(card.locator(".plugin-pending-badge")).toHaveCount(0);
@@ -359,16 +367,26 @@ test("module rows show current and latest versions, accent Update when outdated,
   await page.goto("/settings/modules");
   const card = page.locator(".module-card");
   const outreachRow = moduleRow(page, "hour-tracking");
-  await expect(outreachRow).toContainText(`v0.2.0 · Commit ${official.commit.slice(0, 12)}`);
-  await expect(outreachRow).toContainText("Latest on Stable: v0.2.0 · Up to date");
-  await expect(outreachRow).toContainText(`Included with LancerLogin ${version}: v0.2.0`);
+  // One status line by default; the commit, latest release and LancerLogin's pin are behind Details.
+  await expect(outreachRow.locator(".plugin-version")).toHaveText("v0.2.0 · Up to date");
+  await expect(outreachRow.locator(".plugin-release-pin")).toHaveCount(0);
+  const outreachDetails = outreachRow.locator(".module-source-details");
+  await expect(outreachDetails).toContainText(`Commit ${official.commit.slice(0, 12)}`);
+  await expect(outreachDetails).toContainText("Latest on Stable: v0.2.0");
+  await expect(outreachDetails).toContainText(`Included with LancerLogin ${version}: v0.2.0`);
+  await expect(outreachDetails.getByText("Latest on Stable: v0.2.0")).toBeHidden();
   await expect(outreachRow).toHaveAttribute("data-version-status", "current");
   await expect(outreachRow.locator(".module-pending-badge")).toHaveCount(0);
+  await expect(outreachRow.getByRole("button", { name: /^Update / })).toHaveText("Update");
+  await expect(outreachRow.getByRole("button", { name: /^Update / })).not.toHaveAccessibleName(/ to v/);
   const carpoolRow = moduleRow(page, "carpool");
-  await expect(carpoolRow).toContainText(`v1.0.0 · Commit ${commit.slice(0, 12)}`);
-  await expect(carpoolRow).toContainText("Latest on Stable: v1.0.1 · Update available");
+  await expect(carpoolRow.locator(".plugin-version")).toHaveText("v1.0.0 · v1.0.1 available");
+  await expect(carpoolRow.locator(".module-source-details")).toContainText(`Commit ${commit.slice(0, 12)}`);
   await expect(carpoolRow).not.toContainText("Included with LancerLogin");
   await expect(carpoolRow.locator(".module-pending-badge")).toHaveText("Not deployed");
+  // Update names the release it offers.
+  // This spec runs with and without Carpool composed: the row is named "Carpool" when installed and "carpool" (its ID) when not.
+  await expect(carpoolRow.getByRole("button", { name: /^Update carpool to v1\.0\.1$/i })).toHaveText("Update to v1.0.1");
   // The accent style marks the module that has a newer release; an up-to-date module keeps the secondary style.
   const accent = (id: string) => moduleRow(page, id).getByRole("button", { name: /^Update / }).evaluate((element) => {
     const probe = document.createElement("span"); probe.style.backgroundColor = "var(--primary)"; element.append(probe);
@@ -379,19 +397,24 @@ test("module rows show current and latest versions, accent Update when outdated,
   await expect(card.locator(".plugin-pending")).toContainText("Update carpool from v1.0.0 to v1.0.1");
   await expect(card).not.toContainText("Production approval");
   // Unknown versions fall back to short commits, an unreleased commit says so, and an unavailable lookup is muted, not an error.
-  mock.state = pluginState({ installed: [{ ...official, latestUnavailable: true, latest: null, version: null, updateAvailable: false }, { ...carpool, version: null, updateAvailable: false }], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit: next, phase: "enabled" }] }, pending: [{ kind: "upgrade", id: "carpool", source, commit: next, installedCommit: commit, version: null, installedVersion: null }] });
+  mock.state = pluginState({ installed: [{ ...official, latestUnavailable: true, latest: null, version: null, updateAvailable: false, releasePinVersion: "v0.2.0" }, { ...carpool, version: null, updateAvailable: false }], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit: next, phase: "enabled" }] }, pending: [{ kind: "upgrade", id: "carpool", source, commit: next, installedCommit: commit, version: null, installedVersion: null }] });
   await page.reload();
   const unavailableRow = moduleRow(page, "hour-tracking");
-  await expect(unavailableRow).toContainText(`Commit ${official.commit.slice(0, 12)}`);
+  await expect(unavailableRow.locator(".plugin-version")).toHaveText(`${official.commit.slice(0, 12)} · Latest version unavailable`);
   await expect(unavailableRow).not.toContainText("Unreleased commit");
+  // The installed commit is not the version this LancerLogin release ships, so that version is shown outside Details.
+  await expect(unavailableRow.locator(".plugin-release-pin")).toHaveText(`LancerLogin ${version} ships v0.2.0.`);
+  await expect(unavailableRow.locator(".plugin-release-pin")).toBeVisible();
+  await expect(unavailableRow).not.toContainText("Included with LancerLogin " + version);
   const muted = unavailableRow.getByText("Latest version unavailable");
   await expect(muted).toBeVisible();
   expect(await muted.evaluate((element) => { const probe = document.createElement("span"); probe.style.color = "var(--ui-text-muted)"; element.append(probe); const same = getComputedStyle(element).color === getComputedStyle(probe).color; probe.remove(); return same; })).toBe(true);
   await expect(card.getByRole("alert")).toHaveCount(0);
   const unreleasedRow = moduleRow(page, "carpool");
-  await expect(unreleasedRow).toContainText(`Unreleased commit · Commit ${commit.slice(0, 12)}`);
-  await expect(unreleasedRow).toContainText("Latest on Stable: v1.0.1");
-  await expect(unreleasedRow).not.toContainText("Update available");
+  await expect(unreleasedRow.locator(".plugin-version")).toHaveText(`${commit.slice(0, 12)} · Unreleased commit`);
+  await expect(unreleasedRow.locator(".module-source-details")).toContainText("Latest on Stable: v1.0.1");
+  await expect(unreleasedRow).not.toContainText("available");
+  await expect(unreleasedRow.getByRole("button", { name: /^Update carpool$/i })).toHaveText("Update");
   expect(await accent("carpool")).toBe(false);
   await expect(card.locator(".plugin-pending")).toContainText(`Update carpool from ${commit.slice(0, 12)} to ${next.slice(0, 12)}`);
 });
@@ -469,7 +492,8 @@ test("Settings > Updates explains a used module that moved into its own reposito
   await page.goto("/settings/updates");
   const notice = page.getByRole("group", { name: "Carpool is in use and is now a separate module." });
   await expect(notice).toBeVisible();
-  await expect(page.getByRole("button", { name: "Back up and begin update" })).toBeDisabled();
+  // The update action is not offered while a module change is still needed.
+  await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0);
   await expect(notice.getByRole("link", { name: "Remove Carpool" })).toHaveAttribute("href", "/settings/modules");
   await notice.getByRole("button", { name: "Keep Carpool (add module)" }).click();
   const dialog = page.getByRole("dialog", { name: "Add module" });

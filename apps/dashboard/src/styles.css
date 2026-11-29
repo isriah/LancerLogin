@@ -44,11 +44,15 @@ button, a { -webkit-tap-highlight-color: transparent; }
 .skip-link:focus { top: 1rem; }
 .brand-mark { width: 3.1rem; height: 3.1rem; display: grid; place-items: center; grid-row: 1; font-family: var(--font-display); font-size: 2rem; font-weight: 400; color: var(--on-secondary); background: var(--secondary); border-radius: .75rem .75rem .75rem .15rem; }
 .kicker { margin: 0 0 .45rem; color: var(--primary); font-size: .72rem; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
-h1, h2, h3, p { margin-top: 0; }
+/* Spacing between blocks comes from the container's gap (UI-STANDARDS.md), never from margins on bare elements. */
+h1, h2, h3, h4, h5, h6, p { margin: 0; }
+/* A plain wrapper holding a heading and its description (card and panel intros) stacks them with a small gap. Any class
+   on the wrapper that sets display wins, because :where() adds no specificity. */
+:where(div, header, hgroup):has(> :is(h1, h2, h3, h4):first-child + p) { display: grid; gap: var(--space-2); }
 h1, h2, h3, h4, h5, h6, legend { font-family: var(--font-display); font-weight: 400; letter-spacing: .025em; }
 h1 { max-width: 46rem; margin-bottom: 0; font-size: clamp(2.1rem, 4vw, 3.6rem); line-height: 1.05; }
-h2 { margin-bottom: .7rem; font-size: 1.55rem; }
-h3 { margin-bottom: .35rem; font-size: 1.2rem; }
+h2 { font-size: 1.55rem; }
+h3 { font-size: 1.2rem; }
 p { color: var(--muted); line-height: 1.55; }
 .theme-toggle { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-min-block-size); padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3); border: 1px solid var(--ui-border); color: var(--ui-text); background: var(--ui-surface); border-radius: var(--radius-pill); cursor: pointer; }
 .theme-toggle-label { min-width: 2.2rem; font-size: .78rem; font-weight: 800; text-align: right; }
@@ -60,11 +64,11 @@ p { color: var(--muted); line-height: 1.55; }
 .panel-heading { display: flex; justify-content: space-between; gap: 1rem; align-items: center; min-height: 4.4rem; padding: .75rem 0; border-bottom: 1px solid var(--line); }
 .panel-heading h2 { margin-bottom: 0; }
 .progress-count { padding: .4rem .65rem; color: var(--primary); background: var(--surface-soft); border-radius: 2rem; font-size: .78rem; font-weight: 800; }
-label { display: block; margin: 1.35rem 0 .45rem; font-size: .82rem; font-weight: 750; }
+label { display: block; }
 :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"])) { width: 100%; padding: .8rem .85rem; border: 1px solid var(--line); color: var(--ink); background: var(--bg); border-radius: .65rem; outline: none; }
 :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"])):focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 15%, transparent); }
 .app :is(button,input,select,textarea)[aria-invalid="true"] { border-color: var(--ui-error); }
-.field-help { margin: .4rem 0 1.15rem; font-size: .76rem; }
+.field-help { margin: 0; font-size: .82rem; }
 .field-help.error { color: var(--ui-error); }
 .primary-button { width: 100%; margin-top: 1rem; padding: .85rem 1rem; border: 0; color: var(--on-primary); background: var(--primary); border-radius: .7rem; font-weight: 800; cursor: pointer; }
 .primary-button:disabled { color: var(--muted); background: var(--surface-soft); cursor: not-allowed; }
@@ -92,8 +96,9 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--gold); outline-
 .form-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; }
 .first-admin-card label, .login-card label { margin-top: .8rem; }
 .first-admin-card label > input:not([type="radio"]):not([type="checkbox"]), .login-card label > input { margin-top: .45rem; }
-fieldset { padding: 0; margin: 1.6rem 0 1rem; border: 0; }
-legend { margin-bottom: .8rem; font-size: .86rem; font-weight: 800; }
+fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
+/* A legend sits outside its fieldset's grid or flex layout, so gap cannot space it: it keeps its own bottom margin. */
+legend { padding: 0; margin-bottom: var(--space-3); font-size: .86rem; font-weight: 800; }
 .choice-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: .7rem; }
 .choice { position: relative; display: grid; gap: .3rem; min-height: 7.5rem; padding: 1rem; margin: 0 !important; border: 1px solid var(--line); background: var(--bg); border-radius: .75rem; cursor: pointer; }
 .choice.selected { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
@@ -219,6 +224,8 @@ main[aria-busy="true"] .setup-status { display: none; }
 .integration-state { padding: .3rem .55rem; border-radius: 2rem; font-size: .68rem; font-weight: 800; white-space: nowrap; }
 .integration-toggle { display: inline-flex; align-items: center; gap: .4rem; font-size: .75rem; font-weight: 800; }
 .integration-toggle input { margin: 0; }
+/* A switch whose change waits for Save names the pending state after the saved one. */
+.switch-pending { color: var(--ui-text-muted); font-weight: 400; }
 .integration-details { border-top: 1px solid var(--line); }
 .integration-details > summary { padding: .7rem 1rem; color: var(--primary); cursor: pointer; font-weight: 800; }
 .integration-card.disabled .integration-title { padding: .65rem .8rem; }
@@ -305,14 +312,18 @@ main[aria-busy="true"] .setup-status { display: none; }
 .version-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .8rem; margin-bottom: 1rem; }
 .version-grid a { color: var(--primary); font-weight: 800; }
 .ui-card,.empty-page { min-width: 0; padding: var(--card-padding); border: 1px solid var(--ui-border); color: var(--ui-text); background: var(--ui-surface); border-radius: var(--radius-panel); }
-.update-channel-card { display: grid; gap: var(--space-3); }
-.update-channel-card h2,.update-channel-card p { margin: 0; }
-.update-channel-card label { margin: 0; }
-.update-channel-form { display: grid; justify-items: start; gap: var(--space-4); min-width: 0; }
-.update-channel-field { display: grid; gap: var(--space-2); width: min(100%, 22rem); }
-.update-channel-form > .checkbox-field { min-height: var(--control-min-block-size); }
-.update-channel-card select { width: min(100%, 22rem); min-height: var(--control-min-block-size); margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--ui-border); border-radius: var(--radius-control); color: var(--ui-text); background: var(--ui-surface-subtle); font: inherit; }
-.update-channel-card .checkbox-field input { margin: 0; }
+/* Settings > Updates header: Track select beside Check for updates, one note line, and the Beta confirmation below. */
+.updates-header-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-3); min-width: 0; }
+.updates-header-actions > .quiet-button { flex-shrink: 0; min-height: var(--control-min-block-size); margin: 0; }
+.update-track-field { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.update-track-field label { margin: 0; font-family: var(--font-body); font-size: var(--text-small); font-weight: 700; }
+.update-track-field select { min-width: 8rem; min-height: var(--control-min-block-size); margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--ui-border); border-radius: var(--radius-control); color: var(--ui-text); background: var(--ui-surface-subtle); font: inherit; }
+.update-track-confirm { display: grid; justify-items: start; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--ui-warning); border-radius: var(--radius-card); background: var(--ui-surface); }
+.update-track-confirm p,.update-track-confirm label { margin: 0; }
+.update-track-confirm .checkbox-field { min-height: var(--control-min-block-size); }
+.update-track-confirm .checkbox-field input { margin: 0; }
+.update-track-confirm-actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.update-track-notice { padding: var(--space-3) var(--space-4); border: 1px solid currentColor; border-radius: var(--radius-card); font-size: var(--text-small); }
 .ui-form { display: grid; gap: var(--space-3); }
 .app :where(label,legend) { font-family: var(--font-body); font-size: var(--text-body); font-weight: 750; letter-spacing: normal; }
 .ui-form > fieldset { min-width: 0; margin: 0; }
@@ -705,8 +716,8 @@ html[data-theme="dark"],html[data-theme="dark"] body { color: #f1f3f4; backgroun
 }
 
 /* Dense operational views need a readable floor on shared displays and tablets. */
-label { font-size: .9rem; }
-.field-help { font-size: .82rem; }
+
+
 .correction-actions button { font-size: .82rem; }
 @media (max-width: 620px) { html { font-size: 16px; } }
 
@@ -1396,6 +1407,35 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .update-credential-banner { display: grid; gap: var(--space-2); }
 .update-credential-banner .update-fix-links a { color: inherit; }
 .update-credential-banner .ui-button { justify-self: start; }
+/* Settings > Updates: the Dashboard card's status pill, details and diagnostics. */
+.web-update-pill { flex: 0 0 auto; border: 1px solid currentColor; }
+.app .settings-updates .web-update-card > .panel-heading { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.web-update-status:empty { display: none; }
+.update-not-set-up-pointer { display: grid; gap: var(--space-2); }
+.update-not-set-up-pointer p { margin: 0; overflow-wrap: anywhere; }
+.web-update-details,.web-update-diagnostics { min-width: 0; }
+.app .web-update-details > summary { padding: var(--space-2) var(--space-3); border: 1px solid var(--ui-border); border-radius: var(--radius-control); background: var(--ui-surface-subtle); }
+.app .web-update-details[open] > summary { margin-bottom: var(--space-3); }
+.web-update-details-body { display: grid; gap: var(--space-3); min-width: 0; }
+.web-update-details-body h3,.update-workflow-checks h3 { margin: 0; font-family: var(--font-display); font-size: var(--text-card-heading); }
+.web-update-steps { display: grid; gap: var(--space-2); }
+.update-workflow-checks { display: grid; gap: var(--space-3); min-width: 0; }
+/* Settings > Updates > Setup: one row per token, the shared guide and the one-line summary once both are set up. */
+.update-setup-count { flex: 0 0 auto; border: 1px solid currentColor; }
+.update-setup-card h2:focus,.update-setup-intro:focus,.update-token-guide h3:focus { outline: none; }
+.update-setup-card h2:focus-visible,.update-token-guide h3:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
+.update-setup-intro { overflow-wrap: anywhere; }
+.update-token-name { display: grid; gap: var(--space-1); min-width: 0; }
+.update-token-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.update-setup-done { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.update-setup-done p { margin: 0; }
+.update-token-guide { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-4); border: 1px solid var(--ui-border); border-radius: var(--radius-card); background: var(--ui-surface-subtle); }
+.update-token-guide h3 { margin: 0; font-family: var(--font-display); font-size: var(--text-card-heading); }
+.update-token-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: var(--text-small); }
+.update-token-table th,.update-token-table td { padding: var(--space-2) var(--space-2) var(--space-2) 0; border-top: 1px solid var(--ui-border); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.update-token-table thead th { border-top: 0; color: var(--ui-text-muted); font-weight: 700; }
+.update-token-table code { overflow-wrap: anywhere; word-break: break-all; }
+.update-token-guide-actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
 .settings-callout { padding: var(--space-5); }
 .settings-callout > div { display: grid; gap: var(--space-1); }
 .settings-callout h2,.settings-callout p { margin: 0; }
@@ -1955,6 +1995,15 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .module-row > .module-setting-choice { border-bottom: 0; }
 .module-static-choice { cursor: default; }
 .module-setting-choice .module-source { overflow-wrap: anywhere; }
+/* Source, commit and track for a module from a git repository: a quiet disclosure under its status line, closed by default. */
+.module-source-details { display: grid; gap: var(--space-1); justify-items: start; }
+.app .module-source-details > summary { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-min-block-size); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-control); color: var(--ui-text-muted); background: transparent; font-size: var(--text-small); font-weight: 700; list-style: none; }
+.app .module-source-details > summary::-webkit-details-marker { display: none; }
+.app .module-source-details > summary::before { content: "▸"; font-family: var(--font-body); }
+.app .module-source-details[open] > summary::before { content: "▾"; }
+.app .module-source-details > summary:hover { color: var(--ui-text); background: var(--ui-surface-subtle); }
+.app .module-source-details > summary:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
+.module-source-details-body { display: grid; gap: var(--space-1); padding-inline-start: var(--space-2); }
 .module-setting-choice .plugin-track-badge { grid-column: 1 / -1; }
 .module-pending-badge { color: var(--ui-warning); }
 /* A module whose last migration attempt was refused or failed: shown in its row until a later attempt succeeds. */
@@ -1987,6 +2036,7 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .plugin-release-lookup { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .plugin-release-lookup .field-help { flex: 1 1 16rem; margin: 0; overflow-wrap: anywhere; }
 /* Settings > Modules: module access grants reuse the plugin row, dialog and identity confirmation patterns. */
+.reporting-start-date-card { display: grid; gap: var(--space-3); }
 .module-access { display: grid; gap: var(--space-4); margin-top: var(--space-6); }
 .module-access-operations { display: grid; gap: var(--space-1); margin: 0; padding-inline-start: var(--space-5); }
 .module-access-status { font-size: var(--text-small); font-weight: 700; color: var(--ui-text-muted); }
@@ -2090,3 +2140,13 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .report-preset-row label { display: grid; gap: var(--space-1); }
 .report-preset-actions { display: flex; justify-content: flex-end; gap: var(--space-2); flex-wrap: wrap; }
 .report-column-category--set { border: 1px solid var(--primary); }
+/* Deleting a meeting's attendance data: the option in the Delete meeting dialog and on the contest card. */
+.meeting-data-delete { display: grid; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--ui-border); border-radius: var(--radius-card); background: var(--ui-surface-subtle); }
+.meeting-data-delete > label { display: grid; gap: var(--space-1); }
+.meeting-data-delete > label.checkbox-field { display: flex; align-items: center; gap: var(--space-2); font-weight: 700; }
+/* Notices here match the dashboard's rounded, outlined style. */
+.meeting-data-delete p.ui-status { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid currentColor; border-radius: var(--radius-control); font-size: var(--text-small); }
+.meeting-data-counts { display: grid; gap: var(--space-1); margin: 0; padding-inline-start: var(--space-5); color: var(--ui-text-muted); font-size: var(--text-small); }
+.contest-deleted-meetings { display: grid; gap: var(--space-3); }
+.contest-deleted-meeting { display: grid; gap: var(--space-3); padding: var(--space-3); border: 1px dashed var(--ui-border); border-radius: var(--radius-card); }
+.contest-deleted-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }

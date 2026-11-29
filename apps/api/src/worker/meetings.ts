@@ -7,8 +7,11 @@ import { guardedMeetingBatch, meetingOverlapGuard } from "../meeting-overlap-gua
 import { type D1Database, type D1Result, type D1Statement } from "../d1-usage.ts";
 import { meetingChangeImpact } from "../attendance-impact.ts";
 import { HttpError } from "../http-error.ts";
+import { meetingDataDeletionStatements, meetingDataSummary, type MeetingTarget } from "../meeting-data-deletion.ts";
 import { type Env, type MeetingInput, type RecurrenceFrequency, authorizedRead, parseJson, previewResponse, requireDatabase, requireRole, response, sha256Hex, validTimeZone, validTimestamp, writeAudit } from "./core.ts";
 import { discordCalendarIsReady } from "./discord-calendar.ts";
+import { discordConfiguration } from "./discord-core.ts";
+import { integrationRecord } from "./integration-support.ts";
 import { retractDiscordAttendanceNotices } from "./discord-notifications.ts";
 import { googleCalendarEventId, googleCalendarIsReady } from "./google-calendar.ts";
 import { meetingAudienceIds, resolveAudience } from "./meeting-audience.ts";
@@ -211,26 +214,68 @@ export async function updateMeetingSeries(request: Request, env: Env, seriesId: 
   return response({ seriesId, updated: updatedCount, discordNotices, calendarSync: calendarDelivery.google_calendar, calendarDelivery });
 }
 export async function deleteMeetings(request: Request, env: Env, meetingId: string): Promise<Response> {
-  const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const input = await parseJson<{ scope?: "occurrence" | "future" }>(request);
+  const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const input = await parseJson<{ scope?: "occurrence" | "future"; deleteData?: boolean; confirmation?: string }>(request);
+  // Deleting the meeting's attendance data with it is an Admin's choice, typed out, and cannot be undone.
+  const deleteData = input.deleteData === true;
+  if (deleteData) requireDataDeletion(principal, input.confirmation);
   const meeting = await db.prepare("SELECT id, series_id AS seriesId, starts_at AS startsAt FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(meetingId).first<{ id: string; seriesId?: string | null; startsAt: string }>();
   if (!meeting) throw new HttpError(404, "Meeting not found");
   const now = new Date().toISOString();
+  const noticeChannel = deleteData ? await discordNoticeChannel(env) : null;
+  const withData = (target: MeetingTarget) => deleteData ? meetingDataDeletionStatements(db, principal.userId, target, now, noticeChannel) : [];
   if (input.scope === "future" && meeting.seriesId) {
     // The occurrences this statement deletes are the ones carrying this deletion time, which is how the calendar statements find them.
     const calendar = calendarLifecycleQueue(db, "delete", calendarTargets.seriesDeletedAt(meeting.seriesId, now), principal.userId, now);
-    const results = await db.batch([db.prepare("UPDATE meetings SET deleted_at = ? WHERE installation_id = 'primary' AND series_id = ? AND starts_at >= ? AND deleted_at IS NULL RETURNING id").bind(now, meeting.seriesId, meeting.startsAt), ...calendar.statements]);
+    const results = await db.batch([db.prepare("UPDATE meetings SET deleted_at = ? WHERE installation_id = 'primary' AND series_id = ? AND starts_at >= ? AND deleted_at IS NULL RETURNING id").bind(now, meeting.seriesId, meeting.startsAt), ...calendar.statements, ...withData(calendarTargets.seriesDeletedAt(meeting.seriesId, now))]);
     const updated = results[0] as D1Result<{ id: string }>; const calendarDelivery = calendar.summary(results, 1);
     const count = updated.results?.length ?? 0; if (count < 1) throw new HttpError(404, "No future series occurrences were found");
-    await writeAudit(db, principal, "meeting.series_deleted", "meeting_series", meeting.seriesId, { fromMeetingId: meeting.id, deleted: count });
+    await writeAudit(db, principal, "meeting.series_deleted", "meeting_series", meeting.seriesId, { fromMeetingId: meeting.id, deleted: count, ...(deleteData ? { dataDeleted: true } : {}) });
     const meetingIds = (updated.results ?? []).map((item) => item.id);
-    return response({ deleted: count, scope: "future", deletion: { meetingIds, deletedAt: now }, calendarSync: calendarDelivery.google_calendar, calendarDelivery });
+    // Without `deletion` the dashboard offers no Undo; the server would refuse one anyway.
+    return response({ deleted: count, scope: "future", ...(deleteData ? { dataDeleted: true } : { deletion: { meetingIds, deletedAt: now } }), calendarSync: calendarDelivery.google_calendar, calendarDelivery });
   }
   const calendar = calendarLifecycleQueue(db, "delete", calendarTargets.deletedAt([meeting.id], now), principal.userId, now);
-  const results = await db.batch([db.prepare("UPDATE meetings SET deleted_at = ? WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(now, meeting.id), ...calendar.statements]);
+  const results = await db.batch([db.prepare("UPDATE meetings SET deleted_at = ? WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(now, meeting.id), ...calendar.statements, ...withData(calendarTargets.deletedAt([meeting.id], now))]);
   if ((results[0]?.meta?.changes ?? 1) < 1) throw new HttpError(404, "Meeting not found");
   const calendarDelivery = calendar.summary(results, 1);
-  await writeAudit(db, principal, "meeting.deleted", "meeting", meeting.id);
-  return response({ deleted: 1, scope: "occurrence", deletion: { meetingIds: [meeting.id], deletedAt: now }, calendarSync: calendarDelivery.google_calendar, calendarDelivery });
+  await writeAudit(db, principal, "meeting.deleted", "meeting", meeting.id, deleteData ? { dataDeleted: true } : {});
+  return response({ deleted: 1, scope: "occurrence", ...(deleteData ? { dataDeleted: true } : { deletion: { meetingIds: [meeting.id], deletedAt: now } }), calendarSync: calendarDelivery.google_calendar, calendarDelivery });
+}
+/** The channel the notice job deletes absence notices from, or null when that job cannot run: Discord off, unverified or unreadable. */
+async function discordNoticeChannel(env: Env): Promise<string | null> {
+  try {
+    const discord = await integrationRecord(env, "discord");
+    if (!discord || discord.enabled === 0 || !discord.verifiedAt) return null;
+    return (await discordConfiguration(env)).channelId || null;
+  } catch { return null; }
+}
+function requireDataDeletion(principal: { role: string }, confirmation: unknown): void {
+  if (principal.role !== "admin") throw new HttpError(403, "Only an Admin can delete a meeting's attendance data");
+  if (confirmation !== "DELETE") throw new HttpError(400, "Type DELETE exactly to delete this meeting's attendance data");
+}
+type DataMeeting = { id: string; seriesId?: string | null; startsAt: string; deletedAt: string | null };
+const meetingScope = (meeting: DataMeeting, scope: unknown): MeetingTarget => scope === "future" && meeting.seriesId
+  // The rest of the series in the same state as this meeting: still live, or deleted together with it.
+  ? { sql: `SELECT id FROM meetings WHERE installation_id = 'primary' AND series_id = ? AND starts_at >= ? AND ${meeting.deletedAt ? "deleted_at = ?" : "deleted_at IS NULL"}`, values: [meeting.seriesId, meeting.startsAt, ...(meeting.deletedAt ? [meeting.deletedAt] : [])] }
+  : calendarTargets.ids([meeting.id]);
+const meetingForData = (db: D1Database, meetingId: string) => db.prepare("SELECT id, series_id AS seriesId, starts_at AS startsAt, deleted_at AS deletedAt FROM meetings WHERE installation_id = 'primary' AND id = ?").bind(meetingId).first<DataMeeting>();
+/** GET /meetings/{id}/data?scope=: what deleting this meeting's attendance data would remove. Admin only. */
+export async function meetingData(request: Request, env: Env, meetingId: string): Promise<Response> {
+  await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
+  const meeting = await meetingForData(db, meetingId); if (!meeting) throw new HttpError(404, "Meeting not found");
+  return response({ deleted: Boolean(meeting.deletedAt), ...(await meetingDataSummary(db, meetingScope(meeting, new URL(request.url).searchParams.get("scope")))) });
+}
+/** POST /meetings/{id}/delete-data: delete the attendance data of a meeting that was deleted earlier with its data kept. Admin only. */
+export async function deleteMeetingData(request: Request, env: Env, meetingId: string): Promise<Response> {
+  const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const input = await parseJson<{ confirmation?: string }>(request);
+  requireDataDeletion(principal, input.confirmation);
+  const meeting = await meetingForData(db, meetingId); if (!meeting) throw new HttpError(404, "Meeting not found");
+  if (!meeting.deletedAt) throw new HttpError(409, "Delete the meeting first, or delete it with its attendance data from the meeting's page");
+  // Only while it is still deleted: a restore that lands first leaves nothing to target.
+  const target: MeetingTarget = { sql: "SELECT id FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NOT NULL", values: [meeting.id] };
+  const removed = await meetingDataSummary(db, target);
+  await db.batch(meetingDataDeletionStatements(db, principal.userId, target, new Date().toISOString(), await discordNoticeChannel(env)));
+  return response({ dataDeleted: true, removed });
 }
 export async function bulkDeleteMeetings(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const input = await parseJson<{ meetingIds?: string[]; confirmation?: string }>(request);

@@ -201,6 +201,11 @@
       "area": "Meetings and attendance",
       "seconds": 47
     },
+    "meeting-data-deletion.spec.ts": {
+      "group": "core",
+      "area": "Meetings and attendance",
+      "seconds": 12
+    },
     "meeting-deletion-undo.spec.ts": {
       "group": "core",
       "area": "Meetings and attendance",

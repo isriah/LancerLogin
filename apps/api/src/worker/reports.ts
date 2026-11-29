@@ -292,7 +292,7 @@ export async function customReportQuery(request: Request, env: Env): Promise<Res
 }
 export async function leaderboardReport(request: Request, env: Env): Promise<Response> {
   await requireRole(request, env, ["admin", "operator"]); const url = new URL(request.url); const filters = reportFilters(url); const detail = reportDetail(url); const sort = url.searchParams.get("sort") ?? "regular-desc";
-  if (!["regular-desc", "label-rate", "first-name", "last-name"].includes(sort)) throw new HttpError(400, "Invalid leaderboard sort");
+  if (!["regular-desc", "label-rate", "first-name", "last-name"].includes(sort)) throw new HttpError(400, "Invalid Overview sort");
   // One label chosen: rank by that label's Attendance rate for the period, from the same evaluation (no extra queries).
   if (sort === "label-rate" && !filters.labelId) throw new HttpError(400, "Choose one label to rank by its attendance rate");
   const report = await policyReport(requireDatabase(env), filters, { rankLabelId: sort === "label-rate" ? filters.labelId : undefined });

@@ -75,7 +75,7 @@ for (const viewport of dashboardConformanceReferences.viewports) {
     const card = page.locator(".integration-card").filter({ hasText: "Discord bot" });
     await card.getByText("Manage configuration", { exact: true }).click();
     const manager = card.locator(".discord-channel-manager");
-    await expect(manager.getByRole("switch", { name: "Manage the configured attendance channel" })).toBeChecked();
+    await expect(manager.getByRole("switch", { name: /^Attendance channel management is/ })).toBeChecked();
     await expect(manager.getByLabel("Contest window (hours)")).toHaveValue("36");
     const blockRecontests = manager.getByRole("checkbox", { name: "Block re-contests after rejection" });
     await expect(blockRecontests).not.toBeChecked();
@@ -86,7 +86,7 @@ for (const viewport of dashboardConformanceReferences.viewports) {
     await expect(blockRecontests).toBeChecked();
     await expect(card.getByText("Discord channel manager settings saved.")).toBeVisible();
     const anomalyReports = card.locator(".discord-anomaly-reports");
-    await expect(anomalyReports.getByRole("switch", { name: "Send private anomaly reports" })).toBeChecked();
+    await expect(anomalyReports.getByRole("switch", { name: /^Private anomaly reports are/ })).toBeChecked();
     await expect(anomalyReports.getByLabel("Private report channel ID")).toHaveValue("323456789012345678");
     await anomalyReports.getByLabel("Private report channel ID").fill("423456789012345678");
     await anomalyReports.getByRole("button", { name: "Save anomaly reports" }).click();
@@ -106,7 +106,7 @@ test("unsaved Discord settings survive the reloads that run while a Discord veri
   await page.goto("/settings/integrations");
   const card = page.locator(".integration-card").filter({ hasText: "Discord bot" });
   const manager = card.locator(".discord-channel-manager"); const anomalyReports = card.locator(".discord-anomaly-reports");
-  const managed = manager.getByRole("switch", { name: "Manage the configured attendance channel" });
+  const managed = manager.getByRole("switch", { name: /^Attendance channel management is/ });
   await expect(manager.getByLabel("Contest window (hours)")).toHaveValue("36");
   await expect(managed).not.toBeChecked();
   await manager.getByLabel("Contest window (hours)").fill("48");
@@ -120,6 +120,8 @@ test("unsaved Discord settings survive the reloads that run while a Discord veri
   const loadsBefore = statusLoads;
   await expect.poll(() => statusLoads).toBeGreaterThan(loadsBefore);
   await expect(managed).toBeChecked();
+  // The switch names the saved state; with nothing pending there is no "when you save" note.
+  await expect(managed).toHaveAccessibleName("Attendance channel management is on");
   await expect(manager.getByLabel("Contest window (hours)")).toHaveValue("48");
   await expect(manager.getByRole("checkbox", { name: "Block re-contests after rejection" })).toBeChecked();
   await expect(anomalyReports.getByLabel("Private report channel ID")).toHaveValue("423456789012345678");

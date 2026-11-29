@@ -29,9 +29,6 @@
 .scheduler-job > summary::after { grid-column: 2; grid-row: 1 / span 2; }
 .scheduler-job > dl { display: grid; gap: var(--space-2); font-size: var(--text-small); }
 .scheduler-jobs .scheduler-job dd { margin: 0; display: block; }
-.update-channel-card > .panel-heading { align-items: center; }
-.update-channel-card > .panel-heading h2 { margin: 0; }
-.update-channel-card > details { margin-top: var(--space-3); }
 @media (max-width: 800px) {
   .settings-toolbar { display: block; padding: 0; }
   .settings-navigation-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: var(--control-min-block-size); border: 0; padding: var(--space-3) var(--space-4); border-radius: var(--radius-card); background: transparent; color: var(--ui-text); font-family: var(--font-body); font-size: var(--text-body); font-weight: 700; text-align: left; }
@@ -86,11 +83,10 @@
   .settings-updates .updates-header { display: grid; grid-template-columns: minmax(0,1fr); }
   .settings-updates .release-comparisons { grid-template-columns: minmax(0,1fr); }
   .settings-updates .version-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .settings-updates .web-update-card .panel-heading { display: contents; }
-  .settings-updates .web-update-card { display: flex; flex-direction: column; }
-  .settings-updates .web-update-card .panel-heading > button { order: 1; width: 100%; }
-  .settings-updates .web-update-card > :not(.panel-heading):not(.version-grid) { order: 2; }
-  .settings-updates .web-update-card .version-grid { order: 0; }
+  .settings-updates .updates-header-actions { justify-content: stretch; }
+  .settings-updates .update-track-field { flex: 1 1 10rem; }
+  .settings-updates .update-track-field select { flex: 1; }
+  .settings-updates .updates-header-actions > .quiet-button { flex: 1 1 10rem; }
   .settings-updates .web-update-card > button,.settings-updates .web-update-backup > button { width: 100%; }
   .settings-updates .web-update-notes > summary { min-height: var(--control-min-block-size); display: flex; align-items: center; cursor: pointer; }
   .settings-configuration .field-label-with-info { display: flex; justify-content: space-between; align-items: center; }

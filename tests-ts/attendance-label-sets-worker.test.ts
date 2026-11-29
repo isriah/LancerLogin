@@ -102,7 +102,7 @@ test("the report CSV has plain numbers, labelled units, a Member ID column and e
   } finally { database.close(); }
 });
 
-test("the catalog lists each label's policy today and the Leaderboard ranks one label by its Attendance rate", async () => {
+test("the catalog lists each label's policy today and the Overview ranks one label by its Attendance rate", async () => {
   const { database, fetch } = await installation();
   try {
     const catalog = await (await fetch("/reports/catalog")).json() as { labelPolicies: unknown[]; columns: { key: string; label: string; group: string; requiresLabel?: boolean }[] };

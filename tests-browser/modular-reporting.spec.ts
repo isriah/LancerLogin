@@ -148,7 +148,7 @@ test("Outreach-only reports expose member, activity, entry, and supported-team d
   await page.goto("/reports");
   await expect(page.getByRole("heading", { level: 1, name: "Reports" })).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: "Build a report" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Leaderboard", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Overview", exact: true })).toHaveCount(0);
   for (const name of ["Members", "Outreach activities", "Outreach entries", "Supported teams"]) await expect(page.getByRole("heading", { level: 3, name, exact: true })).toBeVisible();
   await expect(page.locator(".report-dataset-cards article")).toHaveCount(4);
 

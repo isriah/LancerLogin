@@ -23,8 +23,11 @@ export async function restoreMeetingDeletion(db: D1Database, deletion: MeetingDe
   const marker = "meeting-undo-conflict";
   // A D1 batch is transactional. Recheck both the deletion revision and current
   // attendance windows inside that transaction, including the early arrival and late-scan settings.
+  // A meeting whose attendance data was deleted (meeting-data-deletion.ts) is never restored: it does not count here,
+  // so the whole undo is refused.
   const guard = db.prepare(`SELECT CASE WHEN
-    (SELECT COUNT(*) FROM meetings WHERE installation_id='primary' AND deleted_at=? AND id IN (SELECT value FROM json_each(?)))=?
+    (SELECT COUNT(*) FROM meetings WHERE installation_id='primary' AND deleted_at=? AND id IN (SELECT value FROM json_each(?))
+      AND id NOT IN (SELECT target_id FROM audit_log WHERE installation_id='primary' AND action='meeting.data_deleted' AND target_id IS NOT NULL))=?
     AND NOT EXISTS (
       SELECT 1 FROM meetings target JOIN meetings other ON other.installation_id=target.installation_id AND other.id<>target.id
       WHERE target.installation_id='primary' AND target.id IN (SELECT value FROM json_each(?))

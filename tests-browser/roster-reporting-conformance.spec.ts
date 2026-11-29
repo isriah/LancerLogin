@@ -272,9 +272,9 @@ for(const viewport of dashboardConformanceReferences.viewports) {
       await expect(page.locator(".app")).toHaveCSS("--secondary",dashboardConformanceReferences.brand.secondary);
       await expect(page.locator("main h1")).toHaveCount(1);
       await expect(page.getByRole("heading",{ level: 1,name: "Reports" })).toBeVisible();
-      await expect(page.getByRole("heading",{ level: 2,name: "Leaderboard controls" })).toBeVisible();
+      await expect(page.getByRole("heading",{ level: 2,name: "Overview controls" })).toBeVisible();
       const tabs=page.getByRole("navigation",{ name: "Report pages" });
-      await expect(tabs.getByRole("button",{ name: "Leaderboard",exact: true })).toBeVisible();
+      await expect(tabs.getByRole("button",{ name: "Overview",exact: true })).toBeVisible();
       await expect(tabs.getByRole("button",{ name: "Class attendance",exact: true })).toBeVisible();
       await expect(tabs.getByText("Browse reports",{ exact: true })).toBeVisible();
       await expect(tabs.getByRole("button",{ name: "New report" })).toBeVisible();
@@ -286,7 +286,7 @@ for(const viewport of dashboardConformanceReferences.viewports) {
       const controls=page.locator(".report-filters");
       await expect(controls.locator(".report-control-actions")).toHaveCount(0);
       await expect(page.locator(".report-action-card")).toHaveCount(0);
-      await expect(page.getByRole("table",{ name: "Attendance leaderboard" })).toBeVisible();
+      await expect(page.getByRole("table",{ name: "Attendance overview" })).toBeVisible();
       await expect(page.getByRole("group",{ name: "Team overall rate trend", exact: true })).toBeVisible();
       const leaderboardHeading=page.locator(".leaderboard-heading .info-heading h2");
       const leaderboardInfo=page.locator(".leaderboard-heading .info-tip-glyph");
@@ -295,15 +295,15 @@ for(const viewport of dashboardConformanceReferences.viewports) {
       expect(infoBounds!.x).toBeGreaterThanOrEqual(headingBounds!.x+headingBounds!.width-1);
       expect(infoBounds!.y).toBeLessThan(headingBounds!.y+headingBounds!.height);
       expect(infoBounds!.y+infoBounds!.height).toBeGreaterThan(headingBounds!.y);
-      const sortControl=page.getByLabel("Sort attendance leaderboard");
+      const sortControl=page.getByLabel("Sort attendance overview");
       await expect(sortControl).toBeVisible();
-      await expect(page.getByText("Sort attendance leaderboard",{ exact: true })).toHaveCount(0);
+      await expect(page.getByText("Sort attendance overview",{ exact: true })).toHaveCount(0);
       const sortBounds=await sortControl.boundingBox(); const sortIconBounds=await page.locator(".leaderboard-sort-icon").boundingBox();
       expect(sortBounds).not.toBeNull(); expect(sortIconBounds).not.toBeNull();
       expect(sortIconBounds!.x).toBeGreaterThanOrEqual(sortBounds!.x);
       expect(sortIconBounds!.x+sortIconBounds!.width).toBeLessThanOrEqual(sortBounds!.x+sortBounds!.width);
       expect(await sortControl.evaluate((element) => parseFloat(getComputedStyle(element).paddingLeft))).toBeGreaterThan(sortIconBounds!.x+sortIconBounds!.width-sortBounds!.x);
-      const leaderboard=page.getByRole("table",{ name: "Attendance leaderboard" });
+      const leaderboard=page.getByRole("table",{ name: "Attendance overview" });
       await expect(leaderboard.getByRole("link",{ name: "Avery Stone",exact: true })).toHaveAttribute("href","/roster/A-101");
       await expect(leaderboard).not.toContainText("A-101");
       await expect(leaderboard.getByRole("row").nth(1).getByRole("cell")).toHaveCount(2);
@@ -357,7 +357,7 @@ for(const viewport of dashboardConformanceReferences.viewports) {
       }
 
       await page.keyboard.press("Escape");
-      await page.getByRole("button", { name: "Leaderboard", exact: true }).click();
+      await page.getByRole("button", { name: "Overview", exact: true }).click();
       const leaveDialog = page.getByRole("dialog", { name: "Save changes before leaving?" });
       await expectReportButtonTheme(leaveDialog, "Cancel");
       await expectReportButtonTheme(leaveDialog, "Save", true);
@@ -612,10 +612,10 @@ test("saved report tabs, imported drafts, configurable columns, and exports rema
   await page.getByRole("navigation",{ name: "Primary dashboard navigation" }).getByRole("link",{ name: "Roster",exact: true }).click();
   await expect(page).toHaveURL(/\/reports\/new$/);
   await page.getByRole("dialog", { name: "Save changes before leaving?" }).getByRole("button", { name: "Cancel", exact: true }).click();
-  await page.getByRole("button",{ name: "Leaderboard",exact: true }).click();
+  await page.getByRole("button",{ name: "Overview",exact: true }).click();
   await expect(page).toHaveURL(/\/reports\/new$/);
   await page.getByRole("dialog", { name: "Save changes before leaving?" }).getByRole("button", { name: "Cancel", exact: true }).click();
-  await page.getByRole("button",{ name: "Leaderboard",exact: true }).click();
+  await page.getByRole("button",{ name: "Overview",exact: true }).click();
   await page.getByRole("dialog", { name: "Save changes before leaving?" }).getByRole("button", { name: "Discard changes" }).click();
   await expect(page).toHaveURL(/\/reports$/);
 });
@@ -1395,7 +1395,7 @@ test("saved reports allow temporary search and sorting, then save explicitly wit
   await expect(page.getByRole("button", { name: "Save view", exact: true })).toHaveCount(0);
   await page.getByRole("searchbox", { name: "Search report results" }).fill("Morgan");
   await expect(table).toContainText("Morgan Diaz");
-  await page.getByRole("button", { name: "Leaderboard", exact: true }).click();
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
   await page.getByRole("dialog", { name: "Save changes before leaving?" }).getByRole("button", { name: "Discard changes" }).click();
   await expect(page).toHaveURL(/\/reports$/);
   expect(writes).toHaveLength(1);
@@ -1484,7 +1484,7 @@ test("Last month follows Current month and shows the whole previous month in the
   await expect(page.getByRole("combobox", { name: "Period", exact: true }).locator("option:checked")).toHaveText("Last month");
 });
 
-test("the Leaderboard offers Last month and fills the previous month's dates", async ({ page }) => {
+test("the Overview offers Last month and fills the previous month's dates", async ({ page }) => {
   await page.clock.setFixedTime(new Date("2026-12-01T03:30:00Z"));
   await useReferenceContext(page);
   const queries: URLSearchParams[] = [];
@@ -1509,7 +1509,7 @@ test("the Leaderboard offers Last month and fills the previous month's dates", a
 test("closing a draft offers cancel, preserves failures and saves once before leaving", async ({ page }) => {
   await useReferenceContext(page);
   await page.goto("/reports/new");
-  await page.getByRole("button", { name: "Leaderboard", exact: true }).click();
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Save changes before leaving?" });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
@@ -1519,7 +1519,7 @@ test("closing a draft offers cancel, preserves failures and saves once before le
   await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Leaderboard", exact: true })).toBeFocused();
+  await expect(page.getByRole("button", { name: "Overview", exact: true })).toBeFocused();
   await page.getByLabel("Report name").fill("Draft to preserve");
   let writes = 0;
   let releaseSave!: () => void;
@@ -1530,13 +1530,13 @@ test("closing a draft offers cancel, preserves failures and saves once before le
     if (writes === 1) return route.fulfill({ status: 503, json: { error: "Saving is temporarily unavailable" } });
     await gate; return route.fallback();
   });
-  await page.getByRole("button", { name: "Leaderboard", exact: true }).click();
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("Saving is temporarily unavailable");
   await expect(page).toHaveURL(/\/reports\/new$/);
   await expect(page.getByLabel("Report name")).toHaveValue("Draft to preserve");
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-  await page.getByRole("button", { name: "Leaderboard", exact: true }).click();
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
   await dialog.getByRole("button", { name: "Saving…", exact: true }).dispatchEvent("click");
@@ -1750,7 +1750,7 @@ test("compact custom reports put pagination below results and keep wide columns 
 });
 
 for (const { theme, width } of pairedViews) {
-  test(`long roster identities and compact leaderboard cells remain separate at ${width} in ${theme}`, async ({ page }) => {
+  test(`long roster identities and compact Overview cells remain separate at ${width} in ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.addInitScript(value => localStorage.setItem("lancerlogin-theme", value), theme);
     await useReferenceContext(page);
@@ -1771,7 +1771,7 @@ for (const { theme, width } of pairedViews) {
     await expectResponsiveFit(page, responsiveFit);
     await page.screenshot({ path: test.info().outputPath("roster-long-identity.png"), fullPage: true });
     await page.goto("/reports");
-    const leaderboard = page.getByRole("table", { name: "Attendance leaderboard", exact: true });
+    const leaderboard = page.getByRole("table", { name: "Attendance overview", exact: true });
     const memberRow = leaderboard.getByRole("row").filter({ has: page.getByRole("link", { name: "Avery Stone", exact: true }) });
     const cells = memberRow.getByRole("cell");
     await expect(cells).toHaveCount(2);
@@ -2129,14 +2129,14 @@ async function captureLeaderboardState(page: Page, name: string) {
 const rawDatesError = "Report dates must be valid and in order";
 
 for (const role of ["admin", "operator"] as const) {
-  test(`a Leaderboard To date typed before the attendance baseline is explained to an ${role === "admin" ? "Admin" : "Operator"} without a request`, async ({ page }) => {
+  test(`an Overview To date typed before the attendance baseline is explained to an ${role === "admin" ? "Admin" : "Operator"} without a request`, async ({ page }) => {
     const baseline = "2026-08-24";
     const queries = await useLeaderboardBaseline(page, role, baseline);
     const requests: string[] = [];
     page.on("request", (request) => { if (/\/reports\/leaderboard|\/discord\/contests/.test(request.url())) requests.push(request.url()); });
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto("/reports");
-    const board = page.getByRole("table", { name: "Attendance leaderboard" });
+    const board = page.getByRole("table", { name: "Attendance overview" });
     const controls = page.locator(".report-filters");
     const to = page.getByLabel("To", { exact: true });
     await expect(board).toContainText("Avery Stone");
@@ -2147,7 +2147,7 @@ for (const role of ["admin", "operator"] as const) {
     // Prevent: the picker's earliest day is the baseline, and a help line under the controls says why.
     await expect(to).toHaveAttribute("min", baseline);
     const help = controls.locator("#leaderboard-to-help");
-    await expect(help).toHaveText(`The leaderboard counts attendance from ${baseline}, the attendance baseline, so To can't be earlier than that.`);
+    await expect(help).toHaveText(`The Overview counts attendance from ${baseline}, the attendance baseline, so To can't be earlier than that.`);
     await expect(help).toHaveClass("report-field-help");
     await expect(to).toHaveAttribute("aria-describedby", "leaderboard-to-help");
     await expect(to).not.toHaveAttribute("aria-invalid", /.*/);
@@ -2178,7 +2178,7 @@ for (const role of ["admin", "operator"] as const) {
     await expect(controls.locator(".report-filter-heading .ui-status")).toHaveText("0 members");
     await expect(page.locator(".leaderboard-card .report-pagination > span")).toHaveText("0 rows");
     await expect(page.getByText(rawDatesError)).toHaveCount(0);
-    await expect(page.getByText("Loading leaderboard…", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Loading overview…", { exact: true })).toHaveCount(0);
     await settle(page);
     expect(requests.slice(sentBefore)).toEqual([]);
     expect(queries.filter((query) => (query.get("to") ?? "9999") < baseline)).toEqual([]);
@@ -2198,14 +2198,14 @@ for (const role of ["admin", "operator"] as const) {
   });
 }
 
-test("Leaderboard fixed dates with From after To are explained without a request, and a rejection that still arrives is reworded", async ({ page }) => {
+test("Overview fixed dates with From after To are explained without a request, and a rejection that still arrives is reworded", async ({ page }) => {
   const queries = await useLeaderboardBaseline(page, "admin", "2026-08-24");
   await page.route("**/reports/leaderboard?*", (route) => new URL(route.request().url()).searchParams.get("to") === "2026-12-31" ? route.fulfill({ status: 400, json: { error: rawDatesError } }) : route.fallback());
   const requests: string[] = [];
   page.on("request", (request) => { if (/\/reports\/leaderboard|\/discord\/contests/.test(request.url())) requests.push(request.url()); });
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/reports");
-  const board = page.getByRole("table", { name: "Attendance leaderboard" });
+  const board = page.getByRole("table", { name: "Attendance overview" });
   const from = page.getByLabel("From", { exact: true }), to = page.getByLabel("To", { exact: true });
   const note = page.locator(".report-filters #leaderboard-period-note");
   await expect(board).toContainText("Avery Stone");
@@ -2250,11 +2250,11 @@ test("Leaderboard fixed dates with From after To are explained without a request
   await expect(page.getByText(rawDatesError)).toHaveCount(0);
 });
 
-test("Last month under a started baseline fills both Leaderboard dates in order and requests them", async ({ page }) => {
+test("Last month under a started baseline fills both Overview dates in order and requests them", async ({ page }) => {
   const queries = await useLeaderboardBaseline(page, "admin", "2026-08-24", "2026-11-30");
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/reports");
-  const board = page.getByRole("table", { name: "Attendance leaderboard" });
+  const board = page.getByRole("table", { name: "Attendance overview" });
   const period = page.getByRole("combobox", { name: "Reporting period", exact: true });
   const from = page.getByLabel("From", { exact: true }), to = page.getByLabel("To", { exact: true });
   await expect(board).toContainText("Avery Stone");
@@ -2275,11 +2275,11 @@ test("Last month under a started baseline fills both Leaderboard dates in order 
   expect(queries.filter((query) => query.get("from") && query.get("to") && query.get("from")! > query.get("to")!)).toEqual([]);
 });
 
-test("a baseline after today stays a disabled Leaderboard choice, so any To date is requested with no From", async ({ page }) => {
+test("a baseline after today stays a disabled Overview choice, so any To date is requested with no From", async ({ page }) => {
   const queries = await useLeaderboardBaseline(page, "admin", "2027-01-04");
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/reports");
-  const board = page.getByRole("table", { name: "Attendance leaderboard" });
+  const board = page.getByRole("table", { name: "Attendance overview" });
   const period = page.getByRole("combobox", { name: "Reporting period", exact: true });
   const from = page.getByLabel("From", { exact: true }), to = page.getByLabel("To", { exact: true });
   await expect(board).toContainText("Avery Stone");

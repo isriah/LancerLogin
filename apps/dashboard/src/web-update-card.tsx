@@ -1,11 +1,14 @@
 import { visiblePoll } from "./visible-poll";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { apiBaseUrl } from "./dashboard-api";
 import { formatVersion } from "./update-indicator";
 import { canReloadPluginChanges, isTerminalWebUpdate, diagnosticUrl, webUpdateError, webUpdateErrorLinks, webUpdateStatus, type UpdateSetup, type WebUpdateRequest, type WebUpdateResponse } from "./web-update";
-import { credentialExpiryNotice, DashboardUpdatesNotSetUp, FixLinks } from "./web-update-setup";
+import { credentialExpiryNotice, DashboardUpdatesNotSetUp, FixLinks, UpdatesNotSetUpPointer } from "./web-update-setup";
 
 const loadedAt = Date.now();
+/** checking: a release check is running. unknown: the latest release on the track could not be confirmed. */
+export type ReleaseRelation = "newer" | "same" | "older" | "checking" | "unknown";
+type Pill = { text: string; tone: "success" | "warning" | "error" | "neutral" };
 import { InfoHeading } from "./info-tip";
 import { saveBlob } from "./browser-storage";
 import { fetchBackup } from "./backup-transfer-api";
@@ -16,11 +19,21 @@ import { ReleaseNotes } from "./release-notes-markdown";
  * only; mode "modules" is Apply changes on Settings > Modules and handles module-changes requests only. Each card leaves
  * the other's request to it and only points there, since one active request blocks preparing another.
  */
-export function WebUpdateCard({ current, served, running, converged, reloadAvailable, available, workflowUrl, latestTag, releaseUrl, releaseNotes, mode = "release", onStatus }: { current: string; served: string; running: string; converged: boolean; reloadAvailable: boolean; available: boolean; workflowUrl: string; latestTag?: string; releaseUrl?: string; releaseNotes?: string; mode?: "release" | "modules"; onStatus?: (status: WebUpdateResponse & { sentAt: number }) => void }) {
+export function WebUpdateCard({ current, served, running, converged, reloadAvailable, available, workflowUrl, latestTag, releaseUrl, releaseNotes, mode = "release", relation, track, readiness, diagnostics: diagnosticChecks, diagnosticsAttention = false, onStatus }: {
+  current: string; served: string; running: string; converged: boolean; reloadAvailable: boolean; available: boolean; workflowUrl: string; latestTag?: string; releaseUrl?: string; releaseNotes?: string; mode?: "release" | "modules";
+  /** Release mode: how the latest release on the track compares with the installed one. */
+  relation?: ReleaseRelation; track?: "stable" | "beta"; readiness?: UpdateSetup;
+  /** Release mode: more checks shown under Diagnostics and manual recovery, which opens by itself while diagnosticsAttention is true. */
+  diagnostics?: ReactNode; diagnosticsAttention?: boolean;
+  onStatus?: (status: WebUpdateResponse & { sentAt: number }) => void;
+}) {
   const [status, setStatus] = useState<WebUpdateResponse>();
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [error, setError] = useState(""); const [errorCode, setErrorCode] = useState(""); const [busy, setBusy] = useState(false);
   // Prepare and start responses carry no setup readiness; keep the last one status reported.
-  const [setup, setSetup] = useState<UpdateSetup>();
+  const [ownSetup, setSetup] = useState<UpdateSetup>();
+  // The page passes the newest readiness it knows, including a Setup Check again answer this card has not read yet.
+  const setup = readiness ?? ownSetup;
   const [saved, setSaved] = useState(false); const [downloaded, setDownloaded] = useState("");
   const flight = useRef(false); const mutation = useRef(false); const alive = useRef(true);
   const revision = useRef(0);
@@ -102,25 +115,48 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
   const modules = mode === "modules";
   const requestModules = request?.mode === "modules";
   const tone = error || request?.state === "recovery_required" ? "error" : reloadReady ? "success" : request ? "warning" : "neutral";
-  const idle = pluginReload ? "Module changes are installed. Reload this tab to use them." : reloadAvailable ? `Dashboard ${current} is installed. Reload this tab to use it.` : !converged ? "The Worker and Pages releases do not match yet. Wait for deployment verification before updating." : modules ? (available ? "Module changes are committed but not deployed. Apply changes backs up this installation and deploys them." : "No module changes are waiting to be applied.") : `Dashboard ${current} is installed.`;
+  // Release mode says the installed version once, in the version grid; the status line is only for something to act on.
+  const idle = pluginReload ? "Module changes are installed. Reload this tab to use them." : reloadAvailable ? `Dashboard ${current} is installed. Reload this tab to use it.` : !converged ? "The Worker and Pages releases do not match yet. Wait for deployment verification before updating." : modules ? (available ? "Module changes are committed but not deployed. Apply changes backs up this installation and deploys them." : "No module changes are waiting to be applied.") : "";
   const foreignText = foreign ? modules ? "A release update is in progress. Follow it in Settings > Updates; module changes can be applied after it finishes." : "Module changes are being applied from Settings > Modules. Follow them there; release updates are available after they finish." : "";
   const titleId = modules ? "module-apply-title" : "dashboard-update-title";
   // Without the optional dispatch credential nothing is broken: updates run from the deployment repository instead.
   const notSetUp = setup?.dispatchCredential.state === "missing";
   const fixes = webUpdateErrorLinks(errorCode || (error ? "" : request?.errorCode), setup?.repository);
   const expiryNotice = credentialExpiryNotice(setup?.dispatchCredential);
+  // Release mode: there is something to install only when the latest release on the track is newer than the installed one.
+  const newer = relation ? relation === "newer" : available;
+  const pill: Pill = error || request?.state === "recovery_required" ? { text: "Needs attention", tone: "error" }
+    : request && !expired ? { text: "Updating", tone: "warning" }
+    : reloadReady ? { text: "Up to date", tone: "success" }
+    : !converged ? { text: "Needs attention", tone: "error" }
+    : relation === "checking" ? { text: "Checking…", tone: "neutral" }
+    : relation === "unknown" ? { text: "Not confirmed", tone: "neutral" }
+    : newer ? { text: "Update available", tone: "warning" } : { text: "Up to date", tone: "success" };
+  const trackLabel = track === "beta" ? "Beta" : track === "stable" ? "Stable" : "";
+  const olderText = trackLabel ? `No newer release on ${trackLabel}. The newest ${trackLabel} release, ${formatVersion(latestTag)}, is older than this installation.` : `No newer release on this track. Its newest release, ${formatVersion(latestTag)}, is older than this installation.`;
+  // Shown only when there is something to install, and named after it. Modules mode keeps its Apply changes button in the heading.
+  const offerUpdate = (repeatable || expired) && !reloadReady && (modules || (available && !notSetUp));
+  const updateButton = offerUpdate && <button className="primary-button" type="button" disabled={busy || !status || Boolean(error) || !available || !workflowUrl || !converged || notSetUp} onClick={() => void prepare()}>{busy ? "Preparing update…" : modules ? "Apply changes" : `Back up and update to ${formatVersion(latestTag)}`}</button>;
+  // Release mode keeps Refresh update status in sight only while there is a request, a failure or a reload to follow.
+  const refreshInline = modules || Boolean(request || error || foreign || reloadReady);
+  const refreshButton = <button className="quiet-button" type="button" disabled={busy} onClick={() => void refresh()}>Refresh update status</button>;
+  // Diagnostics opens by itself when a workflow check fails or the update needs manual recovery; it never closes on its own.
+  const diagnosticsNeeded = !modules && (diagnosticsAttention || request?.state === "recovery_required");
+  useEffect(() => { if (diagnosticsNeeded) setDiagnosticsOpen(true); }, [diagnosticsNeeded]);
   return <article className="web-update-card" aria-labelledby={titleId}>
     <div className="panel-heading">{modules ? <h3 id={titleId}>Apply changes</h3> : <InfoHeading id={titleId} info="Cloudflare dashboard installation">Dashboard</InfoHeading>}
-      {(repeatable || expired) && !reloadReady && <button className="primary-button" type="button" disabled={busy || !status || Boolean(error) || !available || !workflowUrl || !converged || notSetUp} onClick={() => void prepare()}>{busy ? "Preparing update…" : modules ? "Apply changes" : "Back up and begin update"}</button>}
+      {modules ? updateButton : <span className="status-pill ui-status web-update-pill" data-tone={pill.tone}>{pill.text}</span>}
     </div>
     {modules ? <p className="field-help">Redeploys the installed release, {current}, with the committed module changes. It uses the same backup, approval, maintenance and verification steps as an update.</p>
-      : <div className="version-grid"><div><span>Installed</span><strong>{current}</strong><small>Pages serves {served || "Unknown"}. This tab runs {running || "Unknown"}.</small></div><div><span>Available</span><strong>{latestTag ? formatVersion(latestTag) : "Unavailable"}</strong>{notesUrl && <a href={notesUrl} target="_blank" rel="noreferrer">Read release notes</a>}</div></div>}
+      : <div className="version-grid"><div><span>Installed</span><strong>{current}</strong></div>{newer && <div><span>Available</span><strong>{latestTag ? formatVersion(latestTag) : "Unavailable"}</strong>{notesUrl && <a href={notesUrl} target="_blank" rel="noreferrer">Read release notes</a>}</div>}</div>}
+    {!modules && relation === "older" && !request && <p className="field-help web-update-relation">{olderText}</p>}
     <p className="ui-status web-update-status" data-tone={tone} role="status">{error || (request ? webUpdateStatus(expired ? { ...request, state: "expired" } : request) : foreignText || idle)}</p>
     {foreign && <a className="web-update-elsewhere" href={modules ? "/settings/updates" : "/settings/modules"}>{modules ? "Open Settings > Updates" : "Open Settings > Modules"}</a>}
     {modules && previousRequest && !request && <p className="field-help web-update-last-result">Last apply: {webUpdateStatus(previousRequest)}</p>}
     <FixLinks label="Fix this update problem" links={fixes} />
-    {notSetUp && !request && !reloadReady && <DashboardUpdatesNotSetUp repository={setup!.repository} />}
+    {notSetUp && !request && !reloadReady && (modules ? <DashboardUpdatesNotSetUp repository={setup!.repository} /> : newer && <UpdatesNotSetUpPointer repository={setup!.repository} />)}
     {expiryNotice && <p className="field-help web-update-credential-notice">{expiryNotice}</p>}
+    {!modules && updateButton}
     {request?.state === "awaiting_approval" && diagnostics && <a className="web-update-approval" href={diagnostics} target="_blank" rel="noreferrer">Review approval in GitHub</a>}
     {prepared && !expired && <div className="web-update-backup">
       <p id="web-backup-help" className="field-help">Prepared until {new Date(request.expiresAt).toLocaleString()}. Keep the backup file securely outside this installation. Refreshing never confirms that you saved it.</p>
@@ -128,9 +164,14 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
       {exported && <><label className="web-update-confirmation"><input ref={confirmation} type="checkbox" checked={saved} disabled={busy} aria-describedby="web-backup-help" onChange={(event) => setSaved(event.target.checked)} />I saved this update’s entire-installation backup file securely.</label><button className="primary-button" type="button" disabled={busy || !saved || Boolean(error)} onClick={() => void start()}>{busy ? "Starting update…" : requestModules ? "Start applying changes" : `Start update to ${request.targetTag}`}</button></>}
     </div>}
     {reloadReady && <button className="primary-button" type="button" onClick={() => window.location.reload()}>Reload updated dashboard</button>}
-    <button className="quiet-button" type="button" disabled={busy} onClick={() => void refresh()}>Refresh update status</button>
-    {notesTag && !modules && !requestModules && <section className="web-update-notes" aria-label="Update release notes"><h3>Release notes for {notesTag}</h3>{notes ? <ReleaseNotes markdown={notes} base={notesBase} /> : <p>{notesUrl ? "Read the release notes using the link above." : "No release notes supplied."}</p>}</section>}
-    <details className="web-update-diagnostics"><summary>Diagnostics and manual recovery</summary>{previousRequest && <section aria-label="Previous update"><h3>{previousRequest.mode === "modules" ? `Previous module changes for ${previousRequest.targetTag}` : `Previous update to ${previousRequest.targetTag}`}</h3><p className="field-help">{webUpdateStatus(previousRequest)}</p>{previousRequest.releaseNotes && <ReleaseNotes markdown={previousRequest.releaseNotes} base={diagnosticUrl(previousRequest.releaseUrl)} />}</section>}{request && <p className="field-help">Stage: {request.stage.replaceAll("_", " ")}. Request: {request.requestId}. Last updated {new Date(request.updatedAt).toLocaleString()}.</p>}{diagnostics && <a href={diagnostics} target="_blank" rel="noreferrer">Open diagnostic workflow / manual recovery</a>}</details>
-    {!request && !previousRequest && !modules && <details className="settings-disclosure"><summary>Update steps</summary><ol className="update-steps"><li>Review the available release and prepare your update.</li><li>Download the entire-installation backup and confirm the file was saved.</li><li>Start once here. Track GitHub approval, deployment and health verification.</li><li>Reload only after the installation is verified.</li></ol></details>}
+    {refreshInline && refreshButton}
+    {notesTag && !modules && !requestModules && (request || newer) && <section className="web-update-notes" aria-label="Update release notes"><h3>Release notes for {notesTag}</h3>{notes ? <ReleaseNotes markdown={notes} base={notesBase} /> : <p>{notesUrl ? "Read the release notes using the link above." : "No release notes supplied."}</p>}</section>}
+    {!modules && <details className="settings-disclosure web-update-details"><summary>Details</summary><div className="web-update-details-body">
+      <p className="field-help">Pages serves {served || "Unknown"}. This tab runs {running || "Unknown"}.</p>
+      {relation === "same" && !request && latestTag && <section className="web-update-notes web-update-installed-notes" aria-label="Installed release notes"><h3>Release notes for {latestTag}</h3>{releaseNotes ? <ReleaseNotes markdown={releaseNotes} base={notesUrl} /> : <p>No release notes supplied.</p>}{notesUrl && <a href={notesUrl} target="_blank" rel="noreferrer">Read release notes</a>}</section>}
+      {!request && !previousRequest && <section className="web-update-steps" aria-labelledby="web-update-steps-title"><h3 id="web-update-steps-title">Update steps</h3><ol className="update-steps"><li>Review the available release and prepare your update.</li><li>Download the entire-installation backup and confirm the file was saved.</li><li>Start once here. Track GitHub approval, deployment and health verification.</li><li>Reload only after the installation is verified.</li></ol></section>}
+      {!refreshInline && <div>{refreshButton}</div>}
+    </div></details>}
+    <details className="web-update-diagnostics" open={diagnosticsOpen} onToggle={(event) => setDiagnosticsOpen(event.currentTarget.open)}><summary>Diagnostics and manual recovery</summary>{diagnosticChecks}{previousRequest && <section aria-label="Previous update"><h3>{previousRequest.mode === "modules" ? `Previous module changes for ${previousRequest.targetTag}` : `Previous update to ${previousRequest.targetTag}`}</h3><p className="field-help">{webUpdateStatus(previousRequest)}</p>{previousRequest.releaseNotes && <ReleaseNotes markdown={previousRequest.releaseNotes} base={diagnosticUrl(previousRequest.releaseUrl)} />}</section>}{request && <p className="field-help">Stage: {request.stage.replaceAll("_", " ")}. Request: {request.requestId}. Last updated {new Date(request.updatedAt).toLocaleString()}.</p>}{diagnostics && <a href={diagnostics} target="_blank" rel="noreferrer">Open diagnostic workflow / manual recovery</a>}</details>
   </article>;
 }

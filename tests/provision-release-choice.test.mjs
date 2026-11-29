@@ -103,7 +103,7 @@ test("latest beta is refused for create and resume before anything else is check
   for (const operation of ["create", "resume"]) {
     const refused = run(operation, "latest beta");
     assert.equal(refused.status, 1, operation);
-    assert.match(refused.stdout, new RegExp(`^::error title=beta_requires_upgrade::The release latest beta is available only with the operation upgrade, and ${operation} always installs the latest stable release\\. .*choose the Beta track in Settings > Updates > Update track first`, "m"));
+    assert.match(refused.stdout, new RegExp(`^::error title=beta_requires_upgrade::The release latest beta is available only with the operation upgrade, and ${operation} always installs the latest stable release\\. .*set Track to Beta in Settings > Updates first`, "m"));
     // Refused ahead of every other input: an invalid slug is not reported first.
     assert.match(run(operation, "latest beta", "X").stdout, /^::error title=beta_requires_upgrade::/);
     assert.equal(run(operation, "latest stable").status, 0, operation);
@@ -209,7 +209,7 @@ test("latest beta needs the Beta track, and neither choice moves an installation
   for (const track of ["stable", "none"]) {
     const refused = await run({ release: "latest beta", target: "v2.1.0-beta.10", installed: "2.1.0-beta.9", track });
     assert.equal(refused.status, 1, track);
-    assert.match(refused.stdout, /^::error title=beta_track_required::This installation is on the Stable update track, so the release latest beta is refused and nothing was changed\. In the dashboard, open Settings > Updates > Update track, choose Beta and save it, then run this workflow again\./m);
+    assert.match(refused.stdout, /^::error title=beta_track_required::This installation is on the Stable update track, so the release latest beta is refused and nothing was changed\. In the dashboard, open Settings > Updates, set Track to Beta and choose Switch to Beta, then run this workflow again\./m);
     assert.equal(refused.curl, "", "refused before the installed release is read");
   }
   const upgraded = await run({ release: "latest beta", target: "v2.1.0-beta.10", installed: "2.1.0-beta.9", track: "beta" });

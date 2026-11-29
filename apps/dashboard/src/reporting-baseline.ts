@@ -7,9 +7,9 @@ import { installationToday } from "./report-view.ts";
 /** The field label, such as "Outreach reporting start date (operational baseline)". */
 export const reportingStartLabel = (moduleLabel: string) => `${moduleLabel} reporting start date (operational baseline)`;
 
-/** Help text for a module's reporting start date. Attendance's also sets where the Leaderboard begins. */
+/** Help text for a module's reporting start date. Attendance's also sets where the Overview begins. */
 export function reportingStartHelp(moduleLabel: string): string {
-  const reports = moduleLabel === "Attendance" ? "Attendance reports and the Leaderboard" : `${moduleLabel} reports`;
+  const reports = moduleLabel === "Attendance" ? "Attendance reports and the Overview" : `${moduleLabel} reports`;
   return `${reports} that use the operational baseline count records from this date through today. Use it to leave out data from before you started using LancerLogin, for example the first day of this season. This is a start date, not an end date. Leave it blank to include all history.`;
 }
 

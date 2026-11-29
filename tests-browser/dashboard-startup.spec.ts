@@ -26,10 +26,10 @@ async function measure(page: Page, routePath: "/roster" | "/reports", navigate =
   await client.send("Performance.enable");
   if (navigate) await page.getByRole("navigation", { name: "Primary dashboard navigation" }).getByRole("link", { name: "Reports", exact: true }).click();
   else await page.goto(routePath);
-  const table = page.getByRole("table", { name: routePath === "/roster" ? "Roster members" : "Attendance leaderboard" });
+  const table = page.getByRole("table", { name: routePath === "/roster" ? "Roster members" : "Attendance overview" });
   await expect(table).toContainText("Avery Stone");
   if (routePath === "/roster") await expect(page.getByText("Loading attendance rates…", { exact: true })).toHaveCount(0);
-  else await expect(page.getByText("Loading leaderboard…", { exact: true })).toHaveCount(0);
+  else await expect(page.getByText("Loading overview…", { exact: true })).toHaveCount(0);
   const readyMs = Math.round(performance.now() - start);
   const metrics = await client.send("Performance.getMetrics");
   console.log(JSON.stringify({ route: routePath, navigate, readyMs, requests, cpu: metrics.metrics.filter((item) => ["TaskDuration", "ScriptDuration"].includes(item.name)) }));
@@ -201,7 +201,7 @@ test("refresh verifies an expired session and successful first setup reads a new
   await expect(page.getByRole("table", { name: "Roster members" })).toContainText("Avery Stone");
 });
 
-test("leaderboard starts at the catalog baseline and does not refetch for late Discord capabilities", async ({ page }) => {
+test("the Overview starts at the catalog baseline and does not refetch for late Discord capabilities", async ({ page }) => {
   const queries: string[] = [];
   let releaseCapabilities!: () => void;
   const capabilitiesGate = new Promise<void>((resolve) => { releaseCapabilities = resolve; });
@@ -212,7 +212,7 @@ test("leaderboard starts at the catalog baseline and does not refetch for late D
     const response = await route.fetch(); await route.fulfill({ json: { ...await response.json(), baseline: "2026-01-01" } });
   });
   await page.goto("/reports");
-  await expect(page.getByRole("table", { name: "Attendance leaderboard" })).toContainText("Avery Stone");
+  await expect(page.getByRole("table", { name: "Attendance overview" })).toContainText("Avery Stone");
   expect(queries.length).toBeGreaterThan(0);
   expect(queries.every((query) => new URLSearchParams(query).get("from") === "2026-01-01")).toBe(true);
   const beforeCapabilities = queries.length;
@@ -226,21 +226,21 @@ test("contest failure keeps attendance visible and a filter change retries conte
   let fail = true;
   await page.route("**/discord/contests", (route) => fail ? route.fulfill({ status: 503, json: { error: "Temporarily unavailable" } }) : route.continue());
   await page.goto("/reports");
-  await expect(page.getByRole("table", { name: "Attendance leaderboard" })).toContainText("Avery Stone");
+  await expect(page.getByRole("table", { name: "Attendance overview" })).toContainText("Avery Stone");
   await expect(page.getByText("Contest review unavailable: Temporarily unavailable", { exact: true })).toBeVisible();
   fail = false;
   const retry = page.waitForResponse("**/discord/contests");
-  await page.getByLabel("Sort attendance leaderboard").selectOption("first-name");
+  await page.getByLabel("Sort attendance overview").selectOption("first-name");
   await retry;
   await expect(page.getByText("Contest review unavailable: Temporarily unavailable", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("table", { name: "Attendance leaderboard" })).toContainText("Avery Stone");
+  await expect(page.getByRole("table", { name: "Attendance overview" })).toContainText("Avery Stone");
 });
 
-test("Reports initial load retains the leaderboard under network latency", async ({ page }) => {
+test("Reports initial load retains the Overview under network latency", async ({ page }) => {
   await measure(page, "/reports");
 });
 
-test("warm Reports navigation retains the leaderboard under network latency", async ({ page }) => {
+test("warm Reports navigation retains the Overview under network latency", async ({ page }) => {
   await page.goto("/roster");
   await expect(page.getByRole("table", { name: "Roster members" })).toContainText("Avery Stone");
   await measure(page, "/reports", true);

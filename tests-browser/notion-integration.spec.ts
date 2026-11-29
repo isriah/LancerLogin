@@ -218,9 +218,19 @@ test("an Admin sets up people matching and watches a sync from queued to finishe
   const settings = section.getByRole("form", { name: "People matching settings" });
   await expect(settings.getByRole("button", { name: "Save settings" })).toBeDisabled();
   await expect(settings.getByRole("checkbox", { name: /Dry-run/ })).toBeChecked();
-  await settings.getByRole("switch").check(); await settings.getByLabel("Daily sync time").selectOption("4");
+  // The switch's label says what is saved and names a change that waits for Save settings.
+  const toggle = settings.getByRole("switch");
+  await expect(toggle).toHaveAccessibleName("People matching is off");
+  await toggle.check();
+  await expect(toggle).toHaveAccessibleName("People matching is off · Turns on when you save");
+  // The sync time is a time field that keeps whole hours: minutes typed are dropped.
+  const time = settings.getByLabel("Daily sync time");
+  await expect(time).toHaveAttribute("type", "time"); await expect(time).toHaveAttribute("step", "3600");
+  await time.fill("04:30");
+  await expect(time).toHaveValue("04:00");
   await settings.getByRole("button", { name: "Save settings" }).click();
   await expect(section.locator(".status-pill").first()).toHaveText("On, dry-run");
+  await expect(toggle).toHaveAccessibleName("People matching is on");
   await expect(section.getByRole("status").filter({ hasText: "No sync has finished yet." })).toBeVisible();
 
   // Sync people now: queued at once, then running with what it is doing, then finished, without reloading the page.

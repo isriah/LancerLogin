@@ -193,8 +193,16 @@ test("operations guide matches the current navigation and recovery paths", async
 
 test("update guide gives one dashboard procedure and separate kiosk and plugin steps", async () => {
   const updates = await read("updates.html");
-  assert.equal(updates.match(/Back up and begin update/g)?.length, 1, "the web-update procedure should appear once");
+  assert.equal(updates.match(/Back up and update to v&lt;version&gt;/g)?.length, 1, "the web-update procedure should appear once");
   assert.match(updates, /Reload updated dashboard/);
+  // The redesigned Settings > Updates page: a Track menu in the header, a Setup card with one row per token, and the
+  // workflow checks under Diagnostics and manual recovery. The removed controls are not named.
+  assert.match(updates, /<strong>Track<\/strong> menu beside <strong>Check for updates<\/strong>/);
+  assert.match(updates, /<strong>Switch to Beta<\/strong>/);
+  assert.match(updates, /<strong>Updates from this page<\/strong> \(<code>LANCERLOGIN_WEB_UPDATE_TOKEN<\/code>\) and <strong>Module changes from Settings › Modules<\/strong> \(<code>LANCERLOGIN_MODULE_SELECTION_TOKEN<\/code>\)/);
+  assert.match(updates, /<strong>Diagnostics and manual recovery<\/strong> on the <strong>Dashboard<\/strong> card/);
+  assert.match(updates, /<strong>Update to v1\.5\.0<\/strong>/);
+  assert.doesNotMatch(updates, /Back up and begin update|Save update track|Setup status|Updates <span>›<\/span> Update track|Latest on Stable|Dashboard updates are not set up yet/);
   assert.match(updates, /github\.com\/settings\/personal-access-tokens\/new/);
   assert.match(updates, /Only select repositories/);
   assert.match(updates, /<strong>Actions<\/strong> to <strong>Read and write<\/strong>/);
@@ -218,7 +226,9 @@ test("update guide gives one dashboard procedure and separate kiosk and plugin s
   assert.match(updates, /LANCERLOGIN_MODULE_SELECTION_TOKEN/);
   assert.doesNotMatch(updates, /EXPIRES_AT/);
   for (const page of pages.filter((name) => name !== "updates.html")) {
-    assert.doesNotMatch(await read(page), /Back up and begin update/, `${page} should link to the update guide instead of repeating it`);
+    const text = await read(page);
+    assert.doesNotMatch(text, /Back up and update to/, `${page} should link to the update guide instead of repeating it`);
+    assert.doesNotMatch(text, /Back up and begin update|Save update track|Updates <span>›<\/span> Update track/, `${page} should not name the removed update controls`);
   }
 });
 

@@ -41,7 +41,7 @@ import { completeResendVerification, discordAnomalyReportSettings, discordChanne
 import { completeKioskCommand, dashboardKioskEnrollment, kioskAuthenticationConfiguration, kioskCommandStatus, kioskConfiguration, kioskEnrollmentProgress, kioskFor, kioskHeartbeat, kioskRoster, kioskStatus, manageKiosk, pairingCodes, pendingKioskCommand, queueKioskCommand, redeemPairingCode } from "./worker/kiosks.ts";
 import { attendancePolicies, labelMembership, labelTarget, labels, updateLabel } from "./worker/labels.ts";
 import { createMeetingWeightCategory, listMeetingWeightCategories, reorderMeetingWeightCategories, updateMeetingWeightCategory } from "./worker/meeting-weights.ts";
-import { bulkDeleteMeetings, deleteMeetings, meetingDetail, meetingImpact, meetingImport, meetingTemplates, meetings, restoreMeetings, rosterHistory, updateMeeting, updateMeetingSeries } from "./worker/meetings.ts";
+import { bulkDeleteMeetings, deleteMeetingData, deleteMeetings, meetingData, meetingDetail, meetingImpact, meetingImport, meetingTemplates, meetings, restoreMeetings, rosterHistory, updateMeeting, updateMeetingSeries } from "./worker/meetings.ts";
 import { bulkMemberStatus, manageMember, memberHistory, members } from "./worker/members.ts";
 import { apiModules, moduleRouteContext, privateModuleResponse } from "./worker/module-runtime.ts";
 import { branding, privacySettings } from "./worker/organization.ts";
@@ -205,6 +205,8 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "PATCH") result = await updateMeeting(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "DELETE") result = await deleteMeetings(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+\/restore$/.test(url.pathname) && request.method === "POST") result = await restoreMeetings(request, env, decodeURIComponent(url.pathname.split("/")[2]));
+    else if (/^\/meetings\/[^/]+\/data$/.test(url.pathname) && request.method === "GET") result = await meetingData(request, env, decodeURIComponent(url.pathname.split("/")[2]));
+    else if (/^\/meetings\/[^/]+\/delete-data$/.test(url.pathname) && request.method === "POST") result = await deleteMeetingData(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meeting-series\/[^/]+$/.test(url.pathname) && request.method === "PATCH") result = await updateMeetingSeries(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (url.pathname === "/attendance" && ["GET", "POST"].includes(request.method)) result = await attendance(request, env);
     else if (url.pathname === "/attendance/corrections" && request.method === "POST") result = await correction(request, env);

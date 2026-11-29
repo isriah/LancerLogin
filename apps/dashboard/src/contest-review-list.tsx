@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./dashboard-api";
+import { MeetingDataCountList, meetingDataWarning, type MeetingDataCounts } from "./meeting-management";
 
 export type Contest = {
   meetingId: string;
   meetingTitle: string;
   meetingStartsAt: string;
+  /** The meeting was deleted with its data kept: its contests cannot be resolved, only deleted with that data. */
+  meetingDeleted?: boolean;
   memberId: string;
   externalId: string;
   firstName: string;
@@ -24,7 +27,51 @@ const occurrenceDate = (contest: Contest) => new Date(contest.meetingStartsAt).t
 const memberPageHref = (contest: Contest) => `/roster/${encodeURIComponent(contest.externalId)}`;
 const rawScanLabel = (status: Contest["rawScanStatus"]) => status === "partial" ? "Partial — checked in, no check-out" : status === "complete" ? "Complete — checked in and out" : "No scans";
 
-export function ContestReviewList({ contests, onResolved, onBulkResolved }: { contests: Contest[]; onResolved?: (resolution: Contest["status"], contest: Contest) => void; onBulkResolved?: (contests: Contest[], resolution: "approved" | "rejected") => void }) {
+/**
+ * The keys a click on one contest's checkbox selects or clears. With Shift held and an earlier click to anchor on, that
+ * is every contest between the two in the order shown, as file lists and mail clients do; otherwise the one clicked.
+ */
+export function contestRange(order: readonly string[], anchor: string | undefined, key: string, shift: boolean): string[] {
+  const from = shift && anchor !== undefined ? order.indexOf(anchor) : -1; const to = order.indexOf(key);
+  if (from < 0 || to < 0) return [key];
+  return order.slice(Math.min(from, to), Math.max(from, to) + 1);
+}
+
+/** Contests of meetings deleted earlier, one group per meeting. An Admin can delete such a meeting's attendance data here. */
+function DeletedMeetingContests({ contests, admin, onDeleted }: { contests: Contest[]; admin: boolean; onDeleted: () => void }) {
+  const groups = new Map<string, Contest[]>(); for (const contest of contests) groups.set(contest.meetingId, [...(groups.get(contest.meetingId) ?? []), contest]);
+  const [open, setOpen] = useState<string>(); const [counts, setCounts] = useState<MeetingDataCounts>(); const [typed, setTyped] = useState(""); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [notice, setNotice] = useState("");
+  // The meeting whose counts were asked for last: an answer for an earlier one is dropped, not shown under this one.
+  const counting = useRef<string | undefined>(undefined);
+  async function start(meetingId: string) {
+    setOpen(meetingId); setCounts(undefined); setTyped(""); setError(""); counting.current = meetingId;
+    try { const next = await api<MeetingDataCounts>(`/meetings/${encodeURIComponent(meetingId)}/data`); if (counting.current === meetingId) setCounts(next); }
+    catch (caught) { if (counting.current === meetingId) setError(`What would be deleted could not be counted: ${(caught as Error).message}`); }
+  }
+  async function remove(meetingId: string, title: string) {
+    if (busy || typed !== "DELETE") return; setBusy(true); setError("");
+    try { await api(`/meetings/${encodeURIComponent(meetingId)}/delete-data`, { method: "POST", body: JSON.stringify({ confirmation: typed }) }); setOpen(undefined); setNotice(`The attendance data of ${title} was deleted.`); window.dispatchEvent(new Event(contestsChangedEvent)); onDeleted(); }
+    catch (caught) { setError((caught as Error).message); } finally { setBusy(false); }
+  }
+  if (!groups.size && !notice) return null;
+  return <section className="contest-deleted-meetings" aria-label="Contests of deleted meetings">
+    {notice && <p className="ui-status" data-tone="success" role="status">{notice}</p>}
+    {[...groups].map(([meetingId, items]) => { const first = items[0]; const id = `contest-deleted-${meetingId}`; return <article key={meetingId} className="contest-deleted-meeting">
+      <div className="contest-deleted-heading"><span><strong>{first.meetingTitle}</strong> · {occurrenceDate(first)} <span className="status-pill ui-status">Meeting deleted</span> <span className="field-help">{items.length} open contest{items.length === 1 ? "" : "s"}</span></span>
+        {admin && open !== meetingId && <button className="ui-button ui-button--danger" type="button" onClick={() => void start(meetingId)}>Delete this meeting's data</button>}</div>
+      {!admin && <p className="field-help">This meeting was deleted, so its contests cannot be resolved. An Admin can delete its attendance data.</p>}
+      {open === meetingId && <div className="meeting-data-delete">
+        {counts && <><p className="field-help">This removes:</p><MeetingDataCountList counts={counts} /></>}
+        <p className="ui-status" data-tone="warning" role="status">{meetingDataWarning}</p>
+        <label htmlFor={`${id}-confirmation`}>Type DELETE to confirm<input id={`${id}-confirmation`} className="ui-control" type="text" autoComplete="off" autoCapitalize="characters" spellCheck={false} value={typed} disabled={busy} onChange={(event) => setTyped(event.target.value)} /></label>
+        {error && <p className="inline-messages error" role="alert">{error}</p>}
+        <div className="ui-action-row"><button className="ui-button ui-button--danger" type="button" disabled={busy || typed !== "DELETE"} onClick={() => void remove(meetingId, first.meetingTitle)}>{busy ? "Deleting…" : "Delete this meeting's data"}</button><button className="ui-button" type="button" disabled={busy} onClick={() => setOpen(undefined)}>Cancel</button></div>
+      </div>}
+    </article>; })}
+  </section>;
+}
+
+export function ContestReviewList({ contests, admin = false, onResolved, onBulkResolved }: { contests: Contest[]; admin?: boolean; onResolved?: (resolution: Contest["status"], contest: Contest) => void; onBulkResolved?: (contests: Contest[], resolution: "approved" | "rejected") => void }) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState("");
@@ -36,11 +83,14 @@ export function ContestReviewList({ contests, onResolved, onBulkResolved }: { co
   const [bulkError, setBulkError] = useState("");
   const selectAll = useRef<HTMLInputElement>(null);
   const query = filter.trim().toLocaleLowerCase();
-  const visible = contests.filter((contest) => contest.status === "open" && (!query || `${contest.firstName} ${contest.lastName} ${contest.externalId} ${contest.meetingTitle}`.toLocaleLowerCase().includes(query)));
+  // A deleted meeting's contests cannot be resolved (the server refuses), so they are listed apart and never selected.
+  const ofDeletedMeetings = contests.filter((contest) => contest.status === "open" && contest.meetingDeleted);
+  const anchor = useRef<string | undefined>(undefined); const shiftHeld = useRef(false);
+  const visible = contests.filter((contest) => contest.status === "open" && !contest.meetingDeleted && (!query || `${contest.firstName} ${contest.lastName} ${contest.externalId} ${contest.meetingTitle}`.toLocaleLowerCase().includes(query)));
   const selectedVisible = visible.filter((contest) => selected.includes(contestKey(contest)));
   const allSelected = visible.length > 0 && selectedVisible.length === visible.length;
   useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = selectedVisible.length > 0 && !allSelected; }, [selectedVisible.length, allSelected]);
-  useEffect(() => { const open = new Set(contests.filter((contest) => contest.status === "open").map(contestKey)); setSelected((current) => current.filter((key) => open.has(key))); }, [contests]);
+  useEffect(() => { const open = new Set(contests.filter((contest) => contest.status === "open" && !contest.meetingDeleted).map(contestKey)); setSelected((current) => current.filter((key) => open.has(key))); }, [contests]);
 
   async function resolve(contest: Contest, resolution: "approved" | "rejected" | "reviewed") {
     if (busyRef.current) return;
@@ -100,6 +150,7 @@ export function ContestReviewList({ contests, onResolved, onBulkResolved }: { co
     <div className="contest-bulk-controls">
       <label>Filter contests<input className="ui-control" type="search" value={filter} disabled={Boolean(busy)} placeholder="Name, member ID or meeting" onChange={(event) => { setFilter(event.target.value); setSelected([]); setBulkNotice(""); }} /></label>
       <label className="ui-checkbox"><input className="ui-checkbox" ref={selectAll} type="checkbox" checked={allSelected} disabled={Boolean(busy) || !visible.length} onChange={(event) => setSelected(event.target.checked ? visible.map(contestKey) : [])} />Select all {visible.length} filtered contests</label>
+      {visible.length > 1 && <p className="field-help">Shift-click a checkbox to select every contest between it and the last one you clicked.</p>}
       {selectedVisible.length > 0 && <form className="contest-bulk-form ui-form" onSubmit={(event) => { event.preventDefault(); void resolveSelected("approved"); }}>
         <label>Shared review reason<textarea className="ui-control" value={bulkReason} maxLength={500} disabled={Boolean(busy)} aria-invalid={Boolean(bulkError)} aria-describedby={bulkError ? "contest-bulk-error" : undefined} onChange={(event) => { setBulkReason(event.target.value); setBulkError(""); }} /></label>
         <div className="ui-action-row"><button className="ui-button ui-button--primary" type="submit" disabled={Boolean(busy)}>{busy === "bulk-accept" ? "Accepting..." : `Accept ${selectedVisible.length} selected contest${selectedVisible.length === 1 ? "" : "s"}`}</button><button className="ui-button ui-button--danger" type="button" disabled={Boolean(busy)} onClick={() => void resolveSelected("rejected")}>{busy === "bulk-reject" ? "Rejecting..." : `Reject ${selectedVisible.length} selected contest${selectedVisible.length === 1 ? "" : "s"}`}</button><button className="ui-button" type="button" disabled={Boolean(busy)} onClick={() => setSelected([])}>Clear selection</button></div>
@@ -107,12 +158,12 @@ export function ContestReviewList({ contests, onResolved, onBulkResolved }: { co
       {bulkError && <p className="ui-status" data-tone="error" id="contest-bulk-error" role="alert">{bulkError}</p>}
       {bulkNotice && <p className="ui-status" role="status">{bulkNotice}</p>}
     </div>
-    {!visible.length && <p className="empty-state">No open contests match this filter.</p>}
+    {!visible.length && !ofDeletedMeetings.length && <p className="empty-state">No open contests match this filter.</p>}
     {visible.map((contest) => {
       const key = contestKey(contest); const error = errors[key]; const itemBusy = Boolean(busy);
       return <article key={key}>
         <div className="contest-summary">
-          <div className="contest-member"><label className="ui-checkbox"><input className="ui-checkbox" type="checkbox" disabled={itemBusy} checked={selected.includes(key)} aria-label={`Select contest for ${contest.firstName} ${contest.lastName} at ${contest.meetingTitle}`} onChange={(event) => setSelected((current) => event.target.checked ? [...new Set([...current, key])] : current.filter((selectedKey) => selectedKey !== key))} /></label><a className="contest-member-link" href={memberPageHref(contest)} target="_blank" rel="noopener noreferrer" aria-label={`Open ${contest.firstName} ${contest.lastName}'s member page in a new tab`}><strong>{contest.firstName} {contest.lastName}<small>{contest.externalId}</small></strong></a></div>
+          <div className="contest-member"><label className="ui-checkbox"><input className="ui-checkbox" type="checkbox" disabled={itemBusy} checked={selected.includes(key)} aria-label={`Select contest for ${contest.firstName} ${contest.lastName} at ${contest.meetingTitle}`} onClick={(event) => { shiftHeld.current = event.shiftKey; }} onKeyDown={(event) => { shiftHeld.current = event.shiftKey; }} onChange={(event) => { const range = contestRange(visible.map(contestKey), anchor.current, key, shiftHeld.current); anchor.current = key; shiftHeld.current = false; setSelected((current) => event.target.checked ? [...new Set([...current, ...range])] : current.filter((selectedKey) => !range.includes(selectedKey))); }} /></label><a className="contest-member-link" href={memberPageHref(contest)} target="_blank" rel="noopener noreferrer" aria-label={`Open ${contest.firstName} ${contest.lastName}'s member page in a new tab`}><strong>{contest.firstName} {contest.lastName}<small>{contest.externalId}</small></strong></a></div>
           <span>{contest.meetingTitle} · {occurrenceDate(contest)}</span>
           <dl className="contest-context"><div><dt>Submitted contests</dt><dd>{contest.lifetimeContestCount}</dd></div><div><dt>Meeting scans</dt><dd>{rawScanLabel(contest.rawScanStatus)}</dd></div></dl>
         </div>
@@ -122,5 +173,6 @@ export function ContestReviewList({ contests, onResolved, onBulkResolved }: { co
         <div className="contest-actions"><button className="ui-button" type="button" disabled={itemBusy} onClick={() => void resolve(contest, "reviewed")}>Keep attendance</button><button className="ui-button" type="button" disabled={itemBusy} onClick={() => void resolve(contest, "rejected")}>Reject contest</button><button className="ui-button ui-button--primary" type="button" disabled={itemBusy} onClick={() => void resolve(contest, "approved")}>Approve and mark present</button></div>
       </article>;
     })}
+    <DeletedMeetingContests contests={ofDeletedMeetings} admin={admin} onDeleted={() => { anchor.current = undefined; }} />
   </div>;
 }

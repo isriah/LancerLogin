@@ -105,7 +105,7 @@ test("a draft report shows the period and every filter that limits its rows", as
   assert.match(page, /\{filterable && <button ref=\{addFilterButton\}/);
 });
 
-test("report and leaderboard counts use the shared singular-aware helper", async () => {
+test("report and Overview counts use the shared singular-aware helper", async () => {
   const { readFile } = await import("node:fs/promises");
   const page = await readFile(new URL("../apps/dashboard/src/reports-page.tsx", import.meta.url), "utf8");
   const table = await readFile(new URL("../apps/dashboard/src/report-result-table.tsx", import.meta.url), "utf8");
@@ -123,7 +123,7 @@ test("InfoTip content is always start-aligned, even inside right-aligned report 
   assert.match(rule, /white-space: normal;/);
 });
 
-test("a Leaderboard To date before the attendance baseline is explained instead of requested", () => {
+test("an Overview To date before the attendance baseline is explained instead of requested", () => {
   // Regression: From is locked to the baseline, so an earlier To was sent and came back as "Report dates must be valid and in order".
   const baseline = "2026-08-24";
   assert.deepEqual(leaderboardDateProblem({ useBaseline: true, baseline, from: "", to: "2026-08-01" }), { kind: "to-before-baseline", to: "2026-08-01", baseline });
@@ -136,7 +136,7 @@ test("a Leaderboard To date before the attendance baseline is explained instead 
   assert.equal(leaderboardDateProblem({ useBaseline: true, baseline: "", from: "", to: "2026-08-01" }), undefined);
 });
 
-test("Leaderboard fixed dates with From after To are explained, and blank or equal dates are fine", () => {
+test("Overview fixed dates with From after To are explained, and blank or equal dates are fine", () => {
   assert.deepEqual(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-10", to: "2026-10-01" }), { kind: "from-after-to", from: "2026-10-10", to: "2026-10-01" });
   assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-01", to: "2026-10-01" }), undefined);
   assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-01", to: "2026-10-31" }), undefined);
@@ -146,7 +146,7 @@ test("Leaderboard fixed dates with From after To are explained, and blank or equ
   assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2027-01-04", from: "", to: "2026-10-01" }), undefined);
 });
 
-test("the Leaderboard's date pickers stop at the baseline, or at each other with fixed dates", () => {
+test("the Overview's date pickers stop at the baseline, or at each other with fixed dates", () => {
   assert.deepEqual(leaderboardDateLimits({ useBaseline: true, baseline: "2026-08-24", from: "2026-10-10", to: "2026-10-01" }), { toMin: "2026-08-24" });
   assert.deepEqual(leaderboardDateLimits({ useBaseline: true, baseline: "", from: "", to: "" }), {});
   assert.deepEqual(leaderboardDateLimits({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-10", to: "2026-10-31" }), { toMin: "2026-10-10", fromMax: "2026-10-31" });

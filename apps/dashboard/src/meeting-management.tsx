@@ -15,7 +15,8 @@ export type CalendarSync = { synced: number; queued: number; failed: number };
 export type DiscordCalendarSync = CalendarSync & { skipped: number };
 export type CalendarDelivery = { google_calendar: CalendarSync; discord: DiscordCalendarSync };
 export type MeetingDeletion = { meetingIds: string[]; deletedAt: string };
-export type PendingMeetingDeletion = { deletion: MeetingDeletion; message: string; scope: "occurrence" | "future" | "selection"; calendarSync?: CalendarSync; calendarDelivery?: CalendarDelivery };
+// `deletion` is absent when the attendance data went with the meeting: that cannot be undone.
+export type PendingMeetingDeletion = { deletion?: MeetingDeletion; message: string; scope: "occurrence" | "future" | "selection"; calendarSync?: CalendarSync; calendarDelivery?: CalendarDelivery };
 export const frequencyLabel = (value?: Frequency | null) => value === "biweekly" ? "Every two weeks" : value ? `${value[0].toUpperCase()}${value.slice(1)}` : "One time";
 export const calendarSyncMessage = (sync?: CalendarSync) => !sync ? "" : sync.failed ? " Google Calendar could not be reached; LancerLogin will retry automatically." : sync.queued ? " Google Calendar delivery is waiting and will retry automatically." : sync.synced ? " Google Calendar was updated." : "";
 export const calendarDeliveryMessage = (delivery?: CalendarDelivery, fallback?: CalendarSync) => {
@@ -74,11 +75,51 @@ export function MeetingDuplicateDialog({ meeting, onClose, onCreated }: { meetin
   return <ManagementDialog titleId="duplicate-meeting-title" title="Duplicate meeting" description={`Start a new meeting or series from ${meeting.title}.`} busy={busy} onClose={onClose}><form className="meeting-create-form" onSubmit={create}><MeetingFields value={form} onChange={setForm} categories={categories} initialFocus />{categoryNotice && <p className="inline-messages" role="status">{categoryNotice}</p>}<div className="form-grid"><label>Frequency<select value={frequency} onChange={(event) => setFrequency(event.target.value as "once" | Frequency)}><option value="once">One time</option><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="biweekly">Every two weeks</option><option value="monthly">Monthly</option></select></label>{frequency !== "once" && <label>Series end date<DateInput required value={seriesUntil} min={form.date} onChange={(event) => setSeriesUntil(event.target.value)} /></label>}</div>{error && <p ref={errorAlert} className="inline-messages error" role="alert" tabIndex={-1}>{error}</p>}<div className="dialog-actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="primary-button" type="submit" disabled={busy}>{busy ? "Duplicating…" : frequency === "once" ? "Duplicate meeting" : "Duplicate recurring series"}</button></div></form></ManagementDialog>;
 }
 
-export function MeetingDeleteDialog({ meeting, meetings, onClose, onDeleted }: { meeting: Meeting; meetings: Meeting[]; onClose: () => void; onDeleted: (deletion: PendingMeetingDeletion) => void }) {
+export type MeetingDataCounts = { scans: number; corrections: number; contests: number; openContests: number; notices: number };
+const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+/** What deleting a meeting's attendance data removes, as the list both delete dialogs show. */
+export function MeetingDataCountList({ counts }: { counts: MeetingDataCounts }) {
+  return <ul className="meeting-data-counts"><li>{plural(counts.scans, "scan")} and {plural(counts.corrections, "correction")}</li><li>{plural(counts.contests, "contest")}{counts.openContests ? ` (${counts.openContests} still open)` : ""}</li><li>{plural(counts.notices, "absence notice")} LancerLogin recorded</li></ul>;
+}
+export const meetingDataWarning = "This cannot be undone. The attendance data listed is removed for good and the meeting cannot be restored. An absence notice still posted in Discord is removed from Discord within a few minutes. Backups made before now still contain the data.";
+
+/**
+ * Deleting a meeting keeps its attendance history and offers Undo. An Admin can also tick "Also delete this meeting's
+ * attendance data": the dialog then shows what would go, asks for DELETE to be typed, and the deletion is permanent.
+ */
+export function MeetingDeleteDialog({ meeting, meetings, role = "operator", onClose, onDeleted }: { meeting: Meeting; meetings: Meeting[]; role?: "admin" | "operator"; onClose: () => void; onDeleted: (deletion: PendingMeetingDeletion) => void }) {
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const errorAlert = useRef<HTMLParagraphElement>(null); const future = meeting.seriesId ? meetings.filter((item) => item.seriesId === meeting.seriesId && Date.parse(item.startsAt) >= Date.parse(meeting.startsAt)) : [];
   useEffect(() => { if (error) errorAlert.current?.focus(); }, [error]);
   const deleting = useRef(false); const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  async function remove(scope: "occurrence" | "future") { if (deleting.current) return; deleting.current = true; setError(""); setBusy(true); try { const result = await api<{ deletion: MeetingDeletion; calendarSync?: CalendarSync; calendarDelivery?: CalendarDelivery }>(`/meetings/${encodeURIComponent(meeting.id)}`, { method: "DELETE", body: JSON.stringify({ scope }) }); if (mounted.current) onDeleted({ deletion: result.deletion, message: scope === "future" ? "This and future series occurrences were deleted." : `${meeting.title} was deleted.`, scope, calendarSync: result.calendarSync, calendarDelivery: result.calendarDelivery }); } catch (caught) { if (mounted.current) { setError((caught as Error).message); deleting.current = false; setBusy(false); } } }
-  return <ManagementDialog titleId="delete-meeting-title" title="Delete meeting" description={meeting.seriesId ? "Choose what to delete from this recurring series." : "Attendance history is retained for audit."} busy={busy} onClose={onClose}>{meeting.seriesId && <ul className="future-meeting-list">{future.map((item) => <li key={item.id}>{new Date(item.startsAt).toLocaleDateString()} · {item.title}</li>)}</ul>}{error && <p ref={errorAlert} className="inline-messages error" role="alert" tabIndex={-1}>{error}</p>}<div className="dialog-actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="danger-button" type="button" disabled={busy} onClick={() => void remove("occurrence")}>{busy ? "Deleting…" : "Delete this meeting"}</button>{meeting.seriesId && <button className="danger-button" type="button" disabled={busy} onClick={() => void remove("future")}>Delete this and future meetings</button>}</div></ManagementDialog>;
+  const [withData, setWithData] = useState(false); const [typed, setTyped] = useState("");
+  const [counts, setCounts] = useState<{ occurrence?: MeetingDataCounts; future?: MeetingDataCounts }>({}); const [countsError, setCountsError] = useState("");
+  useEffect(() => {
+    if (!withData) return; let current = true; setCountsError("");
+    const read = (scope: "occurrence" | "future") => api<MeetingDataCounts>(`/meetings/${encodeURIComponent(meeting.id)}/data?scope=${scope}`);
+    Promise.all([read("occurrence"), meeting.seriesId ? read("future") : Promise.resolve(undefined)]).then(([occurrence, rest]) => { if (current) setCounts({ occurrence, future: rest }); }, (caught: Error) => { if (current) setCountsError(`What would be deleted could not be counted: ${caught.message}`); });
+    return () => { current = false; };
+  }, [withData, meeting.id, meeting.seriesId]);
+  const confirmed = !withData || typed === "DELETE";
+  async function remove(scope: "occurrence" | "future") {
+    if (deleting.current || !confirmed) return; deleting.current = true; setError(""); setBusy(true);
+    try {
+      const result = await api<{ deletion?: MeetingDeletion; dataDeleted?: boolean; calendarSync?: CalendarSync; calendarDelivery?: CalendarDelivery }>(`/meetings/${encodeURIComponent(meeting.id)}`, { method: "DELETE", body: JSON.stringify(withData ? { scope, deleteData: true, confirmation: typed } : { scope }) });
+      const what = scope === "future" ? "This and future series occurrences were deleted" : `${meeting.title} was deleted`;
+      if (mounted.current) onDeleted({ deletion: result.deletion, message: withData ? `${what} with ${scope === "future" ? "their" : "its"} attendance data. This cannot be undone.` : `${what}.`, scope, calendarSync: result.calendarSync, calendarDelivery: result.calendarDelivery });
+    } catch (caught) { if (mounted.current) { setError((caught as Error).message); deleting.current = false; setBusy(false); } }
+  }
+  const suffix = withData ? " and its data" : ""; const futureSuffix = withData ? " and their data" : "";
+  return <ManagementDialog titleId="delete-meeting-title" title="Delete meeting" description={meeting.seriesId ? "Choose what to delete from this recurring series. Attendance history is kept unless you choose to delete it." : role === "admin" ? "Attendance history is kept unless you choose to delete it below." : "Attendance history is retained for audit."} busy={busy} onClose={onClose}>{meeting.seriesId && <ul className="future-meeting-list">{future.map((item) => <li key={item.id}>{new Date(item.startsAt).toLocaleDateString()} · {item.title}</li>)}</ul>}
+    {role === "admin" && <div className="meeting-data-delete">
+      <label className="checkbox-field"><input className="ui-checkbox" type="checkbox" checked={withData} disabled={busy} onChange={(event) => { setWithData(event.target.checked); setTyped(""); setError(""); }} />Also delete this meeting's attendance data</label>
+      {withData && <>
+        {countsError && <p className="inline-messages error" role="alert">{countsError}</p>}
+        {counts.occurrence && <><p className="field-help">{meeting.seriesId ? "This meeting:" : "This removes:"}</p><MeetingDataCountList counts={counts.occurrence} /></>}
+        {counts.future && <><p className="field-help">This and future meetings:</p><MeetingDataCountList counts={counts.future} /></>}
+        <p className="ui-status" data-tone="warning" role="status">{meetingDataWarning}</p>
+        <label htmlFor="delete-meeting-data-confirmation">Type DELETE to confirm<input id="delete-meeting-data-confirmation" className="ui-control" type="text" autoComplete="off" autoCapitalize="characters" spellCheck={false} value={typed} disabled={busy} onChange={(event) => setTyped(event.target.value)} /></label>
+      </>}
+    </div>}
+    {error && <p ref={errorAlert} className="inline-messages error" role="alert" tabIndex={-1}>{error}</p>}<div className="dialog-actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="danger-button" type="button" disabled={busy || !confirmed} onClick={() => void remove("occurrence")}>{busy ? "Deleting…" : `Delete this meeting${suffix}`}</button>{meeting.seriesId && <button className="danger-button" type="button" disabled={busy || !confirmed} onClick={() => void remove("future")}>Delete this and future meetings{futureSuffix}</button>}</div></ManagementDialog>;
 }

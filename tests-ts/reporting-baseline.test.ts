@@ -17,6 +17,6 @@ test("a reporting start date after today warns that the module's baseline report
 test("each module's reporting start date says whose reports it starts and that it is a start date", () => {
   assert.equal(reportingStartLabel("Attendance"), "Attendance reporting start date (operational baseline)");
   assert.equal(reportingStartLabel("Outreach"), "Outreach reporting start date (operational baseline)");
-  assert.match(reportingStartHelp("Attendance"), /^Attendance reports and the Leaderboard that use the operational baseline count records from this date through today\./);
+  assert.match(reportingStartHelp("Attendance"), /^Attendance reports and the Overview that use the operational baseline count records from this date through today\./);
   assert.match(reportingStartHelp("Outreach"), /^Outreach reports that use the operational baseline count records from this date through today\..*This is a start date, not an end date\./);
 });

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "./dashboard-api";
 import { NotionBindingControl, notionUsable, type NotionBindingStatus, type NotionStatus } from "./notion-binding-field";
+import { useTimeFieldTab } from "./use-time-field-tab";
 import { isNotionPeopleStatus, NotionPeopleOverview, notionPeopleBusy, notionPeoplePath, notionPeoplePill, notionPeopleProblemText, type NotionPeopleNotice, type NotionPeopleStatus } from "./notion-people-model";
 
 // Settings > Integrations > Notion > People matching: which roster member is which Notion account. Core keeps a Notion
@@ -12,6 +13,13 @@ import { isNotionPeopleStatus, NotionPeopleOverview, notionPeopleBusy, notionPeo
 export const coreNotionModuleId = "core";
 export const coreNotionBindings = (status: Pick<NotionStatus, "bindings">): NotionBindingStatus[] => status.bindings.filter((binding) => binding.moduleId === coreNotionModuleId);
 const pollMs = 3_000;
+/** "HH:00" for a stored sync hour, the value a time input shows. */
+export const syncTimeValue = (hour: number) => `${String(hour).padStart(2, "0")}:00`;
+/** The hour a time input's value names, with any minutes dropped, or undefined while the field is empty or invalid. */
+export function syncHourFromTime(value: string): number | undefined {
+  const match = /^(\d{2}):(\d{2})/.exec(value); if (!match) return undefined;
+  const hour = Number(match[1]); return hour >= 0 && hour <= 23 ? hour : undefined;
+}
 
 /** The section inside the Notion card. `integration` is the card's status; `onIntegration` receives it after a database is chosen or cleared. */
 export function NotionPeopleSettings({ integration, onIntegration }: { integration: NotionStatus; onIntegration: (status: NotionStatus) => void }) {
@@ -21,7 +29,7 @@ export function NotionPeopleSettings({ integration, onIntegration }: { integrati
   const [view, setView] = useState("");
   const [busy, setBusy] = useState<"verify" | "settings" | "view" | "sync">();
   const [notice, setNotice] = useState<NotionPeopleNotice>();
-  const mounted = useRef(true);
+  const mounted = useRef(true); const syncTab = useTimeFieldTab();
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const bindings = coreNotionBindings(integration);
   // The chosen databases decide whether the saved layout still counts, so the status is read again when one changes.
@@ -92,11 +100,12 @@ export function NotionPeopleSettings({ integration, onIntegration }: { integrati
       {!canSync && <p className="notion-note">Sync people now is available once the databases are verified and people matching is on.</p>}
       {notice && <p className="ui-status" data-tone={notice.tone === "neutral" ? undefined : notice.tone} role={notice.tone === "error" ? "alert" : "status"}>{notice.text}</p>}
       {draft && <form className="ui-form notion-people-form" aria-label="People matching settings" autoComplete="off" noValidate onSubmit={saveSettings}>
-        <label className="integration-toggle"><input type="checkbox" role="switch" checked={draft.enabled} disabled={working} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} /><span>People matching is {draft.enabled ? "on" : "off"}</span></label>
+        {/* The label says what is saved; a pending change is named until Save settings stores it. */}
+        <label className="integration-toggle"><input type="checkbox" role="switch" checked={draft.enabled} disabled={working} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} /><span>People matching is {status.settings.enabled ? "on" : "off"}{draft.enabled !== status.settings.enabled && <span className="switch-pending"> · Turns {draft.enabled ? "on" : "off"} when you save</span>}</span></label>
         <label className="notion-people-choice"><input type="checkbox" checked={draft.dryRun} disabled={working} onChange={(event) => setDraft({ ...draft, dryRun: event.target.checked })} /><span>Dry-run: read Notion and count what would change, but write nothing</span></label>
-        <label htmlFor="integration-notion-people-hour">Daily sync time<select id="integration-notion-people-hour" name="integration-notion-people-hour" className="ui-control ui-native-select" disabled={working} value={draft.syncHour} onChange={(event) => setDraft({ ...draft, syncHour: Number(event.target.value) })}>
-          {Array.from({ length: 24 }, (_, hour) => <option key={hour} value={hour}>{String(hour).padStart(2, "0")}:00</option>)}
-        </select></label>
+        {/* Whole hours only: the sync is scheduled by the hour, so the minutes are fixed at :00. */}
+        <label htmlFor="integration-notion-people-hour">Daily sync time<input id="integration-notion-people-hour" name="integration-notion-people-hour" className="ui-control" type="time" {...syncTab} step={3600} required disabled={working} value={syncTimeValue(draft.syncHour)} aria-describedby="integration-notion-people-hour-help" onChange={(event) => { const hour = syncHourFromTime(event.target.value); if (hour !== undefined) setDraft({ ...draft, syncHour: hour }); }} /></label>
+        <p id="integration-notion-people-hour-help" className="field-help">Runs once a day at the start of this hour, in this installation's time zone.</p>
         <div className="notion-actions"><button className={`ui-button${unsaved ? " ui-button--primary" : ""}`} type="submit" disabled={working || !unsaved}>{busy === "settings" ? "Saving…" : "Save settings"}</button></div>
       </form>}
       <NotionPeopleOverview status={status} />

@@ -242,27 +242,46 @@ export function NotDeployedBadge({ packages, id }: { packages: ModulePackages; i
   return pendingFor(packages, id) ? <span className="ui-status module-choice-badge module-pending-badge" data-tone="warning">Not deployed</span> : null;
 }
 
-/** Source, commit, version and track lines for a module from a git repository, shown inside its row. */
-export function ModuleSourceDetails({ packages, id }: { packages: ModulePackages; id: string }) {
+/** The newer release Update offers, when the module's track has one. */
+const updateTarget = (row: Row) => versionStatus(row) === "update" ? row.latest?.tag : undefined;
+
+/**
+ * A module from a git repository, inside its row: one status line (installed version and whether it is current), a line
+ * when it differs from the version this LancerLogin release ships, and the source, commit and track behind Details.
+ */
+// `part` splits the row where a switch's <label> holds the status lines: a <details> may not sit inside a label (only
+// phrasing content may), and a click in it could toggle the switch, so the module list places it after the label.
+export function ModuleSourceDetails({ packages, id, part = "all" }: { packages: ModulePackages; id: string; part?: "all" | "status" | "details" }) {
   const { state } = packages;
   const row = moduleRepositoryRows(packages).find((item) => item.id === id);
   if (!state || !row) return null;
   const entry = state.selection?.modules.find((item) => item.id === id);
   const track = entry?.track ?? "stable";
+  const trackName = latestTrackName[row.track ?? track];
   // A track label only describes a selection entry that was read; unpinned included modules follow LancerLogin's pin, and without the selection the track is unknown.
   const trackText = entry ? (track === "stable" ? " · Stable track" : "") : row.official && state.selection ? " · Pinned by LancerLogin" : "";
-  // Versions come from the module's published releases; when they cannot be read, the commit alone is shown.
+  // Versions come from the module's published releases; without one, the short commit stands in for the version.
   const status = versionStatus(row);
-  const versionText = status === "unavailable" ? "" : `${row.version ?? "Unreleased commit"} · `;
-  const latestText = status === "unavailable" ? "Latest version unavailable" : `Latest on ${latestTrackName[row.track ?? track]}: ${row.latest?.tag ?? "no published release"}`;
+  const installed = versionOr(row.version, row.commit);
+  const statusText = status === "unavailable" ? "Latest version unavailable" : status === "update" ? `${row.latest?.tag ?? "A newer release"} available` : status === "current" ? "Up to date" : !row.version ? "Unreleased commit" : `No published release on ${trackName}`;
+  const shipsDifferent = Boolean(row.releasePinVersion && row.releasePinVersion !== row.version);
   const blocked = entry && !row.official ? removalBlocked(row.phase) : "";
+  const details = <details className="module-source-details">
+      <summary>Details</summary>
+      <div className="module-source-details-body">
+        <small className="module-source">{row.source}</small>
+        <small>Commit <code>{short(row.commit)}</code>{row.official ? " · Included with LancerLogin" : ""}{row.selected ? " · Pinned by this installation" : ""}{trackText}</small>
+        {status !== "unavailable" && <small>Latest on {trackName}: {row.latest?.tag ?? "no published release"}</small>}
+        {row.releasePinVersion && !shipsDifferent && <small>Included with LancerLogin {state.releaseVersion}: {row.releasePinVersion}</small>}
+      </div>
+    </details>;
+  if (part === "details") return details;
   return <>
-    <small className="module-source">{row.source}</small>
-    <small>{versionText}Commit <code>{short(row.commit)}</code>{row.official ? " · Included with LancerLogin" : ""}{row.selected ? " · Pinned by this installation" : ""}{trackText}</small>
-    {row.notInstalled ? <small>Added but not deployed yet. Apply changes to install it.</small> : <small className="plugin-version">{latestText}{status === "update" ? <> · <span className="plugin-version-status">Update available</span></> : status === "current" ? <> · <span className="plugin-version-status">Up to date</span></> : null}</small>}
-    {row.releasePinVersion && <small>Included with LancerLogin {state.releaseVersion}: {row.releasePinVersion}</small>}
+    {row.notInstalled ? <small>Added but not deployed yet. Apply changes to install it.</small> : <small className="plugin-version">{installed} · <span className="plugin-version-status">{statusText}</span></small>}
+    {!row.notInstalled && shipsDifferent && <small className="plugin-release-pin">LancerLogin {state.releaseVersion} ships {row.releasePinVersion}.</small>}
     {track === "nightly" && <span className="plugin-track-badge">Nightly track · testing only</span>}
     {blocked && <small>{blocked}</small>}
+    {part === "all" && details}
   </>;
 }
 
@@ -296,7 +315,8 @@ export function ModuleRepositoryActions({ packages, id, label }: { packages: Mod
   const entry = state.selection?.modules.find((item) => item.id === id);
   const track = entry?.track ?? "stable";
   const blocked = entry && !row.official ? removalBlocked(row.phase) : "";
-  const update = !row.notInstalled && <button className={`ui-button${versionStatus(row) === "update" ? " ui-button--primary primary-button" : ""}`} type="button" disabled={!ready || locked} aria-label={`Update ${label}`} onClick={() => packages.open({ action: "upgrade", id, source: entry?.source ?? row.source, commit: "", track })}>Update</button>;
+  const target = updateTarget(row);
+  const update = !row.notInstalled && <button className={`ui-button${versionStatus(row) === "update" ? " ui-button--primary primary-button" : ""}`} type="button" disabled={!ready || locked} aria-label={target ? `Update ${label} to ${target}` : `Update ${label}`} onClick={() => packages.open({ action: "upgrade", id, source: entry?.source ?? row.source, commit: "", track })}>{target ? `Update to ${target}` : "Update"}</button>;
   const remove = entry && <button className="ui-button" type="button" disabled={!ready || locked || Boolean(blocked)} aria-label={row.notInstalled ? `Remove pending ${label}` : row.official ? `Use LancerLogin's pin for ${label}` : `Remove ${label}`} onClick={() => packages.open({ action: "remove", id, source: "", commit: "" })}>{row.official ? "Use LancerLogin's pin" : "Remove"}</button>;
   return update || remove ? <div className="module-actions module-row-actions">{update}{remove}</div> : null;
 }
@@ -368,7 +388,7 @@ export function ModuleMigrationNotice({ onRequired }: { onRequired?: (required: 
     {required.map((module) => <div key={module.id} className="settings-callout module-migration" role="group" aria-labelledby={`migration-${module.id}`}>
       <p id={`migration-${module.id}`}><strong>{module.label} is in use and is now a separate module.</strong></p>
       <p>{module.label} is now installed from its own repository, and updating without it would stop {module.label}. Keep it by adding the module, which carries its data and settings over unchanged, or remove it: turn it off in Settings &gt; Modules, where its data is retained for seven days.</p>
-      {!ready && state && <p className="field-help">{state.credential.state !== "ready" ? "Adding a module from the dashboard needs the module management credential, LANCERLOGIN_MODULE_SELECTION_TOKEN; Setup status below shows how to add it. You can instead add the module to lancerlogin.modules.json in the private deployment repository." : "Module changes are locked while a web update is in progress."}</p>}
+      {!ready && state && <p className="field-help">{state.credential.state !== "ready" ? "Adding a module from the dashboard needs the module management credential, LANCERLOGIN_MODULE_SELECTION_TOKEN; Setup below shows how to add it. You can instead add the module to lancerlogin.modules.json in the private deployment repository." : "Module changes are locked while a web update is in progress."}</p>}
       <div className="module-actions">
         <button className="ui-button ui-button--primary primary-button" type="button" disabled={!ready || !module.plugin} onClick={() => { setNotice(""); setDraft({ action: "add", id: module.id, source: module.plugin!.source, commit: module.plugin!.commit }); }}>Keep {module.label} (add module)</button>
         <a className="ui-button" href="/settings/modules">Remove {module.label}</a>

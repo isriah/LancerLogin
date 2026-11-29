@@ -284,7 +284,7 @@ test("Settings separates configuration, access, and dashboard updates", async ()
   assert.match(configuration, /Early-departure limit \(minutes\)/);
   assert.doesNotMatch(configuration, /Discord contest window \(hours\)/);
   assert.match(integrations, /Contest window \(hours\)/);
-  assert.match(integrations, /Manage the configured attendance channel/);
+  assert.match(integrations, /Attendance channel management is/);
   assert.doesNotMatch(organization, /Late scan allowance|Discord contest window/);
   assert.doesNotMatch(updates, /Physical kiosk|install_latest|loadCommands/);
   assert.match(updates, /<WebUpdateCard/);

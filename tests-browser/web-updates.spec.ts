@@ -41,6 +41,14 @@ async function setup(page: Page, initial: WebUpdateRequest | null = null) {
 const webStatus = (page: Page) => page.locator(".web-update-status");
 const refresh = (page: Page) => page.getByRole("button", { name: "Refresh update status", exact: true });
 const backupConfirmation = (page: Page) => page.getByRole("checkbox", { name: "I saved this update’s entire-installation backup file securely." });
+// The update action exists only while a newer release can be installed, and names the version.
+const updateLabel = `Back up and update to ${targetTag.slice(1)}`;
+const pill = (page: Page) => page.locator(".web-update-pill");
+const diagnostics = (page: Page) => page.locator(".web-update-diagnostics");
+const isOpen = (page: Page) => diagnostics(page).evaluate((element: HTMLDetailsElement) => element.open);
+/** Opens Diagnostics and manual recovery unless it already opened by itself. */
+async function openDiagnostics(page: Page) { await expect(diagnostics(page)).toBeVisible(); if (!(await isOpen(page))) await diagnostics(page).locator("summary").click(); await expect.poll(() => isOpen(page)).toBe(true); }
+async function openDetails(page: Page) { await page.locator(".web-update-details > summary").click(); await expect(page.locator(".web-update-details")).toHaveAttribute("open", ""); }
 
 test("the update's backup downloads in parts and counts as exported only once the download completes", async ({ page }) => {
   // The other tests run against an API without backups in parts (the preview API answers 404), which uses one request.
@@ -53,7 +61,7 @@ test("the update's backup downloads in parts and counts as exported only once th
   await page.route(`**/admin/data/backup/sessions/${session}`, (route) => { calls.push(route.request().method()); return route.fulfill({ json: { cancelled: true } }); });
   await page.route(`**/admin/data/backup/sessions/${session}/complete`, (route) => { calls.push("complete"); state.request = { ...state.request!, backupExported: true }; return route.fulfill({ json: { completed: true } }); });
   await page.goto("/settings/updates");
-  await page.getByRole("button", { name: "Back up and begin update" }).click();
+  await page.getByRole("button", { name: updateLabel }).click();
   // A part that fails leaves the update without its backup: nothing was recorded, and the download is cancelled.
   await page.getByRole("button", { name: "Download entire-installation backup" }).click();
   await expect(webStatus(page)).toContainText("required pre-update backup could not be created");
@@ -71,7 +79,7 @@ test("the update's backup downloads in parts and counts as exported only once th
 
 test("pins release, retries associated backup, requires saved confirmation and tracks verified completion without dispatch reload", async ({ page }) => {
   const state = await setup(page); await page.goto("/settings/updates");
-  await page.getByRole("button", { name: "Back up and begin update" }).click();
+  await page.getByRole("button", { name: updateLabel }).click();
   await expect(page.getByRole("heading", { name: `Release notes for ${targetTag}` })).toBeVisible();
   await expect(page.locator(".web-update-notes")).toContainText("<img src=x");
   await expect(page.locator(".web-update-notes img")).toHaveCount(0);
@@ -106,18 +114,21 @@ for (const item of [
 ] as const) test(`resumes ${item.state}/${item.errorCode} accurately across reload and tab`, async ({ page, context }) => {
   const state = await setup(page, pinned({ ...item, maintenance: item.state === "recovery_required", stage: "pages_deployment", runUrl: "https://github.example.test/private/actions/runs/1" }));
   await page.goto("/settings/updates"); await expect(webStatus(page)).toContainText(item.text);
-  await page.getByText("Diagnostics and manual recovery", { exact: true }).click();
+  // Recovery is never hidden: the pill says so and Diagnostics opens by itself.
+  await expect(pill(page)).toHaveText(item.state === "recovery_required" ? "Needs attention" : "Updating");
+  if (item.state === "recovery_required") await expect(diagnostics(page)).toHaveAttribute("open", "");
+  await openDiagnostics(page);
   await expect(page.getByRole("link", { name: "Open diagnostic workflow / manual recovery" })).toHaveAttribute("href", "https://github.example.test/private/actions/runs/1");
-  if (item.state === "recovery_required") { await expect(webStatus(page)).toContainText("writes are paused"); await expect(page.getByRole("button", { name: "Back up and begin update" })).toHaveCount(0); }
+  if (item.state === "recovery_required") { await expect(webStatus(page)).toContainText("writes are paused"); await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0); }
   await page.reload(); await expect(webStatus(page)).toContainText(item.text); expect(state.starts).toBe(0); expect(state.prepares).toBe(0);
   const second = await context.newPage(); await setup(second, state.request); await second.goto("/settings/updates"); await expect(webStatus(second)).toContainText(item.text); await second.close();
 });
 
 for (const code of ["not_configured", "credential_required", "credential_expired", "workflow_required", "not_private", "cooldown"]) test(`prepare safely reports ${code} and can retry after status confirmation`, async ({ page }) => {
   const state = await setup(page); state.prepareError = code; await page.goto("/settings/updates");
-  await page.getByRole("button", { name: "Back up and begin update" }).click(); await expect(webStatus(page)).toHaveAttribute("data-tone", "error");
+  await page.getByRole("button", { name: updateLabel }).click(); await expect(webStatus(page)).toHaveAttribute("data-tone", "error");
   expect(state.starts).toBe(0); expect(state.backups).toBe(0);
-  state.prepareError = ""; await refresh(page).click(); await page.getByRole("button", { name: "Back up and begin update" }).click();
+  state.prepareError = ""; await refresh(page).click(); await page.getByRole("button", { name: updateLabel }).click();
   await expect(webStatus(page)).toContainText("Update prepared");
 });
 
@@ -133,17 +144,22 @@ test("unconfirmed status and start error cannot unlock blind dispatch or saved c
 
 test("terminal success for the bundled version does not offer reload or reload on mount", async ({ page }) => {
   await setup(page, pinned({ state: "succeeded", targetTag: `v${bundledVersion}`, releaseUrl: `https://github.com/isriah/LancerLogin/releases/tag/v${bundledVersion}`, reloadReady: true }));
-  await page.goto("/settings/updates"); await expect(webStatus(page)).toHaveText(`Dashboard ${bundledVersion} is installed.`);
+  await page.goto("/settings/updates"); await expect(pill(page)).toHaveText("Update available");
+  await expect(webStatus(page)).toHaveText(""); await expect(webStatus(page)).toBeHidden();
+  await expect(page.getByText(`Dashboard ${bundledVersion} is installed.`)).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toHaveCount(0);
-  await refresh(page).click(); await expect(webStatus(page)).toHaveText(`Dashboard ${bundledVersion} is installed.`);
+  // With nothing to follow, Refresh update status sits under Details.
+  await expect(refresh(page)).toBeHidden(); await openDetails(page);
+  await refresh(page).click(); await expect(webStatus(page)).toHaveText(""); await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toHaveCount(0);
 });
 
 test("completed failures stay in history instead of overriding healthy installation status", async ({ page }) => {
   await setup(page, pinned({ state: "failed", targetTag: "v0.0.0", releaseNotes: "Old failed request notes", errorCode: "preflight_failed" }));
   await page.goto("/settings/updates");
-  await expect(webStatus(page)).toHaveText(`Dashboard ${bundledVersion} is installed.`);
+  await expect(pill(page)).toHaveText("Update available"); await expect(webStatus(page)).toHaveText("");
   await expect(page.locator(".web-update-notes")).not.toContainText("Old failed request notes");
-  await page.getByText("Diagnostics and manual recovery", { exact: true }).click();
+  await expect(diagnostics(page)).not.toHaveAttribute("open", "");
+  await openDiagnostics(page);
   await expect(page.getByRole("heading", { name: "Previous update to v0.0.0", exact: true })).toBeVisible();
   await expect(page.getByText("Old failed request notes", { exact: true })).toBeVisible();
 });
@@ -156,7 +172,8 @@ test("manual deployment offers reload from served and running versions even when
   await page.goto("/settings/updates");
   await expect(webStatus(page)).toContainText(`Dashboard ${installed} is installed. Reload this tab`);
   await expect(page.getByRole("button", { name: "Reload updated dashboard", exact: true })).toBeVisible();
-  await page.getByText("Diagnostics and manual recovery", { exact: true }).click();
+  await expect(pill(page)).toHaveText("Up to date");
+  await openDiagnostics(page);
   await expect(page.getByRole("heading", { name: "Previous update to v0.0.0", exact: true })).toBeVisible();
 });
 
@@ -166,10 +183,10 @@ test("missing workflow and stalled backup cannot duplicate or start an update", 
   await page.goto("/settings/updates");
   await expect(page.locator("#release-check-status")).toContainText("Last successful check");
   await expect(page.getByRole("button", { name: "Check for updates", exact: true })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "Back up and begin update" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: updateLabel })).toBeDisabled();
   expect(state.prepares).toBe(0);
   await page.route("**/admin/update-info", (route) => route.fulfill({ json: { releaseVersion: bundledVersion, workflowUrl } }));
-  await page.reload(); await page.getByRole("button", { name: "Back up and begin update" }).click();
+  await page.reload(); await page.getByRole("button", { name: updateLabel }).click();
   let finish!: () => void; const held = new Promise<void>((resolve) => { finish = resolve; }); let backups = 0;
   await page.route("**/admin/data/backup?scope=installation&updateRequestId=*", async (route) => { backups++; await held; await route.fulfill({ status: 503, body: "{}" }); });
   const download = page.getByRole("button", { name: "Download entire-installation backup" }); await download.focus(); await page.keyboard.press("Enter");
@@ -185,7 +202,7 @@ test("prepared backup confirmation follows native keyboard, branded theme and re
   for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
     await page.setViewportSize({ width, height: width === 1280 ? 900 : 844 }); await page.addInitScript((theme) => localStorage.setItem("lancerlogin-theme", theme), theme);
     await page.goto("/settings/updates"); await expect(page.locator(".app")).toHaveAttribute("data-theme", theme);
-    await expect(page.locator(".settings-notice")).toContainText("newer release on this update track");
+    await expect(pill(page)).toHaveText("Updating");
     const dismiss = page.getByRole("button", { name: "Dismiss update notice" }); if (await dismiss.isVisible()) await dismiss.click();
     await expect(page.locator(".app")).toHaveCSS("--primary", dashboardConformanceReferences.brand.primary); await expect(page.locator(".app")).toHaveCSS("--secondary", dashboardConformanceReferences.brand.secondary);
     const checkbox = backupConfirmation(page); await expect(checkbox).toBeVisible(); await checkbox.focus(); await page.keyboard.press("Space"); await expect(checkbox).toBeChecked();
@@ -196,7 +213,7 @@ test("prepared backup confirmation follows native keyboard, branded theme and re
     }
     expect(await checkbox.evaluate((element) => element.getBoundingClientRect().width)).toBeLessThanOrEqual(24);
     expect(await checkbox.evaluate((element) => getComputedStyle(element.closest("label")!).outlineStyle)).not.toBe("none");
-    await page.getByText("Diagnostics and manual recovery", { exact: true }).click();
+    await openDiagnostics(page);
     for (const target of await page.locator(".web-update-card button,.web-update-card a,.web-update-confirmation,.web-update-diagnostics summary").all()) expect(await target.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
     await expect(page.locator("main h1")).toHaveCount(1); expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -220,7 +237,8 @@ for (const updateState of ["prepared", "expired", "succeeded"] as const) test(`c
     await expect(webStatus(page)).toContainText(`Update to ${targetTag}.`);
     await expect(card.getByRole("heading", { name: `Release notes for ${targetTag}` })).toBeVisible();
   } else {
-    await expect(webStatus(page)).toHaveText(`Dashboard ${bundledVersion} is installed.`);
+    await expect(webStatus(page)).toHaveText("");
+    await expect(page.getByRole("button", { name: `Back up and update to ${newerTag.slice(1)}` })).toBeVisible();
     await expect(card.getByRole("heading", { name: `Release notes for ${newerTag}` })).toBeVisible();
   }
   await expect(card.getByText("Pinned release", { exact: true })).toHaveCount(0);
@@ -237,8 +255,13 @@ test("an older completed update stays in history while current release notes and
     await page.addInitScript(theme => localStorage.setItem("lancerlogin-theme", theme), theme);
     await page.goto("/settings/updates");
     const card = page.locator(".web-update-card");
-    await expect(webStatus(page)).toHaveText(`Dashboard ${bundledVersion} is installed.`);
+    await expect(pill(page)).toHaveText("Up to date"); await expect(webStatus(page)).toHaveText("");
     await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toHaveCount(0);
+    // Nothing newer: no Available box and no update action; the installed release's notes sit under Details.
+    await expect(card.locator(".version-grid")).not.toContainText("Available");
+    await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0);
+    await expect(card.getByRole("heading", { name: `Release notes for v${bundledVersion}` })).toBeHidden();
+    await openDetails(page);
     await expect(card.getByRole("heading", { name: `Release notes for v${bundledVersion}` })).toBeVisible();
     await expect(card.locator(".web-update-notes")).toContainText("Current release notes.");
     await expect(card.locator(".web-update-notes img")).toHaveCount(0);
@@ -249,7 +272,7 @@ test("an older completed update stays in history while current release notes and
     await expect(card.getByText("Old completed request notes", { exact: true })).toBeVisible();
     await page.keyboard.press("Enter");
     await refresh(page).click(); await page.reload();
-    await expect(webStatus(page)).toHaveText(`Dashboard ${bundledVersion} is installed.`);
+    await expect(pill(page)).toHaveText("Up to date");
     await expect(page.getByRole("status", { name: "Update available", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Reload updated dashboard" })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
@@ -259,31 +282,82 @@ test("an older completed update stays in history while current release notes and
 
 const repository = "example/private-install";
 const readiness = (overrides: Partial<UpdateSetup> = {}): UpdateSetup => ({ repository, dispatchCredential: { state: "ready", expiresAt: null }, selectionCredential: { state: "ready", expiresAt: null }, controller: "current", ...overrides });
-const setupPanel = (page: Page) => page.getByRole("region", { name: "Setup status" });
-const setupRow = (page: Page, name: string) => setupPanel(page).getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
+const setupPanel = (page: Page) => page.getByRole("region", { name: "Setup", exact: true });
+const setupRow = (page: Page, name: string) => setupPanel(page).locator(".update-token-row").filter({ has: page.getByText(name, { exact: true }) });
+const updatesRow = "Updates from this page"; const modulesRow = "Module changes from Settings › Modules";
+const guide = (page: Page) => setupPanel(page).getByRole("group", { name: "Set up GitHub tokens" });
+/** Workflow checks sit under Diagnostics and manual recovery. */
+const checksRow = (page: Page, name: string) => page.locator(".update-workflow-checks .update-setup-row").filter({ has: page.getByText(name, { exact: true }) });
 
-test("without the optional dashboard update credential, Updates shows how to update and set it up instead of an error", async ({ page }) => {
+test("without the optional dashboard update credential, Updates points to Setup and the workflow instead of an error", async ({ page }) => {
   const state = await setup(page); state.readiness = readiness({ dispatchCredential: { state: "missing", expiresAt: null }, selectionCredential: { state: "missing", expiresAt: null }, controller: "unknown" });
   await page.goto("/settings/updates");
   const card = page.locator(".web-update-card");
-  const notice = card.getByRole("group", { name: "Dashboard updates are not set up yet" });
-  await expect(notice).toContainText('run the "Install or upgrade LancerLogin" workflow with operation "upgrade"');
-  const steps = notice.getByRole("list", { name: "Set up dashboard updates" }).getByRole("listitem");
-  await expect(steps).toHaveCount(6);
-  await expect(steps.nth(2)).toHaveText("Under Repository permissions, set Actions to Read and write.");
-  await expect(steps.nth(4)).toContainText("environment secret named LANCERLOGIN_WEB_UPDATE_TOKEN");
-  await expect(notice.getByRole("link", { name: "Run Install or upgrade LancerLogin" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/provision-template.yml`);
-  await expect(notice.getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
-  await expect(notice.getByRole("link", { name: "Open the deployment repository's environments" })).toHaveAttribute("href", `https://github.com/${repository}/settings/environments`);
-  await expect(notice.getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
+  await expect(pill(page)).toHaveText("Update available");
+  const pointer = card.locator(".update-not-set-up-pointer");
+  await expect(pointer).toHaveText(/To install it from this page, set up the dashboard update token under Setup, or run the "Install or upgrade LancerLogin" workflow with operation "upgrade" in the deployment repository\./);
+  await expect(pointer.getByRole("link", { name: "Run Install or upgrade LancerLogin" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/provision-template.yml`);
+  // No update action until the credential is set up; nothing is an error.
+  await expect(page.getByRole("button", { name: /Back up/ })).toHaveCount(0);
   await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
-  await expect(page.getByRole("button", { name: "Back up and begin update" })).toBeDisabled();
-  await expect(page.getByRole("status").filter({ hasText: "Dashboard updates are not set up yet, so upgrade by running" })).toBeVisible();
-  await expect(setupRow(page, "Dashboard update credential")).toContainText("Not set up");
-  await expect(setupRow(page, "Update controller workflow")).toContainText("Not checked");
-  await expect(setupRow(page, "Module management credential")).toContainText("LANCERLOGIN_MODULE_SELECTION_TOKEN");
+  await expect(page.locator(".settings-notice")).toHaveCount(0);
+  await pointer.getByRole("link", { name: "Setup", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Setup", exact: true })).toBeFocused();
+  // Setup: one row per token, each with its pill and Set up.
+  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("0 of 2 set up");
+  await expect(setupPanel(page)).toContainText('Both are optional. Without them, run the "Install or upgrade LancerLogin" workflow for updates and edit lancerlogin.modules.json for modules.');
+  for (const name of [updatesRow, modulesRow]) { await expect(setupRow(page, name).locator(".update-setup-badge")).toHaveText("Not set up"); await expect(setupRow(page, name).getByRole("button", { name: "Set up" })).toBeVisible(); }
+  await expect(setupRow(page, updatesRow)).toContainText("Dashboard update token");
+  await expect(setupRow(page, modulesRow)).toContainText("Module management token");
+  // Set up opens one shared guide: six steps once, and a table of what differs.
+  const opener = setupRow(page, updatesRow).getByRole("button", { name: "Set up" });
+  await opener.click();
+  await expect(guide(page)).toHaveCount(1); await expect(guide(page).getByRole("heading", { name: "Set up GitHub tokens" })).toBeFocused();
+  await expect(opener).toHaveAttribute("aria-expanded", "true");
+  const steps = guide(page).getByRole("list", { name: "Steps to set up a GitHub token" }).getByRole("listitem");
+  await expect(steps).toHaveCount(6);
+  await expect(steps.nth(2)).toHaveText("Under Repository permissions, set the permission in the table to Read and write.");
+  await expect(steps.nth(4)).toContainText("In the deployment repository's production environment, add it as an environment secret with the name in the table.");
+  await expect(steps.nth(5)).toContainText("Run the \"Refresh web update credential\" workflow, then choose Check again here.");
+  await expect(guide(page).getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
+  await expect(guide(page).getByRole("link", { name: "Open the deployment repository's environments" })).toHaveAttribute("href", `https://github.com/${repository}/settings/environments`);
+  await expect(guide(page).getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
+  const table = guide(page).getByRole("table", { name: "How the two tokens differ" });
+  await expect(table.getByRole("row", { name: /Updates/ })).toContainText("Actions: Read and write");
+  await expect(table.getByRole("row", { name: /Updates/ })).toContainText("LANCERLOGIN_WEB_UPDATE_TOKEN");
+  await expect(table.getByRole("row", { name: /Modules/ })).toContainText("Contents: Read and write");
+  await expect(table.getByRole("row", { name: /Modules/ })).toContainText("LANCERLOGIN_MODULE_SELECTION_TOKEN");
+  await expect(guide(page)).toContainText("Use two separate tokens.");
+  // The other row's Set up shows the same guide, not a second one.
+  await setupRow(page, modulesRow).getByRole("button", { name: "Set up" }).click(); await expect(guide(page)).toHaveCount(1);
+  await setupRow(page, updatesRow).getByRole("button", { name: "Set up" }).click();
+  await guide(page).getByRole("button", { name: "Close" }).click();
+  await expect(guide(page)).toHaveCount(0); await expect(opener).toBeFocused();
+  // Workflow checks moved under Diagnostics, which stays closed while nothing fails.
+  await expect(diagnostics(page)).not.toHaveAttribute("open", "");
+  await openDiagnostics(page);
+  await expect(checksRow(page, "Update controller workflow")).toContainText("Not checked");
   await expect(page.locator(".update-credential-banner")).toHaveCount(0);
   expect(state.prepares).toBe(0);
+});
+
+test("Check again in the token guide rereads setup, and a failure is shown in the guide", async ({ page }) => {
+  const state = await setup(page); state.readiness = readiness({ dispatchCredential: { state: "missing", expiresAt: null }, selectionCredential: { state: "missing", expiresAt: null } });
+  let reply: { status: number; json: object } = { status: 503, json: { code: "provider_unavailable" } }; let posts = 0;
+  await page.route("**/admin/web-updates/setup/recheck", (route) => { posts++; if (reply.status === 200) state.readiness = (reply.json as { setup: UpdateSetup }).setup; return route.fulfill(reply); });
+  await page.goto("/settings/updates");
+  await setupRow(page, updatesRow).getByRole("button", { name: "Set up" }).click();
+  await guide(page).getByRole("button", { name: "Check again" }).click();
+  await expect(guide(page).getByRole("alert")).toBeVisible(); expect(posts).toBe(1);
+  reply = { status: 200, json: { setup: readiness({ selectionCredential: { state: "missing", expiresAt: null } }) } };
+  await guide(page).getByRole("button", { name: "Check again" }).click();
+  await expect(setupRow(page, updatesRow).locator(".update-setup-badge")).toHaveText("Ready");
+  await expect(setupRow(page, updatesRow).getByRole("button", { name: "Set up" })).toHaveCount(0);
+  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("1 of 2 set up");
+  await expect(guide(page).getByRole("alert")).toHaveCount(0);
+  // Once the updates token is ready, the Dashboard card offers the update instead of pointing to Setup.
+  await expect(page.locator(".update-not-set-up-pointer")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
 });
 
 test("an expiring credential shows a dismissible warning, a card notice and readiness rows in both themes and widths", async ({ page }, testInfo) => {
@@ -297,12 +371,19 @@ test("an expiring credential shows a dismissible warning, a card notice and read
     await expect(banner).toContainText("replace the production environment secret LANCERLOGIN_WEB_UPDATE_TOKEN");
     await expect(banner).toHaveAttribute("data-tone", "warning");
     await expect(page.locator(".web-update-credential-notice")).toContainText("The dashboard update credential expires");
-    await expect(page.getByRole("button", { name: "Back up and begin update" })).toBeEnabled();
-    await expect(setupRow(page, "Dashboard update credential").locator(".update-setup-badge")).toHaveText("Expiring soon");
-    await expect(setupRow(page, "Dashboard update credential").locator(".update-setup-badge")).toHaveAttribute("data-tone", "warning");
-    await expect(setupRow(page, "Update controller workflow")).toContainText("Beta updates need the current controller");
-    await expect(setupRow(page, "Update controller workflow").getByRole("link", { name: "Open the update controller workflow" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/upgrade-web.yml`);
-    await expect(setupRow(page, "Module management credential").locator(".update-setup-badge")).toHaveAttribute("data-tone", "error");
+    await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
+    await expect(setupRow(page, updatesRow).locator(".update-setup-badge")).toHaveText("Expiring soon");
+    await expect(setupRow(page, updatesRow).locator(".update-setup-badge")).toHaveAttribute("data-tone", "warning");
+    await expect(setupRow(page, updatesRow).getByRole("button", { name: "Set up" })).toHaveCount(0);
+    // A failing workflow check opens Diagnostics by itself.
+    await expect(diagnostics(page)).toHaveAttribute("open", "");
+    await expect(checksRow(page, "Update controller workflow")).toContainText("Beta updates need the current controller");
+    await expect(checksRow(page, "Update controller workflow").getByRole("link", { name: "Open the update controller workflow" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/upgrade-web.yml`);
+    await expect(setupRow(page, modulesRow).locator(".update-setup-badge")).toHaveAttribute("data-tone", "error");
+    await expect(setupRow(page, modulesRow)).toContainText("GitHub rejected LANCERLOGIN_MODULE_SELECTION_TOKEN");
+    await expect(setupRow(page, modulesRow).getByRole("button", { name: "Set up" })).toBeVisible();
+    await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("1 of 2 set up");
+    await expect(setupPanel(page).locator(".update-setup-count")).toHaveAttribute("data-tone", "error");
     const dismiss = banner.getByRole("button", { name: "Dismiss credential expiry warning" });
     const styles = await dismiss.evaluate((element) => { const style = getComputedStyle(element); const probe = document.createElement("span"); probe.style.borderRadius = "var(--radius-control)"; element.closest(".app")!.append(probe); const expectedRadius = getComputedStyle(probe).borderTopLeftRadius; probe.remove(); return { height: element.getBoundingClientRect().height, radius: style.borderTopLeftRadius, expectedRadius, background: style.backgroundColor }; });
     expect(styles.height).toBeGreaterThanOrEqual(44); expect(styles.radius).toBe(styles.expectedRadius); expect(styles.background).not.toBe("rgba(0, 0, 0, 0)");
@@ -323,9 +404,16 @@ test("an expiring credential shows a dismissible warning, a card notice and read
 test("a rejected credential names the secret and workflow to fix, with links", async ({ page }) => {
   const state = await setup(page); state.readiness = readiness(); state.prepareError = "dispatch_credential_rejected";
   await page.goto("/settings/updates");
-  await expect(setupRow(page, "Dashboard update credential")).toContainText("No expiry.");
-  await page.getByRole("button", { name: "Back up and begin update" }).click();
+  // Both tokens ready: Setup collapses to one line; Manage shows the rows again.
+  await expect(setupPanel(page)).toContainText("Updates and module changes from the dashboard are set up.");
+  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("Set up");
+  await expect(setupPanel(page).locator(".update-token-row")).toHaveCount(0);
+  await setupPanel(page).getByRole("button", { name: "Manage" }).click();
+  await expect(setupRow(page, updatesRow)).toContainText("No expiry.");
+  await expect(setupPanel(page).getByRole("button", { name: "Set up" })).toHaveCount(0);
+  await page.getByRole("button", { name: updateLabel }).click();
   await expect(webStatus(page)).toContainText("GitHub rejected the dashboard update credential (LANCERLOGIN_WEB_UPDATE_TOKEN)");
+  await expect(pill(page)).toHaveText("Needs attention");
   const fixes = page.locator(".web-update-card").getByRole("list", { name: "Fix this update problem" });
   await expect(fixes.getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
   await page.getByRole("button", { name: "Refresh update status", exact: true }).click();
@@ -336,42 +424,44 @@ const filesFixture = (overrides: Partial<NonNullable<UpdateSetup["repositoryFile
 const runFixture = (overrides: Partial<NonNullable<UpdateSetup["refreshRun"]>> = {}): NonNullable<UpdateSetup["refreshRun"]> => ({ state: "succeeded", runUrl: `https://github.com/${repository}/actions/runs/41`, finishedAt: "2026-10-28T10:00:00.000Z", code: null, reason: null, failedStep: null, ...overrides });
 const pullRequest = { number: 12, url: `https://github.com/${repository}/pull/12` };
 
-test("the update track is a permanent card right below the dashboard update card, with space before Save", async ({ page }) => {
+test("the update track sits in the page header and the page is the Dashboard card, then Setup", async ({ page }) => {
   const state = await setup(page); state.readiness = readiness();
   await page.route("**/admin/update-channel", (route) => route.fulfill({ json: { channel: "stable", revision: 1 } }));
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 900 }); await page.goto("/settings/updates");
-    const card = page.getByRole("article").filter({ has: page.getByRole("heading", { name: "Update track", exact: true }) });
-    await expect(card).toBeVisible(); await expect(card.locator("details, summary")).toHaveCount(0);
-    const select = card.getByLabel("Installation update track"); const save = card.getByRole("button", { name: "Save update track" });
-    await expect(select).toBeVisible(); await expect(save).toBeVisible();
-    // The track card follows the dashboard update card directly, before Setup status.
-    const order = await page.evaluate(() => [...document.querySelector(".settings-updates")!.children].map((element) => element.matches(".release-comparisons") ? "dashboard" : element.matches(".update-channel-card") ? "track" : element.matches(".update-setup-card") ? "setup" : "").filter(Boolean));
-    expect(order).toEqual(["dashboard", "track", "setup"]);
-    const selectBox = await select.boundingBox(); const saveBox = await save.boundingBox();
-    expect(saveBox!.y - (selectBox!.y + selectBox!.height)).toBeGreaterThanOrEqual(12);
+    const header = page.locator(".updates-header");
+    await expect(header.getByLabel("Track", { exact: true })).toHaveValue("stable");
+    await expect(header.getByRole("button", { name: "Check for updates", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Update track", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Save update track" })).toHaveCount(0);
+    const order = await page.evaluate(() => [...document.querySelector(".settings-updates")!.children].map((element) => element.matches(".release-comparisons") ? "dashboard" : element.matches(".update-setup-card") ? "setup" : "").filter(Boolean));
+    expect(order).toEqual(["dashboard", "setup"]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   }
 });
 
-test("the module management credential is set up with numbered steps linking each page", async ({ page }) => {
+test("the module management credential is set up from the shared guide, with each step linking its page", async ({ page }) => {
   const state = await setup(page); state.readiness = readiness({ selectionCredential: { state: "missing", expiresAt: null } });
   await page.goto("/settings/updates");
-  const row = setupRow(page, "Module management credential");
-  await expect(row).toContainText("Optional. Without it, edit lancerlogin.modules.json in the deployment repository to add, update or remove modules.");
-  const steps = row.getByRole("list", { name: "Steps for module management credential" }).getByRole("listitem");
+  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("1 of 2 set up");
+  await expect(setupRow(page, updatesRow).getByRole("button", { name: "Set up" })).toHaveCount(0);
+  await setupRow(page, modulesRow).getByRole("button", { name: "Set up" }).click();
+  const steps = guide(page).getByRole("list", { name: "Steps to set up a GitHub token" }).getByRole("listitem");
   await expect(steps).toHaveCount(6);
   await expect(steps.nth(0).getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
   await expect(steps.nth(1)).toHaveText("Set Resource owner to example. Under Repository access, choose Only select repositories and pick private-install.");
-  await expect(steps.nth(2)).toContainText("set Contents to Read and write. Use a different token from the dashboard update token (LANCERLOGIN_WEB_UPDATE_TOKEN).");
   await expect(steps.nth(3)).toHaveText("Generate the token and copy it.");
-  await expect(steps.nth(4)).toContainText("production environment, add it as an environment secret named LANCERLOGIN_MODULE_SELECTION_TOKEN.");
   await expect(steps.nth(4).getByRole("link", { name: "Open the deployment repository's environments" })).toHaveAttribute("href", `https://github.com/${repository}/settings/environments`);
   await expect(steps.nth(5).getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
-  for (const link of await row.locator(".update-setup-steps a").all()) expect(await link.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
-  // A ready credential needs no steps.
+  await expect(guide(page)).toContainText("The module management token must be a different token from the dashboard update token (LANCERLOGIN_WEB_UPDATE_TOKEN).");
+  for (const link of await guide(page).locator(".update-setup-steps a").all()) expect(await link.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  // Both ready: no guide and no Set up, even after Manage.
   state.readiness = readiness(); await page.reload();
-  await expect(setupRow(page, "Module management credential").locator(".update-setup-steps")).toHaveCount(0);
+  await expect(guide(page)).toHaveCount(0);
+  await setupPanel(page).getByRole("button", { name: "Manage" }).click();
+  await expect(setupPanel(page).getByRole("button", { name: "Set up" })).toHaveCount(0);
+  await expect(setupRow(page, modulesRow).locator(".update-setup-badge")).toHaveText("Ready");
 });
 
 test("outdated repository workflow files open a pull request to review and merge on GitHub", async ({ page }) => {
@@ -380,7 +470,9 @@ test("outdated repository workflow files open a pull request to review and merge
   const posts: unknown[] = []; let reply: { status: number; json: object } = created;
   await page.route("**/admin/web-updates/repository-files", (route) => { posts.push({ method: route.request().method(), body: route.request().postDataJSON() }); return route.fulfill(reply); });
   await page.goto("/settings/updates");
-  const row = setupRow(page, "Repository workflow files");
+  const row = checksRow(page, "Repository workflow files");
+  // Outdated files open Diagnostics by itself.
+  await expect(diagnostics(page)).toHaveAttribute("open", "");
   await expect(row.locator(".update-setup-badge")).toHaveText("Update available");
   await expect(row).toContainText(`Your repository's workflow files are older than v${bundledVersion}.`);
   await row.getByText("Files to update").click();
@@ -399,15 +491,18 @@ test("outdated repository workflow files open a pull request to review and merge
   expect(posts).toEqual([{ method: "POST", body: {} }, { method: "POST", body: {} }]);
   // An open pull request reported by status is linked directly, after a reload too.
   state.readiness = readiness({ repositoryFiles: filesFixture({ pullRequest }) }); await page.reload();
-  await expect(setupRow(page, "Repository workflow files").getByRole("link", { name: "Review and merge it on GitHub" })).toBeVisible();
+  await expect(checksRow(page, "Repository workflow files").getByRole("link", { name: "Review and merge it on GitHub" })).toBeVisible();
   // Without permission to read the files, the row lists every permission to add.
   state.readiness = readiness({ repositoryFiles: filesFixture({ state: "permission_required", outdated: [] }) }); await page.reload();
-  await expect(setupRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Needs permission");
-  await expect(setupRow(page, "Repository workflow files")).toContainText("set Contents, Pull requests and Workflows to Read and write");
+  await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Needs permission"); await openDiagnostics(page);
+  await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Needs permission");
+  await expect(checksRow(page, "Repository workflow files")).toContainText("set Contents, Pull requests and Workflows to Read and write");
   state.readiness = readiness({ repositoryFiles: filesFixture({ state: "current", outdated: [] }) }); await page.reload();
-  await expect(setupRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Up to date");
-  await expect(setupRow(page, "Repository workflow files").getByRole("button", { name: "Update repository files" })).toHaveCount(0);
-  await expect(setupRow(page, "Repository workflow files").getByRole("button")).toHaveText(["Check again"]);
+  await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Up to date");
+  // Nothing fails: Diagnostics stays folded until opened.
+  await expect(diagnostics(page)).not.toHaveAttribute("open", ""); await openDiagnostics(page);
+  await expect(checksRow(page, "Repository workflow files").getByRole("button", { name: "Update repository files" })).toHaveCount(0);
+  await expect(checksRow(page, "Repository workflow files").getByRole("button")).toHaveText(["Check again"]);
 });
 
 test("Check again rereads the repository files and refresh run rows, and returning to the tab checks unsettled rows again", async ({ page }) => {
@@ -420,7 +515,7 @@ test("Check again rereads the repository files and refresh run rows, and returni
   await page.route("**/admin/web-updates/setup/recheck", (route) => { posts.push({ method: route.request().method(), body: route.request().postDataJSON() }); if (reply.status === 200) state.readiness = (reply.json as { setup: UpdateSetup }).setup; return route.fulfill(reply); });
   const tabVisibility = (hidden: boolean) => page.evaluate((value) => { Object.defineProperty(document, "hidden", { configurable: true, get: () => value }); document.dispatchEvent(new Event("visibilitychange")); }, hidden);
   await page.goto("/settings/updates");
-  const run = setupRow(page, "Latest credential refresh"); const files = setupRow(page, "Repository workflow files");
+  const run = checksRow(page, "Latest credential refresh"); const files = checksRow(page, "Repository workflow files");
   await expect(run.locator(".update-setup-badge")).toHaveText("Running");
   expect(posts).toEqual([]);
   const check = run.getByRole("button", { name: "Check again" });
@@ -446,7 +541,7 @@ test("Check again rereads the repository files and refresh run rows, and returni
   expect(posts).toHaveLength(3);
   // Settled rows are not checked again on return.
   state.readiness = settled; await page.reload();
-  await expect(run.locator(".update-setup-badge")).toHaveText("Succeeded");
+  await expect(run.locator(".update-setup-badge")).toHaveText("Succeeded"); await openDiagnostics(page);
   await tabVisibility(true); await tabVisibility(false);
   await page.waitForTimeout(300);
   expect(posts).toHaveLength(3);
@@ -459,7 +554,9 @@ test("Check again rereads the repository files and refresh run rows, and returni
   await expect(files.locator(".update-setup-badge")).toHaveText("Up to date");
   // Without a usable dashboard update credential nothing can be checked, so neither row offers Check again.
   state.readiness = readiness({ dispatchCredential: { state: "missing", expiresAt: null }, refreshRun: runFixture({ state: "unknown", runUrl: null }), repositoryFiles: filesFixture({ state: "unknown", outdated: [] }) }); await page.reload();
-  await expect(setupPanel(page).getByRole("button", { name: "Check again" })).toHaveCount(0);
+  await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Not checked"); await openDiagnostics(page);
+  await expect(page.locator(".update-workflow-checks .update-setup-row")).toHaveCount(3);
+  await expect(page.locator(".update-workflow-checks").getByRole("button", { name: "Check again" })).toHaveCount(0);
 });
 
 test("a status read answered after a check does not bring back the rows from before the check", async ({ page }) => {
@@ -471,7 +568,7 @@ test("a status read answered after a check does not bring back the rows from bef
   state.readiness = unsettled;
   await page.route("**/admin/web-updates/setup/recheck", (route) => { state.readiness = settled; return route.fulfill({ json: { setup: settled } }); });
   await page.goto("/settings/updates");
-  const run = setupRow(page, "Latest credential refresh");
+  const run = checksRow(page, "Latest credential refresh");
   await expect(run.locator(".update-setup-badge")).toHaveText("Running");
   let answer = () => {}; const held = new Promise<void>((resolve) => { answer = resolve; });
   // The queued request is how the test sees that the page has taken this late answer.
@@ -481,14 +578,15 @@ test("a status read answered after a check does not bring back the rows from bef
   answer();
   await expect(webStatus(page)).toContainText("Update queued");
   await expect(run.locator(".update-setup-badge")).toHaveText("Succeeded");
-  await expect(setupRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Up to date");
+  await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Up to date");
 });
 
 test("the latest credential refresh failure is explained in plain words with a link to the run", async ({ page }, testInfo) => {
   const state = await setup(page);
   state.readiness = readiness({ refreshRun: runFixture({ state: "failed", code: "dispatch_credential_access_denied", reason: "coded" }), repositoryFiles: filesFixture() });
   await page.goto("/settings/updates");
-  const row = setupRow(page, "Latest credential refresh");
+  const row = checksRow(page, "Latest credential refresh");
+  await expect(diagnostics(page)).toHaveAttribute("open", "");
   await expect(row.locator(".update-setup-badge")).toHaveText("Failed");
   await expect(row.locator(".update-setup-badge")).toHaveAttribute("data-tone", "error");
   await expect(row).toContainText("LANCERLOGIN_WEB_UPDATE_TOKEN cannot read the deployment repository. Give the token access to this repository with Actions: Read and write, then run the workflow again.");
@@ -497,7 +595,7 @@ test("the latest credential refresh failure is explained in plain words with a l
   // An earlier script's generic failure points to Update repository files, which sits right below.
   state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: filesFixture() }); await page.reload();
   await expect(row).toContainText("The run stopped without saying why. This usually means the repository runs an older copy of the refresh workflow. Use Update repository files below");
-  const order = await setupPanel(page).locator(".update-setup-row").evaluateAll((rows) => rows.map((element) => element.getAttribute("data-setup")));
+  const order = await page.locator(".update-workflow-checks .update-setup-row").evaluateAll((rows) => rows.map((element) => element.getAttribute("data-setup")));
   expect(order.indexOf("refresh-run")).toBeLessThan(order.indexOf("repository-files"));
   state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unreadable", failedStep: "Install the script's dependencies" }) }); await page.reload();
   await expect(row).toContainText("The run failed at the step \"Install the script's dependencies\". To see the reason here, add Checks: Read-only to the dashboard update token");
@@ -507,7 +605,7 @@ test("the latest credential refresh failure is explained in plain words with a l
     state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: filesFixture(), selectionCredential: { state: "missing", expiresAt: null } });
     await page.setViewportSize({ width, height: 900 }); await page.addInitScript((theme) => localStorage.setItem("lancerlogin-theme", theme), theme);
     await page.goto("/settings/updates"); await expect(page.locator(".app")).toHaveAttribute("data-theme", theme);
-    await expect(setupRow(page, "Repository workflow files").getByRole("button", { name: "Update repository files" })).toBeVisible();
+    await expect(checksRow(page, "Repository workflow files").getByRole("button", { name: "Update repository files" })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath(`repository-files-${width}-${theme}.png`), fullPage: true });
   }

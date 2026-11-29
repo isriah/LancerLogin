@@ -4,7 +4,7 @@ This page describes how update tracks behave. To choose a track, see [Choose an 
 
 ## Track rules
 
-An Admin chooses the track in **Settings > Updates > Update track**. Stable is the default and a newly provisioned installation starts on it. Choosing Beta requires acknowledging the warning and choosing **Save update track**. The server stores the installation-wide choice with a revision and records it in the audit log.
+An Admin chooses the track with the **Track** menu beside **Check for updates** in **Settings > Updates**. Stable is the default and a newly provisioned installation starts on it. Choosing Stable saves at once and checks for updates again. Choosing Beta first asks for confirmation: select the checkbox acknowledging the warning, then choose **Switch to Beta**. The server stores the installation-wide choice with a revision and records it in the audit log.
 
 Saving a track never installs software. Dashboard updates still require a prepared release, an entire-installation backup and an explicit start. Neither track requires the optional dashboard update token: without it, **Install or upgrade LancerLogin** installs the track's newest release with operation `upgrade` and release `latest stable` or, on the Beta track only, `latest beta` (offered by the workflow file from v2.1.0-beta.10 on). See [web updates](WEB-UPDATES.md#update-without-the-token). Each physical kiosk needs its own **Update kiosk** command, and kiosk updates follow the same track.
 

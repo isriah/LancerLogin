@@ -24,6 +24,11 @@ export type {
   ModuleReportFilterHandler,
   ModuleReportFilterOption,
   ModuleRosterReferences,
+  // From SDK 1.13.0: `kiosk: { checkIn, checkOut }` on the API contribution, called on kiosk scans.
+  KioskCheckOutDecision,
+  KioskScanContext,
+  KioskScanNotice,
+  ModuleKioskHooks,
 } from "../../../apps/api/src/module-contributions.ts";
 export type { CleanupStep } from "../../../apps/api/src/module-cleanup.ts";
 export type { ModuleCredentials } from "../../../apps/api/src/integration-crypto.ts";

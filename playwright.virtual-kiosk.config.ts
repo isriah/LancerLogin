@@ -18,7 +18,8 @@ export default defineConfig({
   // No scenario is ever retried. Only the stack's start-up retries, once, on a known runner failure (the global setup).
   retries: 0,
   timeout: 300_000,
-  reporter: process.env.CI ? "github" : "list",
+  // In CI the list reporter adds each scenario's duration to the log, so a slow scenario can be found without a rerun.
+  reporter: process.env.CI ? [["github"], ["list"]] : "list",
   use: { trace: "retain-on-failure", ...devices["Desktop Chrome"] },
   // The stack starts in the global setup instead of as a webServer, so its start can choose free ports and retry a known
   // start-up failure once (scripts/virtual-kiosk/test-stack.mjs). Its output, the kiosk services' logs included, is

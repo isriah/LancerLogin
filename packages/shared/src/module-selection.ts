@@ -3,7 +3,7 @@
  * Composition (scripts/compose-modules.mjs) and the Worker's dashboard plugin management parse it with these rules,
  * so a selection the dashboard writes is always one composition accepts.
  */
-import { compareReleaseVersions, parseReleaseVersion, pluginSelectionTracks, type PluginSelectionTrack } from "./release-policy.mjs";
+import { compareReleaseVersions, parseReleaseVersion, pluginSelectionTracks, retiredPluginSelectionTracks, type PluginSelectionTrack } from "./release-policy.mjs";
 
 export const selectionFileName = "lancerlogin.modules.json";
 export const pluginTokenVariable = "LANCERLOGIN_PLUGIN_TOKEN";
@@ -12,14 +12,15 @@ export const moduleIdPattern = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 export const commitPattern = /^[0-9a-f]{40}$/;
 
 /**
- * `track` is the release track the dashboard's Upgrade offers for this plugin: absent (or "stable") for stable releases,
- * "nightly" for testing-only nightly prereleases. It never changes what is built; composition uses the pinned commit.
+ * An entry may also hold `track`, the plugin's release track: "stable", the default and the only track. It never changes
+ * what is built; composition uses the pinned commit. The retired "nightly" track is still read, exactly as stable, so an
+ * installation that chose it keeps working. Parsing drops the field, so the next selection the dashboard writes leaves
+ * it out.
  */
-export type SelectionEntry = { readonly id: string; readonly source: string; readonly commit: string; readonly track?: "nightly" };
+export type SelectionEntry = { readonly id: string; readonly source: string; readonly commit: string };
 export type SelectionTrack = PluginSelectionTrack;
 export const selectionTracks = pluginSelectionTracks;
-/** The entry's release track, defaulting to stable. */
-export const entryTrack = (entry: { track?: string } | undefined): SelectionTrack => entry?.track === "nightly" ? "nightly" : "stable";
+const readableTracks: readonly unknown[] = [...pluginSelectionTracks, ...retiredPluginSelectionTracks];
 export type SelectionDocument = { readonly modules: readonly SelectionEntry[]; readonly officialModules?: boolean; readonly status?: string };
 
 export class SelectionError extends Error {
@@ -63,9 +64,9 @@ export function parseSelectionEntries(modules: readonly unknown[], fileName = se
     if (typeof entry.commit !== "string" || !commitPattern.test(entry.commit)) fail(`Module ${id} must be pinned to a full 40-character lowercase commit SHA; branches, tags and abbreviated SHAs are not accepted`);
     const source = parseModuleSource(entry.source, id, allowFileSources);
     if (sources.has(source.href)) fail(`${fileName} uses ${source.href} for more than one module`);
-    if (entry.track !== undefined && !selectionTracks.includes(entry.track as SelectionTrack)) fail(`Module ${id} track ${JSON.stringify(entry.track)} is not supported; use "stable" or "nightly", or leave it out for stable`);
+    if (entry.track !== undefined && !readableTracks.includes(entry.track)) fail(`Module ${id} track ${JSON.stringify(entry.track)} is not supported; use "stable", or leave it out`);
     ids.add(id); sources.add(source.href);
-    return Object.freeze({ id, source: source.href, commit: entry.commit as string, ...(entry.track === "nightly" ? { track: "nightly" as const } : {}) });
+    return Object.freeze({ id, source: source.href, commit: entry.commit as string });
   });
 }
 
@@ -89,7 +90,7 @@ export function parseModuleSource(value: unknown, moduleId: string, allowFileSou
 export function serializeSelection(document: { modules: readonly SelectionEntry[]; officialModules?: boolean }): string {
   const value: Record<string, unknown> = { format: 1 };
   if (document.officialModules !== undefined) value.officialModules = document.officialModules;
-  value.modules = document.modules.map(({ id, source, commit, track }) => ({ id, source, commit, ...(track === "nightly" ? { track } : {}) }));
+  value.modules = document.modules.map(({ id, source, commit }) => ({ id, source, commit }));
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 

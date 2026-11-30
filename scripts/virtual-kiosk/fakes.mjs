@@ -4,6 +4,16 @@
 export const rebootExitCode = 75;
 export const updateExitCode = 76;
 
+// The virtual kiosk's timing (the kiosk platform's timing hook). The Pi polls commands every 5 s, fingerprints every
+// 15 s and its configuration and heartbeat every minute, ignores the same finger for 8 s, and after a refused delivery
+// waits 30 s, doubling to 15 minutes. These keep the same order, several times faster.
+export const virtualTiming = Object.freeze({
+  pollIntervals: Object.freeze({ commandsMs: 1_000, fingerprintsMs: 3_000, configurationMs: 5_000, heartbeatMs: 5_000 }),
+  cloudRecheckMs: 2_000,
+  scanDebounceMs: 2_000,
+  deliveryBackoff: Object.freeze({ baseMs: 1_000, maxMs: 10_000 }),
+});
+
 // Nearby Wi-Fi networks every virtual kiosk can see. Synthetic; the passwords are shown in the control panel.
 export const virtualWifiNetworks = Object.freeze([
   Object.freeze({ ssid: "Virtual Lab", signal: 78, security: "WPA2", password: "virtual-lab-1" }),

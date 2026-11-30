@@ -9,7 +9,7 @@ import worker, { type Env } from "../apps/api/src/index.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
 import { legacyPassword, reauthenticate, storedPassword } from "./fixtures/passwords.ts";
 import { latestUpdate, recordUpdateBackup, startWebUpdate } from "../apps/api/src/web-updates.ts";
-import { clearPluginReleaseCache, commitPluginChange as commitReviewedChange, freshUntil, pluginReviewToken, reviewValidityMs, lookupPluginRelease, newestTrackRelease, parseAllowlist, pendingChanges, pluginManagementState, pluginVersionAt, pluginVersionInfo, readPluginMetadata, releaseIndexTtlMs, reauthenticationWindowMs, reviewPluginChange, selectionCredentialState, sourceAllowed, type InstalledPlugins } from "../apps/api/src/plugin-selection.ts";
+import { clearPluginReleaseCache, commitPluginChange as commitReviewedChange, freshUntil, pluginReviewToken, reviewValidityMs, lookupPluginRelease, newestStableRelease, parseAllowlist, pendingChanges, pluginManagementState, pluginVersionAt, pluginVersionInfo, readPluginMetadata, releaseIndexTtlMs, reauthenticationWindowMs, reviewPluginChange, selectionCredentialState, sourceAllowed, type InstalledPlugins } from "../apps/api/src/plugin-selection.ts";
 import { credentialStatus, resetCredentialObservations } from "../apps/api/src/github-credential.ts";
 import { parseSelectionFile, serializeSelection } from "../packages/shared/src/module-selection.ts";
 import { applyCoreMigrations } from "./fixtures/d1-database.ts";
@@ -168,14 +168,17 @@ test("selection parsing, serialization, pending changes and allowlists follow co
   assert.equal(sourceAllowed(carpoolSource, { state: "none" }), true);
 });
 
-test("a plugin's release track is an optional selection field: absent means stable, and unknown values are refused", () => {
+test("a plugin's release track is an optional selection field: stable or absent, a stored nightly reads as stable, and other values are refused", () => {
   const entry = { id: "carpool", source: carpoolSource, commit: pluginCommit };
+  const other = { ...entry, id: "other", source: "https://github.com/example/other.git" };
   const parse = (value: unknown) => parseSelectionFile(JSON.stringify(value));
   assert.deepEqual(parse({ format: 1, modules: [entry] }).modules, [entry], "a file written before tracks stays valid");
-  assert.deepEqual(parse({ format: 1, modules: [{ ...entry, track: "nightly" }] }).modules, [{ ...entry, track: "nightly" }]);
   assert.deepEqual(parse({ format: 1, modules: [{ ...entry, track: "stable" }] }).modules, [entry], "an explicit stable track is the default");
-  for (const track of ["beta", "Nightly", "", 1, null]) assert.throws(() => parse({ format: 1, modules: [{ ...entry, track }] }), /track .* is not supported; use "stable" or "nightly", or leave it out for stable/, JSON.stringify(track));
-  assert.equal(serializeSelection({ modules: [{ ...entry, track: "nightly" }, { ...entry, id: "other", source: "https://github.com/example/other.git" }] }), `${JSON.stringify({ format: 1, modules: [{ ...entry, track: "nightly" }, { ...entry, id: "other", source: "https://github.com/example/other.git" }] }, null, 2)}\n`);
+  // The retired Nightly track: a selection that still records it loads exactly as Stable and is written back without it.
+  const stored = parse({ format: 1, modules: [{ ...entry, track: "nightly" }, other] });
+  assert.deepEqual(stored.modules, [entry, other]);
+  assert.equal(serializeSelection(stored), `${JSON.stringify({ format: 1, modules: [entry, other] }, null, 2)}\n`);
+  for (const track of ["beta", "Nightly", "weekly", "", 1, null]) assert.throws(() => parse({ format: 1, modules: [{ ...entry, track }] }), /track .* is not supported; use "stable", or leave it out$/, JSON.stringify(track));
   // Composition builds the pinned commit; pending changes ignore the track.
   assert.deepEqual(pendingChanges(parse({ format: 1, modules: [{ id: "hour-tracking", source: outreachSource, commit: "e".repeat(40), track: "nightly" }] }), installed), []);
 });
@@ -192,17 +195,16 @@ test("a selection credential without an expiry is ready, and GitHub's 401 surfac
   finally { globalThis.fetch = previous; resetCredentialObservations(); }
 });
 
-test("Upgrade offers the newest published, immutable release on the plugin's track, read without credentials", async () => {
+test("Upgrade offers the newest published, immutable stable release, read without credentials", async () => {
   await withGitHub(async (github) => {
-    assert.deepEqual(await newestTrackRelease(carpoolSource, "stable"), { track: "stable", release: { tag: "v1.0.0", kind: "stable", commit: "1".repeat(40), url: "https://github.com/example/lancerlogin-carpool/releases/tag/v1.0.0" } }, "mutable, draft and nightly releases never reach Stable");
-    assert.deepEqual((await newestTrackRelease(carpoolSource, "nightly")).release, { tag: "v1.1.0-nightly.20261025", kind: "nightly", commit: "2".repeat(40), url: "https://github.com/example/lancerlogin-carpool/releases/tag/v1.1.0-nightly.20261025" });
-    github.releases = [{ tag_name: "v1.1.0-nightly.20261025", draft: false, prerelease: true, immutable: true }];
-    assert.match((await newestTrackRelease(carpoolSource, "stable")).reason!, /No published, immutable release is on the Stable track/);
+    assert.deepEqual(await newestStableRelease(carpoolSource), { release: { tag: "v1.0.0", kind: "stable", commit: "1".repeat(40), url: "https://github.com/example/lancerlogin-carpool/releases/tag/v1.0.0" } }, "mutable, draft, beta and nightly releases are never offered");
+    assert.deepEqual(await lookupPluginRelease({ id: "carpool", source: carpoolSource }), await lookupPluginRelease({ id: "carpool", source: carpoolSource, track: "stable" }), "the track is optional and can only be Stable");
+    github.releases = [{ tag_name: "v1.1.0-nightly.20261025", draft: false, prerelease: true, immutable: true }, { tag_name: "v1.1.0-beta.1", draft: false, prerelease: true, immutable: true }];
+    assert.match((await newestStableRelease(carpoolSource)).reason!, /No published, immutable stable release was found/);
     github.releases = 404;
-    assert.match((await newestTrackRelease(carpoolSource, "nightly")).reason!, /not found, or its repository is private/);
-    assert.match((await newestTrackRelease("https://git.example.org/example/carpool.git", "stable")).reason!, /only for github.com sources/);
-    await assert.rejects(lookupPluginRelease({ id: "carpool", source: carpoolSource, track: "beta" }), { code: "invalid_request" });
-    await assert.rejects(lookupPluginRelease({ id: "carpool", source: carpoolSource }), { code: "invalid_request" });
+    assert.match((await newestStableRelease(carpoolSource)).reason!, /not found, or its repository is private/);
+    assert.match((await newestStableRelease("https://git.example.org/example/carpool.git")).reason!, /only for github.com sources/);
+    for (const track of ["nightly", "beta", "Stable", ""]) await assert.rejects(lookupPluginRelease({ id: "carpool", source: carpoolSource, track }), { code: "invalid_request", message: "Only the Stable release track is available." }, track);
     await assert.rejects(lookupPluginRelease({ id: "carpool", source: "https://token@github.com/a/b.git", track: "stable" }), { code: "invalid_request" });
     await assert.rejects(lookupPluginRelease({ id: "carpool", source: carpoolSource, track: "stable", commit: pluginCommit }), { code: "invalid_request" });
     assert.ok(github.calls.length > 0);
@@ -243,7 +245,7 @@ test("the release lookup sends a stored selection credential to api.github.com o
     for (const call of calls) assert.equal(call.authorization, null, "no stored, or an expired, credential reads anonymously");
     calls.length = 0;
     // Another host never receives a request, let alone the credential.
-    assert.match((await newestTrackRelease("https://git.example.org/example/carpool.git", "stable", selectionToken)).reason!, /only for github.com sources/);
+    assert.match((await newestStableRelease("https://git.example.org/example/carpool.git", selectionToken)).reason!, /only for github.com sources/);
     assert.equal(calls.length, 0);
   });
 });
@@ -251,7 +253,7 @@ test("the release lookup sends a stored selection credential to api.github.com o
 test("the release lookup never follows a redirect with the selection credential", async () => {
   await withReleaseStub(() => new Response(null, { status: 302, headers: { location: "https://evil.example/steal" } }), async (calls) => {
     // A real fetch with redirect: "manual" hands back the 3xx; the lookup must stop there.
-    assert.match((await newestTrackRelease(carpoolSource, "stable", selectionToken)).reason!, /could not be reached/);
+    assert.match((await newestStableRelease(carpoolSource, selectionToken)).reason!, /could not be reached/);
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.redirect, "manual");
     assert.equal(calls.some((call) => !call.url.startsWith("https://api.github.com/")), false);
@@ -270,13 +272,13 @@ test("only a rate limit is reported as a cooldown; any other 403 is a refusal", 
   ];
   for (const [status, headers, reason] of cases) {
     await withReleaseStub(() => new Response(null, { status, headers }), async (calls) => {
-      assert.match((await newestTrackRelease(carpoolSource, "stable")).reason!, reason, `${status} ${JSON.stringify(headers)}`);
+      assert.match((await newestStableRelease(carpoolSource)).reason!, reason, `${status} ${JSON.stringify(headers)}`);
       assert.equal(calls.length, 1);
     });
   }
   // With the credential, a rate limit is reported as it is, without a second, anonymous request.
   await withReleaseStub(() => new Response(null, { status: 429 }), async (calls) => {
-    assert.match((await newestTrackRelease(carpoolSource, "stable", selectionToken)).reason!, cooldown);
+    assert.match((await newestStableRelease(carpoolSource, selectionToken)).reason!, cooldown);
     assert.deepEqual(calls.map((call) => call.authorization), [`Bearer ${selectionToken}`]);
   });
 });
@@ -294,12 +296,12 @@ test("a rejected or refused selection credential falls back to an anonymous look
   });
   // A 403 refusal without a rate limit (for example an organization that blocks fine-grained tokens) also falls back.
   await withReleaseStub((path, authorization) => authorization ? new Response(null, { status: 403 }) : publicAnswer(path), async (calls) => {
-    assert.equal((await newestTrackRelease(carpoolSource, "stable", selectionToken)).release?.tag, "v1.0.0");
+    assert.equal((await newestStableRelease(carpoolSource, selectionToken)).release?.tag, "v1.0.0");
     assert.deepEqual(calls.map((call) => call.authorization), [`Bearer ${selectionToken}`, null, null]);
   });
   // Rejected credential and anonymous lookup both refused: the anonymous answer is reported, never worse than before.
   await withReleaseStub((_path, authorization) => new Response(null, { status: authorization ? 401 : 403, headers: authorization ? {} : { "x-ratelimit-remaining": "0" } }), async () => {
-    assert.match((await newestTrackRelease(carpoolSource, "stable", selectionToken)).reason!, /cooldown/);
+    assert.match((await newestStableRelease(carpoolSource, selectionToken)).reason!, /cooldown/);
   });
 });
 
@@ -309,40 +311,41 @@ const versionReleases = () => ({
   tags: { "v1.2.0-nightly.20261027": "5".repeat(40), "v1.1.0-beta.1": "4".repeat(40), "v1.0.1": "3".repeat(40), "v1.0.0": "1".repeat(40), "v0.9.0": "9".repeat(40) } as Record<string, string>,
 });
 
-test("plugin versions: the release at the pinned commit and the newest release on its track, read anonymously and cached", async () => {
+test("plugin versions: the release at the pinned commit and the newest stable release, read anonymously and cached", async () => {
   clearPluginReleaseCache();
   const github = new GitHub(); Object.assign(github, versionReleases());
   const realNow = Date.now; let now = realNow();
   Date.now = () => now;
   try {
     await withGitHub(async () => {
-      // Stable offers stable releases only.
-      assert.deepEqual(await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable"), { version: "v1.0.0", latest: { tag: "v1.0.1", kind: "stable", commit: "3".repeat(40) }, latestUnavailable: false, updateAvailable: true });
-      assert.deepEqual(await pluginVersionInfo(carpoolSource, "3".repeat(40), "stable"), { version: "v1.0.1", latest: { tag: "v1.0.1", kind: "stable", commit: "3".repeat(40) }, latestUnavailable: false, updateAvailable: false });
-      // Nightly also offers beta and nightly prereleases; the highest version wins.
-      assert.deepEqual((await pluginVersionInfo(carpoolSource, "3".repeat(40), "nightly")).latest, { tag: "v1.2.0-nightly.20261027", kind: "nightly", commit: "5".repeat(40) });
-      assert.equal((await pluginVersionInfo(carpoolSource, "4".repeat(40), "nightly")).updateAvailable, true);
+      // Only stable releases are offered: never the newer beta or nightly.
+      assert.deepEqual(await pluginVersionInfo(carpoolSource, "1".repeat(40)), { version: "v1.0.0", latest: { tag: "v1.0.1", kind: "stable", commit: "3".repeat(40) }, latestUnavailable: false, updateAvailable: true });
+      assert.deepEqual(await pluginVersionInfo(carpoolSource, "3".repeat(40)), { version: "v1.0.1", latest: { tag: "v1.0.1", kind: "stable", commit: "3".repeat(40) }, latestUnavailable: false, updateAvailable: false });
+      // A commit pinned at a beta (from npm run plugins:resolve -- --track beta) is not offered an older stable release.
+      assert.deepEqual(await pluginVersionInfo(carpoolSource, "4".repeat(40)), { version: "v1.1.0-beta.1", latest: { tag: "v1.0.1", kind: "stable", commit: "3".repeat(40) }, latestUnavailable: false, updateAvailable: false });
+      // A commit whose only tag is a nightly has no release version.
+      assert.equal((await pluginVersionInfo(carpoolSource, "5".repeat(40))).version, null);
       // An unreleased commit, and a draft release's commit, have no version and are never reported as outdated.
-      assert.deepEqual(await pluginVersionInfo(carpoolSource, "8".repeat(40), "stable"), { version: null, latest: { tag: "v1.0.1", kind: "stable", commit: "3".repeat(40) }, latestUnavailable: false, updateAvailable: false });
-      assert.equal((await pluginVersionInfo(carpoolSource, "9".repeat(40), "stable")).version, null);
+      assert.deepEqual(await pluginVersionInfo(carpoolSource, "8".repeat(40)), { version: null, latest: { tag: "v1.0.1", kind: "stable", commit: "3".repeat(40) }, latestUnavailable: false, updateAvailable: false });
+      assert.equal((await pluginVersionInfo(carpoolSource, "9".repeat(40))).version, null);
       // Cached for ten minutes per repository: one read of releases and one of tags so far.
       const reads = () => github.calls.filter((call) => /lancerlogin-carpool\/(releases|tags)/.test(call.url)).length;
       assert.equal(reads(), 2);
       github.releases = [published("v2.0.0"), ...versionReleases().releases]; github.tags = { ...versionReleases().tags, "v2.0.0": "6".repeat(40) };
-      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable")).latest?.tag, "v1.0.1");
+      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40))).latest?.tag, "v1.0.1");
       now += releaseIndexTtlMs + 1;
-      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable")).latest?.tag, "v2.0.0");
+      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40))).latest?.tag, "v2.0.0");
       assert.equal(reads(), 4);
       // A failure never throws: the latest version is unavailable, and the lookup is retried after a minute.
       now += releaseIndexTtlMs + 1; github.releases = 500;
-      assert.deepEqual(await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable"), { version: null, latest: null, latestUnavailable: true, updateAvailable: false });
+      assert.deepEqual(await pluginVersionInfo(carpoolSource, "1".repeat(40)), { version: null, latest: null, latestUnavailable: true, updateAvailable: false });
       await new Promise((resolve) => setImmediate(resolve));
       Object.assign(github, versionReleases());
-      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable")).latestUnavailable, true, "a failure is cached briefly");
+      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40))).latestUnavailable, true, "a failure is cached briefly");
       now += 61_000;
-      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable")).latestUnavailable, false);
+      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40))).latestUnavailable, false);
       // Other hosts are not looked up.
-      assert.equal((await pluginVersionInfo("https://git.example.org/example/carpool.git", "1".repeat(40), "stable")).latestUnavailable, true);
+      assert.equal((await pluginVersionInfo("https://git.example.org/example/carpool.git", "1".repeat(40))).latestUnavailable, true);
       for (const call of github.calls) { assert.equal(call.authorization, null); assert.equal(call.url.includes("git.example.org"), false); }
     }, github);
   } finally { Date.now = realNow; clearPluginReleaseCache(); }
@@ -355,27 +358,27 @@ test("Settings > Modules versions read the release index with the stored selecti
   clearPluginReleaseCache();
   try {
     await withReleaseStub((path) => indexAnswer(path), async (calls) => {
-      assert.deepEqual(await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable", environment()), { version: "v1.0.0", latest: { tag: "v1.0.0", kind: "stable", commit: "1".repeat(40) }, latestUnavailable: false, updateAvailable: false });
+      assert.deepEqual(await pluginVersionInfo(carpoolSource, "1".repeat(40), environment()), { version: "v1.0.0", latest: { tag: "v1.0.0", kind: "stable", commit: "1".repeat(40) }, latestUnavailable: false, updateAvailable: false });
       assert.equal(calls.length, 2);
       for (const call of calls) { assert.equal(new URL(call.url).origin, "https://api.github.com"); assert.equal(call.redirect, "manual"); assert.equal(call.authorization, `Bearer ${selectionToken}`); }
       clearPluginReleaseCache(); calls.length = 0;
       assert.equal(await pluginVersionAt(carpoolSource, "1".repeat(40), { ...environment(), MODULE_SELECTION_TOKEN: undefined }), "v1.0.0");
       assert.deepEqual(calls.map((call) => call.authorization), [null, null], "without a stored credential the index is read anonymously");
       calls.length = 0;
-      assert.equal((await pluginVersionInfo("https://git.example.org/example/carpool.git", "1".repeat(40), "stable", environment())).latestUnavailable, true);
+      assert.equal((await pluginVersionInfo("https://git.example.org/example/carpool.git", "1".repeat(40), environment())).latestUnavailable, true);
       assert.equal(calls.length, 0, "another host is never contacted");
     });
     // A rejected credential falls back to anonymous reads; the versions are still shown.
     clearPluginReleaseCache();
     await withReleaseStub((path, authorization) => authorization ? new Response(null, { status: 401 }) : indexAnswer(path), async (calls) => {
-      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable", environment())).latestUnavailable, false);
+      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), environment())).latestUnavailable, false);
       assert.equal(calls.filter((call) => call.authorization).length >= 1, true);
       assert.equal(calls.filter((call) => !call.authorization).length, 2, "each of releases and tags is read anonymously once");
     });
     // A redirect is never followed: the latest version is unavailable.
     clearPluginReleaseCache();
     await withReleaseStub(() => new Response(null, { status: 302, headers: { location: "https://evil.example/steal" } }), async (calls) => {
-      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), "stable", environment())).latestUnavailable, true);
+      assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40), environment())).latestUnavailable, true);
       assert.equal(calls.length, 2);
       for (const call of calls) { assert.equal(new URL(call.url).origin, "https://api.github.com"); assert.equal(call.redirect, "manual"); }
     });
@@ -438,7 +441,8 @@ test("the plugin status carries versions per installed plugin, LancerLogin's pin
     await withGitHub(async () => {
       const state = await pluginManagementState(env, { installed: plugins });
       const outreach = state.installed.find((item) => item.id === "hour-tracking")!; const carpool = state.installed.find((item) => item.id === "carpool")!;
-      assert.deepEqual({ version: outreach.version, latest: outreach.latest?.tag, updateAvailable: outreach.updateAvailable, releasePinVersion: outreach.releasePinVersion, track: outreach.track }, { version: "v0.2.0", latest: "v0.2.1", updateAvailable: true, releasePinVersion: "v0.2.0", track: "stable" });
+      assert.deepEqual({ version: outreach.version, latest: outreach.latest?.tag, updateAvailable: outreach.updateAvailable, releasePinVersion: outreach.releasePinVersion }, { version: "v0.2.0", latest: "v0.2.1", updateAvailable: true, releasePinVersion: "v0.2.0" });
+      assert.equal("track" in outreach, false, "the release track is always Stable, so it is not reported");
       assert.deepEqual({ version: carpool.version, latest: carpool.latest?.tag, updateAvailable: carpool.updateAvailable }, { version: "v1.0.0", latest: "v1.0.1", updateAvailable: true });
       assert.equal("releasePinVersion" in carpool, false, "only official plugins following LancerLogin's pin report it");
       assert.deepEqual(state.pending, [{ kind: "upgrade", id: "carpool", source: carpoolSource, commit: "3".repeat(40), installedCommit: "1".repeat(40), version: "v1.0.1", installedVersion: "v1.0.0" }]);
@@ -452,40 +456,41 @@ test("the plugin status carries versions per installed plugin, LancerLogin's pin
   } finally { clearPluginReleaseCache(); }
 });
 
-test("changing a plugin's release track is a reviewed, audited plugin change", async () => {
+test("a plugin a selection still records on the retired Nightly track is managed as Stable, and Nightly cannot be chosen", async () => {
   const env = environment();
   await withGitHub(async (github) => {
-    github.files.set("lancerlogin.modules.json", serializeSelection({ modules: [{ id: "carpool", source: carpoolSource, commit: pluginCommit }] }));
-    const withCarpool: InstalledPlugins = { ...installed, carpool: { source: carpoolSource, commit: pluginCommit, selected: true } };
+    const other = { id: "other", source: "https://github.com/example/other.git", commit: "3".repeat(40) };
+    github.files.set("lancerlogin.modules.json", `${JSON.stringify({ format: 1, modules: [{ id: "carpool", source: carpoolSource, commit: pluginCommit, track: "nightly" }, { ...other, track: "nightly" }] }, null, 2)}\n`);
+    const withCarpool: InstalledPlugins = { ...installed, carpool: { source: carpoolSource, commit: pluginCommit, selected: true }, other: { source: other.source, commit: other.commit, selected: true } };
     const current = () => blob(github.files.get("lancerlogin.modules.json")!);
-    const toNightly = { action: "upgrade", id: "carpool", source: carpoolSource, commit: pluginCommit, track: "nightly" };
-    const review = await reviewPluginChange(env, toNightly, withCarpool);
-    assert.equal(review.track, "nightly"); assert.equal(review.previousTrack, "stable");
-    await assert.rejects(reviewPluginChange(env, { ...toNightly, track: "weekly" }, withCarpool), { code: "invalid_request" });
+    // The stored selection loads, with nothing pending and no track reported.
+    const state = await pluginManagementState(env, { installed: withCarpool });
+    assert.equal(state.error, null);
+    assert.deepEqual(state.selection?.modules.map((entry) => ({ ...entry })), [{ id: "carpool", source: carpoolSource, commit: pluginCommit, phase: null }, { ...other, phase: null }]);
+    assert.deepEqual(state.pending, []);
+    // Choosing Nightly, or any value but Stable, is refused like any unknown value.
+    const upgrade = { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit };
+    for (const track of ["nightly", "Nightly", "beta", "weekly", "", null]) {
+      await assert.rejects(reviewPluginChange(env, { ...upgrade, track }, withCarpool), { code: "invalid_request", message: "Only the Stable release track is available." }, String(track));
+      await assert.rejects(commitPluginChange(env, fresh, { ...upgrade, track, selectionSha: current(), trustConfirmed: true }, withCarpool), { code: "invalid_request" }, String(track));
+      await assert.rejects(reviewPluginChange(env, { action: "add", source: "https://github.com/example/third.git", commit: nextCommit, track }, withCarpool), { code: "invalid_request" }, String(track));
+    }
     await assert.rejects(reviewPluginChange(env, { action: "remove", id: "carpool", track: "stable" }, withCarpool), { code: "invalid_request" });
-    await assert.rejects(reviewPluginChange(env, { ...toNightly, track: "stable" }, withCarpool), { code: "unchanged" });
+    assert.equal(github.calls.filter((call) => call.method === "PUT").length, 0, "nothing was written");
+    // Its commit is already pinned, so pinning it again, with or without naming Stable, changes nothing.
+    await assert.rejects(reviewPluginChange(env, { ...upgrade, commit: pluginCommit }, withCarpool), { code: "unchanged" });
+    await assert.rejects(reviewPluginChange(env, { ...upgrade, commit: pluginCommit, track: "stable" }, withCarpool), { code: "unchanged" });
+    // An update reviews and commits as on Stable. The selection is written back without the retired field.
+    const review = await reviewPluginChange(env, { ...upgrade, track: "stable" }, withCarpool);
     assert.equal(review.trustRequired, false, "the source is the one the selection records");
-    await assert.rejects(commitPluginChange(env, fresh, { ...toNightly, selectionSha: current(), trustConfirmed: false }, withCarpool), { code: "invalid_request" });
-    github.files.set("lancerlogin.plugin-sources.json", JSON.stringify({ format: 1, allowedSources: ["github.com/trusted"] }));
-    await assert.rejects(commitPluginChange(env, fresh, { ...toNightly, selectionSha: current(), trustConfirmed: true }, withCarpool), { code: "source_not_allowed" });
-    github.files.delete("lancerlogin.plugin-sources.json");
-    // A same-source change needs neither the trust acknowledgement nor a recent sign-in.
-    const result = await commitPluginChange(env, signedInEarlier, { ...toNightly, selectionSha: current() }, withCarpool);
-    assert.equal(result.committed.track, "nightly");
-    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "carpool", source: carpoolSource, commit: pluginCommit, track: "nightly" }]);
+    assert.equal("track" in review, false);
+    const result = await commitPluginChange(env, signedInEarlier, { ...upgrade, selectionSha: current() }, withCarpool);
+    assert.equal("track" in result.committed, false);
+    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "carpool", source: carpoolSource, commit: nextCommit }, other]);
     const put = github.calls.filter((call) => call.method === "PUT").at(-1)!;
-    assert.match(JSON.parse(put.body!).message, /^Set plugin carpool release track to nightly\n\nRequested in LancerLogin Settings > Modules by Admin user admin\./);
+    assert.match(JSON.parse(put.body!).message, /^Pin plugin carpool at dddddddddddd\n\nRequested in LancerLogin Settings > Modules by Admin user admin\./);
     const audit = JSON.parse(String(env.DB.sqlite.prepare("SELECT metadata_json AS metadata FROM audit_log WHERE action = 'module_selection.changed' ORDER BY created_at DESC LIMIT 1").get()?.metadata));
-    assert.equal(audit.track, "nightly"); assert.equal(audit.previousTrack, "stable"); assert.equal(audit.commit, pluginCommit);
-    // An upgrade that names no track keeps the plugin's track; returning to Stable removes the field.
-    await commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha: current(), trustConfirmed: true }, withCarpool);
-    assert.equal(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules[0].track, "nightly");
-    assert.match(JSON.parse(github.calls.filter((call) => call.method === "PUT").at(-1)!.body!).message, /^Pin plugin carpool at dddddddddddd on the nightly track/);
-    await commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, track: "stable", selectionSha: current(), trustConfirmed: true }, withCarpool);
-    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "carpool", source: carpoolSource, commit: nextCommit }]);
-    // An official module that the selection does not pin can move to Nightly; the selection then pins it.
-    await commitPluginChange(env, fresh, { action: "upgrade", id: "hour-tracking", source: outreachSource, commit: "e".repeat(40), track: "nightly", selectionSha: current(), trustConfirmed: true }, withCarpool);
-    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules.at(-1), { id: "hour-tracking", source: outreachSource, commit: "e".repeat(40), track: "nightly" });
+    assert.equal(audit.commit, nextCommit); assert.equal("track" in audit, false); assert.equal("previousTrack" in audit, false);
   });
 });
 
@@ -608,7 +613,7 @@ test("the Worker refuses to commit a commit whose metadata is incompatible, with
   });
 });
 
-test("an incompatible module can still be kept, moved between tracks at its commit, replaced and removed", async () => {
+test("an incompatible module can still be kept, pinned at the commit this build runs, replaced and removed", async () => {
   const env = environment();
   await withGitHub(async (github) => {
     const base = github.pluginPackage as { lancerlogin: Record<string, unknown> };
@@ -618,11 +623,10 @@ test("an incompatible module can still be kept, moved between tracks at its comm
     select();
     // LancerLogin was updated past the range the installed commit declares.
     github.pluginPackage = { ...base, lancerlogin: { ...base.lancerlogin, core: ">=2.0.0-beta.1 <2.0.0-beta.5" } };
-    const trackOnly = { action: "upgrade", id: "carpool", source: carpoolSource, commit: pluginCommit, track: "nightly" };
-    assert.equal((await reviewPluginChange(env, trackOnly, withCarpool)).metadata?.code, "module_core_unsupported");
-    // Its commit is already pinned, so a release track change is not a new selection.
-    await commitPluginChange(env, fresh, { ...trackOnly, selectionSha: current(), trustConfirmed: true }, withCarpool);
-    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "carpool", source: carpoolSource, commit: pluginCommit, track: "nightly" }]);
+    const move = { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit };
+    assert.equal((await reviewPluginChange(env, move, withCarpool)).metadata?.code, "module_core_unsupported");
+    // Keeping it needs no change: its commit is already pinned.
+    await assert.rejects(reviewPluginChange(env, { ...move, commit: pluginCommit }, withCarpool), { code: "unchanged" });
     // Moving it to another incompatible commit is refused; nothing is written.
     const text = github.files.get("lancerlogin.modules.json");
     await assert.rejects(commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha: current(), trustConfirmed: true }, withCarpool), { status: 409, code: "module_core_unsupported" });
@@ -640,8 +644,8 @@ test("an incompatible module can still be kept, moved between tracks at its comm
     // An official module that the selection does not pin can be pinned at the commit it runs, not at another one.
     const official: InstalledPlugins = { "hour-tracking": { source: carpoolSource, commit: "e".repeat(40), official: true } };
     await assert.rejects(commitPluginChange(env, fresh, { action: "upgrade", id: "hour-tracking", source: carpoolSource, commit: nextCommit, selectionSha: current(), trustConfirmed: true }, official), { code: "module_id_mismatch" });
-    await commitPluginChange(env, fresh, { action: "upgrade", id: "hour-tracking", source: carpoolSource, commit: "e".repeat(40), track: "nightly", selectionSha: current(), trustConfirmed: true }, official);
-    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "hour-tracking", source: carpoolSource, commit: "e".repeat(40), track: "nightly" }]);
+    await commitPluginChange(env, fresh, { action: "upgrade", id: "hour-tracking", source: carpoolSource, commit: "e".repeat(40), selectionSha: current(), trustConfirmed: true }, official);
+    assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "hour-tracking", source: carpoolSource, commit: "e".repeat(40) }]);
     // A compatible commit replaces an incompatible one.
     select(); github.pluginPackage = base;
     await commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha: current(), trustConfirmed: true }, withCarpool);
@@ -700,7 +704,7 @@ test("a change commits optimistically, is audited, expires prepared updates and 
     assert.equal(result.committed.selectionSha, blob(text));
     const audit = env.DB.sqlite.prepare("SELECT actor_user_id AS actor, metadata_json AS metadata FROM audit_log WHERE action = 'module_selection.changed'").all() as Array<{ actor: string; metadata: string }>;
     assert.equal(audit.length, 1); assert.equal(audit[0]!.actor, "admin");
-    assert.deepEqual(JSON.parse(audit[0]!.metadata), { action: "add", moduleId: "carpool", source: carpoolSource, commit: pluginCommit, previousCommit: null, track: "stable", previousTrack: null, selectionSha: blob(text), repositoryCommit: "f".repeat(40) });
+    assert.deepEqual(JSON.parse(audit[0]!.metadata), { action: "add", moduleId: "carpool", source: carpoolSource, commit: pluginCommit, previousCommit: null, selectionSha: blob(text), repositoryCommit: "f".repeat(40) });
     assert.equal(env.DB.sqlite.prepare("SELECT state, error_code AS code FROM web_update_requests").get()?.code, "module_selection_changed");
     // Reviewing against a stale blob, or a concurrent repository edit, is refused without writing.
     await assert.rejects(commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha: "0".repeat(40), trustConfirmed: true }, installed), { code: "selection_changed" });
@@ -773,10 +777,12 @@ test("routes require an active Admin and the exact dashboard Origin, need no re-
     assert.deepEqual(view.installed.map((item: { id: string }) => item.id), []);
     assert.equal((await call("/admin/plugins/review", admin, add, "https://evil.example")).status, 403);
     assert.equal((await call("/admin/plugins/review", operator, add)).status, 403);
-    assert.equal((await call("/admin/plugins/release", admin, { id: "carpool", source: carpoolSource, track: "nightly" }, "https://evil.example")).status, 403);
-    assert.equal((await call("/admin/plugins/release", operator, { id: "carpool", source: carpoolSource, track: "nightly" })).status, 403);
-    const lookup = await call("/admin/plugins/release", admin, { id: "carpool", source: carpoolSource, track: "nightly" });
-    assert.equal(lookup.status, 200); assert.equal((await lookup.json()).release.tag, "v1.1.0-nightly.20261025");
+    assert.equal((await call("/admin/plugins/release", admin, { id: "carpool", source: carpoolSource }, "https://evil.example")).status, 403);
+    assert.equal((await call("/admin/plugins/release", operator, { id: "carpool", source: carpoolSource })).status, 403);
+    const lookup = await call("/admin/plugins/release", admin, { id: "carpool", source: carpoolSource });
+    assert.equal(lookup.status, 200); assert.equal((await lookup.json()).release.tag, "v1.0.0", "the newest stable release, never a nightly");
+    const nightly = await call("/admin/plugins/release", admin, { id: "carpool", source: carpoolSource, track: "nightly" });
+    assert.equal(nightly.status, 400); assert.equal((await nightly.json()).code, "invalid_request");
     // Adding by repository URL looks up the release before the module ID is known.
     const byUrl = await call("/admin/plugins/release", admin, { source: carpoolSource, track: "stable" });
     assert.equal(byUrl.status, 200); assert.equal((await byUrl.json()).release.tag, "v1.0.0");
@@ -987,11 +993,11 @@ test("only the change an Admin just reviewed can be committed", async () => {
     assert.equal((await reviewPluginChange(env, add, installed)).reviewToken, undefined, "only a signed-in Admin's review is confirmable");
     const refused = (input: Record<string, unknown>, principal = fresh) => assert.rejects(commitReviewedChange(env, principal, input, installed), { status: 409, code: "review_required", message: /^Review the change again before confirming it\./ });
 
-    // A hand-made request cannot reuse the review for another commit, source, module, track or action, or as another Admin.
+    // A hand-made request cannot reuse the review for another commit, source, module or action, or as another Admin.
     await refused({ ...reviewed, commit: nextCommit, reviewToken: review.reviewToken });
     await refused({ ...reviewed, source: "https://github.com/example/other.git", reviewToken: review.reviewToken });
     await refused({ ...reviewed, id: "rideshare", reviewToken: review.reviewToken });
-    await refused({ ...reviewed, track: "nightly", reviewToken: review.reviewToken });
+    await assert.rejects(commitReviewedChange(env, fresh, { ...reviewed, track: "nightly", reviewToken: review.reviewToken }, installed), { status: 400, code: "invalid_request" });
     await refused({ ...reviewed, action: "upgrade", reviewToken: review.reviewToken });
     await refused({ ...reviewed, reviewToken: review.reviewToken }, { ...fresh, userId: "other-admin" });
     // Nor against a selection other than the one reviewed, with a made-up or altered value, or after the review expired.

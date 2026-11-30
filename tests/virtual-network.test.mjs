@@ -53,7 +53,11 @@ test("the cloud link refuses the scan deliveries it is told to, passes everythin
   const reached = [];
   const upstream = createServer((request, response) => {
     let body = ""; request.on("data", (chunk) => { body += chunk; });
-    request.on("end", () => { reached.push(`${request.method} ${request.url} ${body}`); response.writeHead(request.url === "/kiosk/attendance" ? 201 : 200, { "content-type": "application/json" }); response.end("{\"ok\":true}"); });
+    request.on("end", () => {
+      reached.push(`${request.method} ${request.url} ${body}`);
+      // A scan for member 1013 is accepted as the Worker accepts one, so the link can add a module's notice to it.
+      if (body.includes('"1013"')) { response.writeHead(202, { "content-type": "application/json" }); response.end(JSON.stringify({ accepted: true, eventId: JSON.parse(body).eventId })); return; }
+      response.writeHead(request.url === "/kiosk/attendance" ? 201 : 200, { "content-type": "application/json" }); response.end("{\"ok\":true}"); });
   });
   await new Promise((resolveListen) => upstream.listen(0, "127.0.0.1", resolveListen));
   let online = true;
@@ -78,8 +82,22 @@ test("the cloud link refuses the scan deliveries it is told to, passes everythin
     "POST /kiosk/attendance {\"eventId\":\"event-2\",\"discordCode\":\"246813\"}", "GET /setup/status ",
   ]);
   // The list names a code scan without keeping the code.
-  assert.deepEqual(link.scans, [{ scan: "1012", status: 404, forwarded: false }, { scan: "1012", status: 201, forwarded: true }, { scan: "code", status: 201, forwarded: true }]);
+  assert.deepEqual(link.scans, [{ scan: "1012", moduleChecks: false, status: 404, forwarded: false }, { scan: "1012", moduleChecks: false, status: 201, forwarded: true }, { scan: "code", moduleChecks: false, status: 201, forwarded: true }]);
   assert.equal(link.refuseScans, 0);
+
+  // Standing in for a module's kiosk hooks: a notice added to the Worker's accepted answer, a live check-out refused as
+  // the Worker refuses one without reaching it, and a block on a scan without moduleChecks passed on as a warning.
+  link.scans.length = 0; reached.length = 0;
+  link.moduleAnswers = [{ kind: "notice", title: "Your chore today: Classroom", lines: ["Area: Classroom"] }, { kind: "block", title: "Finish your chore first", lines: ["Classroom"], memberName: "Test Student M" }, { kind: "block", title: "Finish your chore first", lines: ["Classroom"] }];
+  const noticed = await send("/kiosk/attendance", { eventId: "event-3", memberId: "1013", moduleChecks: true });
+  assert.deepEqual([noticed.status, await noticed.json()], [202, { accepted: true, eventId: "event-3", notices: [{ moduleId: "virtual-test-module", title: "Your chore today: Classroom", lines: ["Area: Classroom"] }] }]);
+  const blocked = await send("/kiosk/attendance", { eventId: "event-4", memberId: "1013", moduleChecks: true });
+  assert.deepEqual([blocked.status, await blocked.json()], [409, { error: "Finish your chore first", code: "module_check_out_refused", reason: "module_refused", moduleId: "virtual-test-module", title: "Finish your chore first", lines: ["Classroom"], member: { displayName: "Test Student M" } }]);
+  const queued = await send("/kiosk/attendance", { eventId: "event-5", memberId: "1013" });
+  assert.deepEqual([queued.status, (await queued.json()).notices], [202, [{ moduleId: "virtual-test-module", title: "Finish your chore first", lines: ["Classroom"] }]]);
+  assert.equal(reached.length, 2, "the refused check-out never reached the Worker");
+  assert.deepEqual(link.scans, [{ scan: "1013", moduleChecks: true, status: 202, forwarded: true }, { scan: "1013", moduleChecks: true, status: 409, forwarded: false }, { scan: "1013", moduleChecks: false, status: 202, forwarded: true }]);
+  assert.deepEqual(link.moduleAnswers, []);
 
   // Offline, the link drops the connection as before, scan or not.
   online = false;

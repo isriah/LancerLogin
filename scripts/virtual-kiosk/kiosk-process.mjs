@@ -6,7 +6,7 @@ import { createNetworkManager } from "../../apps/kiosk/src/network-manager.mjs";
 import { createR503 } from "../../apps/kiosk/src/r503.mjs";
 import { createSerialExchange } from "../../apps/kiosk/src/serial-transport.mjs";
 import { prepareVerifiedKioskUpdate } from "../../apps/kiosk/src/update-command.mjs";
-import { createVirtualNmcli, rebootExitCode, updateExitCode } from "./fakes.mjs";
+import { createVirtualNmcli, rebootExitCode, updateExitCode, virtualTiming } from "./fakes.mjs";
 import { createVirtualR503 } from "./virtual-r503.mjs";
 
 const bootId = process.env.LANCERLOGIN_VIRTUAL_BOOT_ID;
@@ -51,6 +51,9 @@ configureKioskPlatform({
     // On a Pi the update service installs the release and restarts the kiosk; a virtual kiosk keeps this checkout.
     process.exit(updateExitCode);
   },
+  // Short poll, check-in, repeat-scan and retry timing, so a configuration change, a command, a lost connection or a
+  // refused scan plays out in seconds instead of minutes. LANCERLOGIN_VIRTUAL_TIMERS=production keeps the Pi's timing.
+  ...(process.env.LANCERLOGIN_VIRTUAL_TIMERS === "production" ? {} : { timing: virtualTiming }),
 });
 
 await import("../../apps/kiosk/src/service.mjs");

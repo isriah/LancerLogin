@@ -57,11 +57,9 @@ async function cachedMember(page: Page, memberId: string) {
   }, memberId);
 }
 
+// Through adminApi, which carries the run's Admin session.
 async function putAsAdmin(request: APIRequestContext, path: string, data: object) {
-  const { apiUrl } = await status(request);
-  const response = await request.put(`${apiUrl}${path}`, { headers: { origin: "http://localhost:" + (Number(new URL(apiUrl).port) + 1) }, data });
-  expect(response.ok(), await response.text()).toBe(true);
-  return response.json();
+  return (await adminApi(request)).put(path, data);
 }
 
 test("a web kiosk with Require PIN sets up a PIN with an Operator's approval, refuses wrong PINs, locks and unlocks, and checks a PIN offline", async ({ page, context, request }) => {
@@ -331,7 +329,10 @@ test("a web kiosk resends a wrong-PIN report whose answer was lost under the sam
   await goOnline();
   await expect.poll(() => reachedServer().length, { timeout: 90_000 }).toBeGreaterThanOrEqual(2);
   expect(reachedServer()[1]).toEqual({ reportId: first.reportId, failures: first.failures, fate: "answered", recorded: firstCount });
-  // The tries made since go in a new report, at the kiosk's next check-in.
+  // The tries made since go in a new report, at the kiosk's next check-in. A web kiosk also checks in as soon as its
+  // network comes back, so drop and restore the network once instead of waiting up to a minute for its timer.
+  await goOffline();
+  await goOnline();
   await expect.poll(async () => (await keptPinFailures(page)).length, { timeout: 90_000 }).toBe(0);
   const later = reachedServer().slice(2);
   expect(later.length).toBeGreaterThanOrEqual(1);

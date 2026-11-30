@@ -116,7 +116,7 @@ export const registeredPlatformSchedulerJobs = Object.freeze([...registeredCoreS
 const selfLimitingJobs: ReadonlySet<string> = new Set([...registeredCoreSchedulerJobs.map((job) => job.id), ...Object.keys(attendanceRuntime.jobs)]);
 const pluginJobStartCost: PassCost = Object.freeze({ d1: 12, external: 3 });
 /** The jobs a module's own writes poke: a plugin route that queues work gets its jobs run within seconds. */
-const moduleSchedulerJobIds = (moduleId: string) => (bundledModuleRegistry.modules.find((module) => module.id === moduleId)?.jobs ?? []).map((job) => job.id);
+export const moduleSchedulerJobIds = (moduleId: string) => (bundledModuleRegistry.modules.find((module) => module.id === moduleId)?.jobs ?? []).map((job) => job.id);
 
 type SchedulerStateRow = { pausedUntil: string | null; pausedAt: string | null; pausedBy: string | null; jobsJson: string | null; updatedAt: string | null };
 const schedulerStateSql = "SELECT paused_until AS pausedUntil, paused_at AS pausedAt, paused_by AS pausedBy, jobs_json AS jobsJson, updated_at AS updatedAt FROM platform_scheduler_state WHERE installation_id = 'primary'";

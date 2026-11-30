@@ -102,7 +102,9 @@ test("selection files accept only exact, pinned https entries", () => {
   const parse = (value: unknown, allowFileSources = false) => parseModuleSelection(JSON.stringify(value), { allowFileSources });
   assert.deepEqual(parse({ format: 1, modules: [entry] }), [entry]);
   assert.deepEqual(parse({ format: 1, modules: [] }), []);
-  assert.deepEqual(parse({ format: 1, modules: [{ ...entry, track: "nightly" }] }), [{ ...entry, track: "nightly" }], "the dashboard's release track is accepted and does not change the pin");
+  assert.deepEqual(parse({ format: 1, modules: [{ ...entry, track: "stable" }] }), [entry], "an explicit stable track is the default");
+  // The retired Nightly release track: an installation whose selection still records it composes exactly as on Stable.
+  assert.deepEqual(parse({ format: 1, modules: [{ ...entry, track: "nightly" }] }), [entry], "a stored nightly track is read as stable and does not change the pin");
   const cases: [unknown, RegExp][] = [
     [{ format: 2, modules: [] }, /format must be 1/],
     [{ format: 1, modules: [], extra: true }, /unknown keys: extra/],
@@ -124,6 +126,7 @@ test("selection files accept only exact, pinned https entries", () => {
     [{ format: 1, modules: [{ ...entry, source: "file:///tmp/plugin" }] }, /must use https/],
     [{ format: 1, modules: [{ ...entry, id: "Example" }] }, /invalid module ID/],
     [{ format: 1, modules: [{ ...entry, track: "weekly" }] }, /track "weekly" is not supported/],
+    [{ format: 1, modules: [{ ...entry, track: "beta" }] }, /track "beta" is not supported; use "stable", or leave it out/],
   ];
   for (const [value, pattern] of cases) assert.throws(() => parse(value), rejects(pattern), JSON.stringify(value));
   assert.throws(() => parseModuleSelection("{"), rejects(/not valid JSON/));
@@ -265,6 +268,19 @@ test("development dependencies are importable only from files composition does n
   await assert.rejects(compose(t, [{ id: "example", source: repository.source, commit: repository.commit }], { output, installCommand: async () => { installed = true; return { stdout: "", stderr: "" }; } }), rejects(/src\/items\.ts imports "react": react is only a devDependency/));
   assert.equal(installed, false);
   assert.equal(generated(output, "manifests"), undefined);
+});
+
+test("kiosk scan hooks pass inspection; any other hook name is refused", async (t) => {
+  const plugin = join(temporary(t, "inspect-kiosk"), "example");
+  cpSync(fixture, plugin, { recursive: true });
+  const api = join(plugin, "src/api.ts");
+  const source = readFileSync(api, "utf8");
+  const withHooks = (hooks: string) => writeFileSync(api, source.replace("  cleanup: { steps:", `  kiosk: { ${hooks} },\n  cleanup: { steps:`));
+  const inspect = () => inspectPlugin({ pluginRoot: plugin, entries: { manifest: join(plugin, "src/manifest.ts"), api }, env: process.env });
+  withHooks("checkIn: async () => undefined, checkOut: async () => ({ outcome: \"allow\" as const })");
+  assert.deepEqual((await inspect()).api.kiosk, ["checkIn", "checkOut"]);
+  withHooks("checkIn: async () => undefined, checkAgain: async () => undefined");
+  await assert.rejects(inspect(), /kiosk may hold checkIn and checkOut only/);
 });
 
 test("collisions with first-party or other plugins are refused through the Core registry", async (t) => {

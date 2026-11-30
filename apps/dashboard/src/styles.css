@@ -2010,7 +2010,6 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .app .module-source-details > summary:hover { color: var(--ui-text); background: var(--ui-surface-subtle); }
 .app .module-source-details > summary:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
 .module-source-details-body { display: grid; gap: var(--space-1); padding-inline-start: var(--space-2); }
-.module-setting-choice .plugin-track-badge { grid-column: 1 / -1; }
 .module-pending-badge { color: var(--ui-warning); }
 /* A module whose last migration attempt was refused or failed: shown in its row until a later attempt succeeds. */
 .module-update-failure { display: grid; gap: var(--space-1); margin: 0 0 var(--space-3); border-color: var(--ui-warning); color: var(--ui-text); }
@@ -2037,8 +2036,6 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .plugin-trust { margin: 0; }
 .module-row[data-version-status="update"] .plugin-version-status { color: var(--ui-warning); font-weight: 700; }
 .module-row[data-version-status="current"] .plugin-version-status { color: var(--ui-success); }
-.plugin-track-badge { justify-self: start; display: inline-flex; align-items: center; padding: 0 var(--space-2); border: 1px solid var(--ui-warning); border-radius: var(--radius-pill); color: var(--ui-warning); background: var(--ui-warning-surface); font-size: var(--text-caption); font-weight: 700; }
-.plugin-nightly-warning { margin: 0; }
 .plugin-release-lookup { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .plugin-release-lookup .field-help { flex: 1 1 16rem; margin: 0; overflow-wrap: anywhere; }
 /* The update card stays mounted while hidden, so a committed change can start it; a change installing in this tab reads as progress, not as pending. */

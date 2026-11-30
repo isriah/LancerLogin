@@ -39,7 +39,7 @@ test("a Pi kiosk that reports a release from before member PINs is refused Requi
   const { apiUrl, dashboardUrl } = await status(request);
   expect(dashboardUrl).toBeTruthy();
   // Signing in through the browser context's own requests signs the dashboard in too.
-  const api = await adminApi(context.request);
+  const api = await adminApi(context.request, { signIn: true });
   const record = async () => (await api.get("/admin/kiosks")).kiosks.find((item: { id: string }) => item.id === kioskId);
   expect(await record()).toMatchObject({ releaseVersion: oldRelease, requirePin: false });
 

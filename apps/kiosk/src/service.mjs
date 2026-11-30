@@ -3,12 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createInstallationActivities, createUnpairingStore } from "./unpairing-store.mjs";
-import { cloudRecheckMs, createCloudRecheck, workerReachable } from "./cloud-recheck.mjs";
+import { createCloudRecheck, workerReachable } from "./cloud-recheck.mjs";
 import { completeKioskCommand, createDeliveryBackoff, kioskApiRequest, KioskApiError, fetchKioskCommand, fetchKioskConfiguration, fetchKioskEnrollment, fetchKioskRoster, pairInstallation, sendAttendance, sendHeartbeat, sendKioskEnrollmentProgress, sendLocalEnrollment, sendScanReviews } from "./cloud-client.mjs";
 import { createEnrollmentReports } from "./enrollment-reports.mjs";
 import { createDashboardEnrollment } from "./dashboard-enrollment.mjs";
 import { dashboardEnrollmentApp } from "./dashboard-enrollment-ui.mjs";
-import { createKioskPollClient, createKioskPollScheduler, pollIntervals } from "./kiosk-poll.mjs";
+import { createKioskPollClient, createKioskPollScheduler } from "./kiosk-poll.mjs";
 import { createFileQueue } from "./file-queue.mjs";
 import { createAttendanceClock } from "./attendance-clock.mjs";
 import { createScanReviewSync } from "./scan-review-sync.mjs";
@@ -40,8 +40,9 @@ import { eraseUnlinkedTemplates } from "./reader-cleanup.mjs";
 import { createFingerprintResetClient } from "./fingerprint-reset-client.mjs";
 import { createFingerprintReset } from "./fingerprint-reset.mjs";
 import { kioskState, kioskStates } from "./kiosk-states.mjs";
-import { kioskDisplayForQueuedScan, kioskDisplayForRefusal } from "./kiosk-presentation.mjs";
+import { attendanceNoticeFrom, kioskDisplayForQueuedScan, kioskDisplayForRefusal, refusalOverrides } from "./kiosk-presentation.mjs";
 import { createIdentityScanner } from "./scanner.mjs";
+import { createLiveScans } from "./live-scans.mjs";
 import { createNetworkPinStore } from "./network-pin.mjs";
 import { createHostAllowlist, createSetupCode, isLoopbackAddress } from "./local-access.mjs";
 import { networkApp, networkStyles } from "./network-ui.mjs";
@@ -76,6 +77,8 @@ const pinFailuresPath = process.env.LANCERLOGIN_PIN_FAILURES ?? join(dirname(ros
 const queue = createFileQueue(process.env.LANCERLOGIN_QUEUE ?? "/var/lib/lancerlogin/attendance-queue.json");
 // Maintenance-screen enrollments waiting to be reported to the Worker, in their own queue beside the attendance queue.
 const enrollmentReportsPath = process.env.LANCERLOGIN_ENROLLMENT_REPORTS ?? join(dirname(process.env.LANCERLOGIN_QUEUE ?? "/var/lib/lancerlogin/attendance-queue.json"), "local-enrollment-reports.json");
+// Poll, check-in, repeat-scan and retry timing: production on a Pi, shortened on the virtual Pi (kiosk-platform.mjs).
+const { pollIntervals, cloudRecheckMs } = kioskPlatform.timing;
 const attendanceClock = createAttendanceClock(`${process.env.LANCERLOGIN_QUEUE ?? "/var/lib/lancerlogin/attendance-queue.json"}.clock.json`, kioskPlatform.clock);
 const mappings = createMappingStore(process.env.LANCERLOGIN_MAPPINGS ?? "/var/lib/lancerlogin/slot-mappings.json");
 const credentials = createCredentialStore(credentialPath); const rosterCache = createRosterCache(rosterPath); const identityInput = createIdentityInput(); const pinFailures = createPinFailureStore(pinFailuresPath);
@@ -170,15 +173,20 @@ async function saveKioskName(config, name) {
 async function loadBranding() { try { branding = { ...branding, ...JSON.parse(await readFile(brandingPath, "utf8")) }; } catch { /* Defaults remain available before the first cloud sync. */ } }
 async function saveBranding(value) { const safe = { organizationName: String(value?.organizationName || "LancerLogin").slice(0, 100), subtitle: String(value?.subtitle || "").slice(0, 140), logoData: typeof value?.logoData === "string" ? value.logoData : "", primaryColor: /^#[0-9a-f]{6}$/i.test(value?.primaryColor) ? value.primaryColor : fallbackPrimaryColor, secondaryColor: /^#[0-9a-f]{6}$/i.test(value?.secondaryColor) ? value.secondaryColor : fallbackSecondaryColor, logoBackdrop: ["auto", "light", "dark", "none"].includes(value?.logoBackdrop) ? value.logoBackdrop : "auto" }; const temporary = `${brandingPath}.${process.pid}.tmp`; await writeFile(temporary, `${JSON.stringify(safe)}\n`, { mode: 0o600, flag: "wx" }); await rename(temporary, brandingPath); await chmod(brandingPath, 0o600); branding = safe; }
 let attendanceFlush;
-const deliveryBackoff = createDeliveryBackoff();
-function flushAttendance(config) {
+const deliveryBackoff = createDeliveryBackoff(kioskPlatform.timing.deliveryBackoff);
+// Scans the screen is still waiting for. Only these are sent with moduleChecks, and a module's refusal is settled only
+// when the scanner takes it for its screen; otherwise the scan is sent again without moduleChecks (live-scans.mjs).
+const liveScans = createLiveScans();
+const sendQueuedAttendance = (config, event) => liveScans.send(event, payload => sendAttendance(config, payload, { fetchImpl: boundedCloudFetch }));
+function flushAttendance(config, options) {
+  liveScans.watch(options);
   if (!attendanceFlush) attendanceFlush = (async () => {
     const acknowledgements = []; let unreachable = false;
     // Scans stay durably queued during the backoff; only replay is deferred.
     if (deliveryBackoff.blocked()) return { delivered: [], acknowledgements, deferred: true };
     const delivered = await queue.flush(async (event) => {
       let result;
-      try { result = await sendAttendance(config, event, { fetchImpl: boundedCloudFetch }); }
+      try { result = await sendQueuedAttendance(config, event); }
       // No answer, a timeout or a server error means the server is unreachable. A refusal the kiosk does not know
       // (error.transient) is an answer: the scan stays queued, but the connection works.
       catch (error) { deliveryBackoff.failed(error); if (!error?.transient) unreachable = true; throw error; }
@@ -434,7 +442,7 @@ async function showDisplay(id, overrides = {}) { if (displayTimer) clearTimeout(
 // A refused scan: the reason when the Worker gave one the kiosk knows (kioskDisplayForRefusal), otherwise the generic screen.
 async function showRejectedScan(result) {
   const notice = kioskDisplayForRefusal(result.refusal);
-  if (notice) await showDisplay(notice.id, { message: notice.message, detail: notice.detail });
+  if (notice) await showDisplay(notice.id, refusalOverrides(notice));
   else await showDisplay("rejected", { detail: result.error || "Ask an operator for help." });
 }
 async function setFeedback(id) { const definition = kioskStates[id]; if (authenticationMethod === "fingerprint" && sensor && definition?.led) await useSensor(() => sensor.led(definition.led)); }
@@ -475,7 +483,7 @@ async function recordPinAttendance(memberId, pin, generation) {
     // Wrong tries made offline reach the server before this PIN is checked, so they count first.
     try { await sendPinFailures(config); } catch (error) { if (!(error instanceof KioskApiError)) reachable = false; }
     if (reachable) {
-      try { result = await sendAttendance(config, { ...event, pin }, { fetchImpl: boundedCloudFetch }); markCloud(true); }
+      try { result = await sendAttendance(config, { ...event, pin, moduleChecks: true }, { fetchImpl: boundedCloudFetch }); markCloud(true); }
       catch { markCloud(false); }
     } else markCloud(false);
     if (result) return onlinePinOutcome(member, result);
@@ -488,9 +496,9 @@ async function onlinePinOutcome(member, result) {
     return refusal({ pin_incorrect: 403, pin_locked: 423, pin_not_set: 409, pin_throttled: 429 }[result.code] ?? 400, result.code, result.error || "Wrong PIN.", { ...(Number.isInteger(result.attemptsLeft) ? { attemptsLeft: result.attemptsLeft } : {}), ...(result.lockedUntil ? { lockedUntil: result.lockedUntil } : {}) });
   }
   await pinFailures.recordSuccess(member.memberId).catch(() => undefined);
-  if (result.rejected) { await showRejectedScan(result); return { status: 200, body: { recorded: false, rejected: true } }; }
+  if (result.rejected || result.moduleRefused) { await showRejectedScan(result); return { status: 200, body: { recorded: false, rejected: true } }; }
   if (result.rescan) { await showDisplay("rescan", { message: "Try again", detail: "Enter your member ID again in a moment." }); return { status: 200, body: { recorded: false, rescan: true } }; }
-  const shown = { name: result.member?.displayName || memberName(member), meetingTitle: result.meeting?.title };
+  const shown = { name: result.member?.displayName || memberName(member), meetingTitle: result.meeting?.title, ...attendanceNoticeFrom(result) };
   await showDisplay(result.duplicate ? "duplicate" : result.action === "check_out" ? "goodbye" : "welcome", shown);
   return { status: 200, body: { recorded: true } };
 }
@@ -533,7 +541,7 @@ async function recordCodeAttendance(code, generation) {
     return refusal(503, "scans_waiting", "Earlier scans are still waiting to sync, so your code was not used.");
   }
   let result;
-  try { result = await sendAttendance(config, { ...event, discordCode: code }, { fetchImpl: boundedCloudFetch }); }
+  try { result = await sendAttendance(config, { ...event, discordCode: code, moduleChecks: true }, { fetchImpl: boundedCloudFetch }); }
   catch (error) {
     // An answer the kiosk does not know (not a code refusal, not a scan rejection): the server is there, the scan is not recorded.
     if (error?.transient && error.status < 500) { markCloud(true); await showDisplay("rejected", { message: "Couldn't check your code", detail: "Try again in a moment. If the code stops working, run /code again.", durationMs: 3500 }); return { status: 200, body: { recorded: false, rejected: true } }; }
@@ -553,10 +561,10 @@ async function recordCodeAttendance(code, generation) {
     if (result.code === "invalid_code") return refusal(400, "invalid_code", "A Discord code is 6 digits.");
     return refusal(403, "code_invalid", "That code is wrong or has expired. Run /code in Discord for a new one.", wait);
   }
-  if (result.rejected) { await showRejectedScan(result); return { status: 200, body: { recorded: false, rejected: true } }; }
+  if (result.rejected || result.moduleRefused) { await showRejectedScan(result); return { status: 200, body: { recorded: false, rejected: true } }; }
   // The member scanned on another kiosk moments apart. The code may be spent, so they ask for a new one.
   if (result.rescan) { await showDisplay("rescan", { message: "Try again", detail: "Run /code again and enter the new code in a moment." }); return { status: 200, body: { recorded: false, rescan: true } }; }
-  await showDisplay(result.duplicate ? "duplicate" : result.action === "check_out" ? "goodbye" : "welcome", { name: result.member?.displayName || undefined, meetingTitle: result.meeting?.title });
+  await showDisplay(result.duplicate ? "duplicate" : result.action === "check_out" ? "goodbye" : "welcome", { name: result.member?.displayName || undefined, meetingTitle: result.meeting?.title, ...attendanceNoticeFrom(result) });
   return { status: 200, body: { recorded: true } };
 }
 // R503 answers for a poor image: the reader works, so the member is asked to place the finger again instead of
@@ -586,7 +594,7 @@ async function captureIdentity() {
   if (!memberId) return { status: "unknown", detail: "This fingerprint is not linked to an active roster member" };
   return { status: "identified", memberId, identityKey: `fingerprint:${observation.slot}`, ...(Number.isInteger(observation.score) ? { matchScore: observation.score } : {}) };
 }
-const scanner = createIdentityScanner({ captureIdentity, captureTime: () => attendanceClock.capture(), now: () => performance.now(), captureAllowed: () => !shuttingDown && attendanceClock.isVerified() && !operatorPresence.status().captureSuspended && !fingerRemovalRequired, setFeedback, queue, loadPairing, flushAttendance, weakReading, onDisplay: showDisplay, onInput: (online) => { readerObserved = true; state.readerOnline = online; if (online && display.id === "reader_offline") { display = readyDisplay(); void setFeedback(display.id).catch(() => undefined); } }, onCloud: online => markCloud(online) });
+const scanner = createIdentityScanner({ captureIdentity, debounceMs: kioskPlatform.timing.scanDebounceMs, captureTime: () => attendanceClock.capture(), now: () => performance.now(), captureAllowed: () => !shuttingDown && attendanceClock.isVerified() && !operatorPresence.status().captureSuspended && !fingerRemovalRequired, setFeedback, queue, loadPairing, flushAttendance, weakReading, onDisplay: showDisplay, onInput: (online) => { readerObserved = true; state.readerOnline = online; if (online && display.id === "reader_offline") { display = readyDisplay(); void setFeedback(display.id).catch(() => undefined); } }, onCloud: online => markCloud(online) });
 const operatorPresence = createOperatorPresence({ restored: await presenceRestart.take(presenceBinding(await loadPairing().catch(() => undefined))), onSuspend: () => { attendanceInputGeneration++; identityInput.clear(); requireFingerRemoval(); void scanner.suspend("operator"); } });
 const dashboardEnrollment = createDashboardEnrollment({
   loadPairing,

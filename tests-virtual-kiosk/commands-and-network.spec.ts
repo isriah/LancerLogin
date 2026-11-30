@@ -97,7 +97,7 @@ test("the kiosk joins Wi-Fi from its settings, refuses a wrong password, and los
   await panelPost(request, "/api/kiosks/0/network", { network: { connection: "none", ssid: null } });
   try {
     expect((await kiosk(request)).linkOnline).toBe(false);
-    // The kiosk notices on its next contact with the Worker, at most about a minute later.
+    // The kiosk notices on its next contact with the Worker: seconds on the virtual kiosk, about a minute with production timers.
     await expect.poll(async () => (await kiosk(request)).cloudOnline, { timeout: 120_000 }).toBe(false);
   } finally {
     await panelPost(request, "/api/kiosks/0/network", { network: { connection: "ethernet", ssid: null } });

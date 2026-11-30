@@ -168,6 +168,40 @@ export type ModuleRosterReferences = {
   readonly columns: readonly { readonly table: string; readonly column: string }[];
 };
 
+/**
+ * One kiosk scan, as a module's kiosk hook sees it (SDK 1.13.0). `db` is the module's scoped database, as jobs get it.
+ * `localDate` is the meeting's day in the installation's time zone.
+ */
+export type KioskScanContext = {
+  readonly db: D1Database;
+  readonly installationId: string;
+  readonly memberId: string;
+  readonly meeting: { readonly id: string; readonly title: string; readonly startsAt: string; readonly endsAt: string; readonly required: boolean };
+  readonly occurredAt: string;
+  readonly localDate: string;
+  readonly timeZone: string;
+};
+/** Plain text for the kiosk screen, never HTML: a title of at most 60 characters and at most 2 lines of at most 80. Core cuts anything longer. */
+export type KioskScanNotice = { readonly title: string; readonly lines: readonly string[] };
+/** What a module decides about a kiosk check-out: record it, record it with a notice on Goodbye, or refuse it with the notice. */
+export type KioskCheckOutDecision =
+  | { readonly outcome: "allow" }
+  | { readonly outcome: "warn"; readonly notice: KioskScanNotice }
+  | { readonly outcome: "block"; readonly notice: KioskScanNotice };
+/**
+ * Hooks Core calls on kiosk scans only (SDK 1.13.0), for a module that is enabled and set up. Each call has 1500 ms, all
+ * modules together 3000 ms. A throw, a timeout or a malformed answer counts as no notice or `allow`.
+ */
+export type ModuleKioskHooks = {
+  /** After a kiosk check-in is recorded. Return lines to show on the Welcome screen, or undefined. */
+  readonly checkIn?: (context: KioskScanContext) => Promise<KioskScanNotice | undefined>;
+  /**
+   * Before a kiosk check-out is recorded. A `block` refuses the check-out only for a live scan from a kiosk that can show
+   * the refusal; a queued, late or older kiosk's scan is recorded and the block counts as `warn`.
+   */
+  readonly checkOut?: (context: KioskScanContext) => Promise<KioskCheckOutDecision>;
+};
+
 export type ApiModuleContribution<Environment> = {
   readonly moduleId: string;
   /** Handlers keyed by each declared API route path. */
@@ -196,6 +230,8 @@ export type ApiModuleContribution<Environment> = {
   readonly freshEnable?: (db: D1Database, context: ModuleLifecycleContext) => readonly D1Statement[];
   /** External modules only: portable backup handling. Required when the manifest declares portable tables. First-party backup handling stays in Core. */
   readonly backup?: ModuleBackupAdapter;
+  /** Hooks on kiosk check-ins and check-outs (SDK 1.13.0). The manifest declares nothing for them. */
+  readonly kiosk?: ModuleKioskHooks;
 };
 
 type Registry = { readonly modules: readonly ModuleDefinition[] };
@@ -255,6 +291,8 @@ export function createApiModuleSet<Environment>(registry: Registry, contribution
     if (external.has(module.id) && (contribution.coreRoutes || contribution.installationSeed)) throw new Error(`External module ${module.id} cannot use Core routes or installation seeds`);
     if (!contribution.cleanup.steps.length || contribution.cleanup.steps.some((step) => step.kind !== "assignments" && !safeName.test(step.table))) throw new Error(`Module ${module.id} cleanup steps are invalid`);
     validateBackupAdapter(module, contribution.backup, external.has(module.id));
+    const kiosk = contribution.kiosk as Record<string, unknown> | undefined;
+    if (kiosk !== undefined && (!kiosk || typeof kiosk !== "object" || Object.keys(kiosk).some((key) => key !== "checkIn" && key !== "checkOut") || Object.values(kiosk).some((hook) => hook !== undefined && typeof hook !== "function"))) throw new Error(`Module ${module.id} kiosk hooks are invalid`);
     byId.set(module.id, contribution);
   }
   for (const module of registry.modules) if (!byId.has(module.id)) throw new Error(`Module ${module.id} implementation is missing`);

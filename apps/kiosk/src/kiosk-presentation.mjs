@@ -37,6 +37,13 @@ export function kioskDisplayForAttendance(result) {
 }
 
 const refusalText = (value, limit) => typeof value === "string" && value.trim() ? value.trim().slice(0, limit) : undefined;
+// A module's text (module SDK 1.13.0): plain text, a title of at most 60 characters and at most 2 lines of 80. The Worker
+// already cuts it; the kiosk cuts it again, and the screen shows it as text, never markup. Both cut by character (code
+// point), so text the Worker passed is never cut again here, and an emoji is never cut in half.
+const moduleText = (value, limit) => typeof value === "string" ? Array.from(value.replace(/\s+/g, " ").trim()).slice(0, limit).join("") || undefined : undefined;
+const moduleLines = lines => Array.isArray(lines) ? lines.map(line => moduleText(line, 80)).filter(Boolean).slice(0, 2) : [];
+/** How long Welcome and Goodbye stay up with a module's notice, and a module's refusal. */
+export const moduleNoticeDurationMs = 5000;
 
 /**
  * The Worker's reason for refusing a scan that has nothing wrong with it, read from its refusal body: `reason` with the
@@ -50,6 +57,11 @@ export function scanRefusalFrom(body) {
     case "too_early": case "meeting_ended": return meetingTitle && time ? { reason: body.reason, meetingTitle, time } : undefined;
     case "no_meeting_today": case "already_done": return { reason: body.reason };
     case "not_started_yet": return date ? { reason: body.reason, date } : undefined;
+    // A module refused a check-out (module SDK 1.13.0): its title and lines, and the member's name when the Worker sent it.
+    case "module_refused": {
+      const title = moduleText(body.title, 60) ?? moduleText(body.error, 60), name = refusalText(body.member?.displayName, 120);
+      return title ? { reason: body.reason, title, lines: moduleLines(body.lines), ...(typeof body.moduleId === "string" ? { moduleId: body.moduleId.slice(0, 100) } : {}), ...(name ? { name } : {}) } : undefined;
+    }
     default: return undefined;
   }
 }
@@ -62,8 +74,29 @@ export function kioskDisplayForRefusal(refusal) {
     case "no_meeting_today": return kioskState("scan_notice", { message: "No meeting today", detail: "Nothing to scan in for right now" });
     case "already_done": return kioskState("scan_notice", { message: "Already done", detail: "You've already checked in and out of this meeting" });
     case "not_started_yet": return kioskState("scan_notice", { message: "Not started yet", detail: `Your attendance begins on ${refusal.date}` });
+    // Amber, not red: the scan worked and the member stays checked in. Each line on its own row.
+    case "module_refused": return kioskState("scan_notice", { message: refusal.title, detail: refusal.lines.length ? refusal.lines.join("\n") : "Your check-out was not recorded", ...(refusal.name ? { name: refusal.name } : {}), moduleNotice: true, durationMs: moduleNoticeDurationMs });
     default: return undefined;
   }
+}
+
+/** What a refusal screen shows besides its state: what the scanner and the service pass on to the display. */
+export function refusalOverrides(notice) {
+  return { message: notice.message, detail: notice.detail, ...(notice.name ? { name: notice.name } : {}), ...(notice.moduleNotice ? { moduleNotice: true, durationMs: notice.durationMs } : {}) };
+}
+
+/**
+ * The first module notice on an accepted scan (module SDK 1.13.0), for Welcome or Goodbye: its title and lines in the
+ * notice box, about five seconds on screen. A check-out notice is a reminder, in the notice amber. Nothing for a response
+ * without notices, as older Workers send.
+ */
+export function attendanceNoticeFrom(result) {
+  if (result?.duplicate || !Array.isArray(result?.notices)) return {};
+  for (const notice of result.notices) {
+    const title = moduleText(notice?.title, 60);
+    if (title) return { noticeTitle: title, noticeLines: moduleLines(notice.lines), ...(result.action === "check_out" ? { noticeTone: "warn" } : {}), durationMs: moduleNoticeDurationMs };
+  }
+  return {};
 }
 
 // Pending events are the only local direction history. Replay/removal resets that

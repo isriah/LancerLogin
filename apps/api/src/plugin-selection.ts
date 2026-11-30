@@ -12,7 +12,7 @@
 import { WebUpdateError, absentSelectionSha, startedUpdate, type WebUpdateEnv } from "./web-updates.ts";
 import { bundledModuleRegistry, firstPartyModules } from "../../../packages/shared/src/module-platform.ts";
 import { supportedModuleContractVersions } from "../../../packages/shared/src/module-contract.ts";
-import { allowlistFileName, entryTrack, parseAllowlist, sourceAllowed, type AllowedSource, type Allowlist, declaredModuleIds, multipleModulesMessage, parseModuleSource, parseSelectionFile, satisfiesCoreRange, selectionFileName, selectionTracks, serializeSelection, SelectionError, moduleIdPattern, commitPattern, type SelectionDocument, type SelectionEntry, type SelectionTrack } from "../../../packages/shared/src/module-selection.ts";
+import { allowlistFileName, parseAllowlist, sourceAllowed, type AllowedSource, type Allowlist, declaredModuleIds, multipleModulesMessage, parseModuleSource, parseSelectionFile, satisfiesCoreRange, selectionFileName, selectionTracks, serializeSelection, SelectionError, moduleIdPattern, commitPattern, type SelectionDocument, type SelectionEntry } from "../../../packages/shared/src/module-selection.ts";
 import { compareReleaseVersions, newestPluginRelease, parseReleaseVersion, pluginReleaseKind } from "../../../packages/shared/src/release-policy.mjs";
 import officialModulePins from "../../../scripts/official-modules.json" with { type: "json" };
 import { externalModuleSources } from "./generated/external-module-data.ts";
@@ -205,12 +205,12 @@ export async function pluginManagementState(env: PluginSelectionEnv, options: Pl
   const releasePin = (id: string) => (officialModulePins as { modules?: Array<{ id: string; source: string; commit: string }> }).modules?.find((entry) => entry.id === id);
   // Versions are looked up concurrently and cached; a failed lookup only marks the latest version unavailable.
   const plugins = await Promise.all(Object.entries(installed).map(async ([id, value]) => {
-    const entry = chosen.get(id); const track = entryTrack(entry);
-    const info = await pluginVersionInfo(value.source, value.commit, track, env);
+    const entry = chosen.get(id);
+    const info = await pluginVersionInfo(value.source, value.commit, env);
     // An official plugin that this installation does not pin follows LancerLogin's pin for the release.
     const pin = value.official && !value.selected && !entry ? releasePin(id) : undefined;
     const releasePinVersion = pin ? pin.commit === value.commit ? info.version : await pluginVersionAt(pin.source, pin.commit, env) : undefined;
-    return { id, source: value.source, commit: value.commit, official: Boolean(value.official), selected: Boolean(value.selected), phase: phase(id), track, ...info, ...(pin ? { releasePinVersion } : {}) };
+    return { id, source: value.source, commit: value.commit, official: Boolean(value.official), selected: Boolean(value.selected), phase: phase(id), ...info, ...(pin ? { releasePinVersion } : {}) };
   }));
   const pending = selection ? await Promise.all(pendingChanges(selection.document, installed).map(async (change) => {
     const source = change.source ?? installed[change.id]?.source;
@@ -221,7 +221,7 @@ export async function pluginManagementState(env: PluginSelectionEnv, options: Pl
     releaseVersion: env.RELEASE_VERSION ?? "development",
     repository: configured ? env.UPDATE_REPOSITORY : null,
     credential,
-    selection: selection ? { sha: selection.sha, present: selection.present, officialModules: selection.document.officialModules !== false, modules: selection.document.modules.map((entry) => ({ id: entry.id, source: entry.source, commit: entry.commit, track: entryTrack(entry), phase: phase(entry.id) })) } : null,
+    selection: selection ? { sha: selection.sha, present: selection.present, officialModules: selection.document.officialModules !== false, modules: selection.document.modules.map((entry) => ({ id: entry.id, source: entry.source, commit: entry.commit, phase: phase(entry.id) })) } : null,
     installed: plugins,
     pending,
     allowlist: allowlist.state === "configured" ? { state: "configured", sources: allowlist.sources.map((entry) => entry.owner ? `${entry.host}/${entry.owner}` : entry.host) } : { state: allowlist.state },
@@ -242,11 +242,13 @@ export function freshUntil(principal: Principal, sessionTtlMs = 8 * 60 * 60_000)
 }
 
 export type ChangeAction = "add" | "upgrade" | "remove";
-/** track: the release track to record. Omitted on an upgrade, the plugin keeps its current track; omitted on an add, stable. */
-type ChangeInput = { action: ChangeAction; id: string; source?: string; commit?: string; track?: SelectionTrack };
-function readTrack(value: unknown): SelectionTrack | undefined {
-  if (value !== undefined && !selectionTracks.includes(value as SelectionTrack)) fail(400, "invalid_request", "Choose the Stable or Nightly release track.");
-  return value as SelectionTrack | undefined;
+type ChangeInput = { action: ChangeAction; id: string; source?: string; commit?: string };
+/**
+ * A request may still name a release track, but Stable is the only one; "nightly" and any other value are refused. The
+ * track is never recorded: a plugin's entry always follows Stable.
+ */
+function refuseUnknownTrack(value: unknown): void {
+  if (value !== undefined && !(selectionTracks as readonly unknown[]).includes(value)) fail(400, "invalid_request", "Only the Stable release track is available.");
 }
 function readChangeInput(input: Record<string, unknown>, extra: readonly string[]): ChangeInput {
   if (Object.keys(input).some((key) => !["action", "id", "source", "commit", "track", ...extra].includes(key))) fail(400, "invalid_request", "Only the change action, module ID, source, commit and release track are accepted.");
@@ -258,8 +260,8 @@ function readChangeInput(input: Record<string, unknown>, extra: readonly string[
     return { action, id: input.id };
   }
   if (typeof input.commit !== "string" || !commitPattern.test(input.commit)) fail(400, "invalid_request", "Enter the full 40-character lowercase commit SHA. Branches, tags and shortened SHAs are not accepted.");
-  const track = readTrack(input.track);
-  try { return { action, id: input.id, source: parseModuleSource(input.source, input.id).href, commit: input.commit, ...(track ? { track } : {}) }; }
+  refuseUnknownTrack(input.track);
+  try { return { action, id: input.id, source: parseModuleSource(input.source, input.id).href, commit: input.commit }; }
   catch (error) { if (error instanceof SelectionError) fail(400, "invalid_request", error.message); throw error; }
 }
 
@@ -272,12 +274,11 @@ function proposedSelection(current: SelectionDocument, change: ChangeInput, inst
   if (change.action === "add") {
     if (previous) fail(409, "already_selected", `${change.id} is already selected. Upgrade it instead.`);
     if (installed[change.id]) fail(409, "already_installed", `${change.id} is already installed. Upgrade it instead.`);
-    modules = [...current.modules, { id: change.id, source: change.source!, commit: change.commit!, ...(change.track === "nightly" ? { track: "nightly" as const } : {}) }];
+    modules = [...current.modules, { id: change.id, source: change.source!, commit: change.commit! }];
   } else if (change.action === "upgrade") {
     if (!previous && !installed[change.id]) fail(409, "not_selected", `${change.id} is not installed or selected. Add it instead.`);
-    const track = change.track ?? entryTrack(previous);
-    if (previous?.commit === change.commit && previous?.source === change.source && entryTrack(previous) === track) fail(409, "unchanged", `${change.id} is already pinned to that commit on that release track.`);
-    const entry = { id: change.id, source: change.source!, commit: change.commit!, ...(track === "nightly" ? { track: "nightly" as const } : {}) };
+    if (previous?.commit === change.commit && previous?.source === change.source) fail(409, "unchanged", `${change.id} is already pinned to that commit.`);
+    const entry = { id: change.id, source: change.source!, commit: change.commit! };
     modules = previous ? current.modules.map((item) => item.id === change.id ? entry : item) : [...current.modules, entry];
   } else {
     if (!previous) fail(409, "not_selected", official ? `${change.id} is included with LancerLogin. Opt out of official modules in the private repository to remove it.` : `${change.id} is not in the module selection.`);
@@ -397,7 +398,7 @@ const reviewTokenPattern = /^(\d{13})\.([A-Za-z0-9_-]{43})$/;
 
 /**
  * The value that ties a commit to its review. It is an HMAC, keyed by the Worker's session secret, over the reviewing
- * Admin, the exact change (action, module, source, commit and release track as the review read them), the selection blob
+ * Admin, the exact change (action, module, source and commit as the review read them), the selection blob
  * it was reviewed against and an expiry. Review returns it and commit recomputes it from its own request, so nothing is
  * stored: a commit whose values differ from a review this Worker answered for this Admin within the last half hour has
  * no valid token. The value proves only that; it grants nothing by itself, and every other commit check still runs.
@@ -406,7 +407,7 @@ export async function pluginReviewToken(env: PluginSelectionEnv, userId: string,
   if (!env.SESSION_KEY) fail(503, "not_configured", "Authentication is not configured.");
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", encoder.encode(env.SESSION_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const reviewed = JSON.stringify(["lancerlogin:plugin-review:v1", userId, change.action, change.id, change.source ?? null, change.commit ?? null, change.track ?? null, selectionSha, expiresAt]);
+  const reviewed = JSON.stringify(["lancerlogin:plugin-review:v2", userId, change.action, change.id, change.source ?? null, change.commit ?? null, selectionSha, expiresAt]);
   const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(reviewed)));
   return `${expiresAt}.${btoa(String.fromCharCode(...signature)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
 }
@@ -463,6 +464,8 @@ function trustRequired(change: ChangeInput, previous: SelectionEntry | undefined
  */
 export async function reviewPluginChange(env: PluginSelectionEnv, input: Record<string, unknown>, installed: InstalledPlugins = externalModuleSources, reviewer?: { readonly userId: string }) {
   const db = env.DB ?? fail(503, "not_configured", "D1 is not linked.");
+  // Refused before anything is read, so a request for the retired Nightly track never reaches GitHub.
+  refuseUnknownTrack(input.track);
   // Adding a module needs only its repository: without an ID, the review reads the one package.json declares.
   const derived = input.action === "add" && input.id === undefined ? await declaredModule(env, input) : undefined;
   const change = readChangeInput(derived ? { ...input, id: derived.moduleId } : input, []);
@@ -480,7 +483,6 @@ export async function reviewPluginChange(env: PluginSelectionEnv, input: Record<
     trustRequired: trustRequired(change, previous, installed),
     source: change.source ?? previous?.source ?? installed[change.id]?.source ?? null, commit: change.commit ?? null,
     previousCommit: previous?.commit ?? installed[change.id]?.commit ?? null, official: installed[change.id]?.official === true,
-    track: change.action === "remove" ? null : change.track ?? (change.action === "upgrade" ? entryTrack(previous) : "stable"), previousTrack: previous || installed[change.id] ? entryTrack(previous) : null,
     selectionSha: selection.sha, ...(reviewer ? { reviewToken: await pluginReviewToken(env, reviewer.userId, change, selection.sha) } : {}), metadata: metadata ?? null, declaredNote: undeclaredNote, trustStatement,
     allowlist: allowlist.state === "configured" ? "allowed" : allowlist.state,
   };
@@ -510,7 +512,7 @@ export async function commitPluginChange(env: PluginSelectionEnv, principal: Pri
     const metadata = await readPluginMetadata(change.source!, change.commit!, change.id, env.RELEASE_VERSION, lookupToken(env));
     refuseMultipleModules(metadata);
     // Only a change that newly pins a commit is refused for incompatibility. Keeping the commit the selection already
-    // pins, or pinning the commit this build already runs (a release track change), stays possible, so an Admin can
+    // pins, or pinning the commit this build already runs, stays possible, so an Admin can
     // still manage a module that a later LancerLogin no longer supports. Removal never reads the metadata.
     const running = installed[change.id];
     const alreadyPinned = previous?.source === change.source && previous?.commit === change.commit || running?.source === change.source && running?.commit === change.commit;
@@ -518,11 +520,8 @@ export async function commitPluginChange(env: PluginSelectionEnv, principal: Pri
     await refuseSkippedUpgrade(db, change.id, metadata);
   }
   const short = (sha?: string) => sha ? sha.slice(0, 12) : "";
-  const track = change.action === "remove" ? null : entryTrack(document.modules.find((entry) => entry.id === change.id));
-  const previousTrack = previous || installed[change.id] ? entryTrack(previous) : null;
-  const onTrack = track === "nightly" ? " on the nightly track" : "";
-  const subject = change.action === "add" ? `Add plugin ${change.id} at ${short(change.commit)}${onTrack}`
-    : change.action === "upgrade" ? previous?.commit === change.commit && previous?.source === change.source ? `Set plugin ${change.id} release track to ${track}` : `Pin plugin ${change.id} at ${short(change.commit)}${onTrack}`
+  const subject = change.action === "add" ? `Add plugin ${change.id} at ${short(change.commit)}`
+    : change.action === "upgrade" ? `Pin plugin ${change.id} at ${short(change.commit)}`
     : `Remove plugin ${change.id}`;
   const body = { message: `${subject}\n\nRequested in LancerLogin Settings > Modules by Admin user ${principal.userId}.`, content: encodeBase64Text(serializeSelection(document)), branch: selectionBranch, ...(selection.present ? { sha: selection.sha } : {}) };
   const response = await privateGitHub(env, `/repos/${repository(env)}/contents/${selectionFileName}`, { method: "PUT", body: JSON.stringify(body) });
@@ -531,35 +530,34 @@ export async function commitPluginChange(env: PluginSelectionEnv, principal: Pri
   const result = response.ok ? await response.json().catch(() => undefined) as { content?: { sha?: string }; commit?: { sha?: string } } | undefined : undefined;
   if (!result?.content?.sha || !result.commit?.sha) fail(503, "commit_unconfirmed", "GitHub did not confirm the commit. Reload to see the current selection before trying again.");
   const now = new Date().toISOString(); const auditId = crypto.randomUUID();
-  const metadata = { action: change.action, moduleId: change.id, source: change.source ?? previous?.source ?? null, commit: change.commit ?? null, previousCommit: previous?.commit ?? null, track, previousTrack, selectionSha: result.content.sha, repositoryCommit: result.commit.sha };
+  const metadata = { action: change.action, moduleId: change.id, source: change.source ?? previous?.source ?? null, commit: change.commit ?? null, previousCommit: previous?.commit ?? null, selectionSha: result.content.sha, repositoryCommit: result.commit.sha };
   const statements = [
     db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', ?, 'module_selection.changed', 'module_plugin', ?, ?, ?)").bind(auditId, principal.userId, change.id, JSON.stringify(metadata), now),
     // A prepared update pinned the previous selection; it must be prepared again.
     db.prepare("UPDATE web_update_requests SET state = 'expired', error_code = 'module_selection_changed', updated_at = ? WHERE installation_id = 'primary' AND state = 'prepared'").bind(now),
   ];
   if (db.batch) await db.batch(statements); else for (const statement of statements) await statement.run();
-  return { committed: { action: change.action, id: change.id, commit: change.commit ?? null, track, selectionSha: result.content.sha, repositoryCommit: result.commit.sha } };
+  return { committed: { action: change.action, id: change.id, commit: change.commit ?? null, selectionSha: result.content.sha, repositoryCommit: result.commit.sha } };
 }
 
-export type PluginRelease = { tag: string; kind: "stable" | "beta" | "nightly"; commit: string; url: string | null };
+export type PluginRelease = { tag: string; kind: "stable" | "beta"; commit: string; url: string | null };
 /**
- * The newest published, immutable release on a plugin's release track, resolved to its full commit SHA, for the Upgrade
- * dialog to offer. Stable offers stable releases only; Nightly (testing only) also offers beta and nightly prereleases,
- * exactly as `npm run plugins:resolve` does. Other hosts and private repositories report a reason instead, and the Admin
- * enters the reviewed commit. Nothing is committed: the chosen commit goes through review (and, for an addition or a new
+ * The newest published, immutable stable release of a plugin, resolved to its full commit SHA, for the Upgrade dialog to
+ * offer, exactly as `npm run plugins:resolve -- --track stable` chooses it. Prereleases are never offered here. Other
+ * hosts and private repositories report a reason instead, and the Admin enters the reviewed commit. Nothing is committed: the chosen commit goes through review (and, for an addition or a new
  * source, the trust acknowledgement) like any change.
  *
  * Releases are public, so `token` (from lookupToken) only raises GitHub's rate limit; see publicGitHub for the fixed
  * origin, refused redirects and the anonymous fallback. Only 429, or 403 with no remaining quota or a Retry-After, is
  * reported as a cooldown.
  */
-export async function newestTrackRelease(source: string, track: SelectionTrack, token?: string): Promise<{ track: SelectionTrack; release: PluginRelease | null; reason?: string }> {
+export async function newestStableRelease(source: string, token?: string): Promise<{ release: PluginRelease | null; reason?: string }> {
   const url = new URL(source);
-  if (url.hostname !== "github.com") return { track, release: null, reason: "Releases can be looked up only for github.com sources. Enter the commit you reviewed." };
+  if (url.hostname !== "github.com") return { release: null, reason: "Releases can be looked up only for github.com sources. Enter the commit you reviewed." };
   const [, owner, name] = url.pathname.replace(/\.git$/, "").split("/");
   const github = publicGitHub(token);
   const get = (path: string) => github(`/repos/${owner}/${name}${path}`);
-  const unavailable = (response: Response | undefined) => ({ track, release: null, reason:
+  const unavailable = (response: Response | undefined) => ({ release: null, reason:
     response?.status === 404 ? "The module's releases were not found, or its repository is private. Enter the commit you reviewed."
     : response && githubCooldown(response) ? "GitHub requires a cooldown before releases can be looked up. Try again later, or enter the commit you reviewed."
     : response?.status === 403 ? "GitHub refused the release lookup. Enter the commit you reviewed."
@@ -574,15 +572,15 @@ export async function newestTrackRelease(source: string, track: SelectionTrack, 
     releases.push(...batch);
     if (batch.length < 100) break;
   }
-  const release = newestPluginRelease<{ tag_name?: unknown; html_url?: unknown }>(releases, track);
-  if (!release || typeof release.tag_name !== "string") return { track, release: null, reason: `No published, immutable release is on the ${track === "nightly" ? "Nightly" : "Stable"} track.` };
+  const release = newestPluginRelease<{ tag_name?: unknown; html_url?: unknown }>(releases, "stable");
+  if (!release || typeof release.tag_name !== "string") return { release: null, reason: "No published, immutable stable release was found." };
   const tag = release.tag_name;
   const response = await get(`/commits/${encodeURIComponent(tag)}`);
   if (!response?.ok) return unavailable(response);
   const commit = (await response.json().catch(() => undefined) as { sha?: unknown } | undefined)?.sha;
   if (typeof commit !== "string" || !commitPattern.test(commit)) return unavailable(undefined);
   const page = typeof release.html_url === "string" && release.html_url.startsWith(`https://github.com/${owner}/${name}/releases/`) ? release.html_url : null;
-  return { track, release: { tag, kind: pluginReleaseKind(tag)!, commit, url: page } };
+  return { release: { tag, kind: pluginReleaseKind(tag)!, commit, url: page } };
 }
 /** A plugin repository's published releases and the commit each tag points to, read from api.github.com (see publicGitHub). */
 type ReleaseIndex = { releases: Array<{ tag_name?: unknown; draft?: unknown; prerelease?: unknown; immutable?: unknown }>; tags: Map<string, string> };
@@ -636,22 +634,22 @@ function cachedReleaseIndex(source: string, token: string | undefined): Promise<
 function releaseVersionAt(index: ReleaseIndex, commit: string | undefined): string | null {
   if (!commit) return null;
   const tags = index.releases.filter((release) => release.draft === false && typeof release.tag_name === "string" && pluginReleaseKind(release.tag_name) && index.tags.get(release.tag_name) === commit).map((release) => release.tag_name as string);
-  return tags.sort((a, b) => compareReleaseVersions(b, a, { nightly: true }) ?? 0)[0] ?? null;
+  return tags.sort((a, b) => compareReleaseVersions(b, a) ?? 0)[0] ?? null;
 }
-export type PluginVersionInfo = { version: string | null; latest: { tag: string; kind: "stable" | "beta" | "nightly"; commit: string | null } | null; latestUnavailable: boolean; updateAvailable: boolean };
+export type PluginVersionInfo = { version: string | null; latest: { tag: string; kind: "stable" | "beta"; commit: string | null } | null; latestUnavailable: boolean; updateAvailable: boolean };
 /**
- * Current and latest versions of one plugin for Settings > Modules. The latest release on a track is chosen exactly as the
- * Upgrade dialog chooses it (newestPluginRelease). Any failure, another host or a private repository reports
+ * Current and latest versions of one plugin for Settings > Modules. The latest is the newest stable release, chosen exactly
+ * as the Upgrade dialog chooses it (newestPluginRelease). Any failure, another host or a private repository reports
  * latestUnavailable instead of failing the status.
  */
-export async function pluginVersionInfo(source: string, commit: string, track: SelectionTrack, env?: PluginSelectionEnv): Promise<PluginVersionInfo> {
+export async function pluginVersionInfo(source: string, commit: string, env?: PluginSelectionEnv): Promise<PluginVersionInfo> {
   const index = await cachedReleaseIndex(source, lookupToken(env));
   if (!index) return { version: null, latest: null, latestUnavailable: true, updateAvailable: false };
   const version = releaseVersionAt(index, commit);
-  const newest = newestPluginRelease(index.releases, track);
+  const newest = newestPluginRelease(index.releases, "stable");
   const latest = newest && typeof newest.tag_name === "string" ? { tag: newest.tag_name, kind: pluginReleaseKind(newest.tag_name)!, commit: index.tags.get(newest.tag_name) ?? null } : null;
   // Only a known release can be compared; an unreleased commit is not reported as outdated.
-  const updateAvailable = Boolean(latest && version && latest.commit !== commit && compareReleaseVersions(latest.tag, version, { nightly: true }) === 1);
+  const updateAvailable = Boolean(latest && version && latest.commit !== commit && compareReleaseVersions(latest.tag, version) === 1);
   return { version, latest, latestUnavailable: false, updateAvailable };
 }
 /** The release tag at a commit of a plugin repository, or null when unknown or unavailable. */
@@ -662,19 +660,19 @@ export async function pluginVersionAt(source: string | undefined, commit: string
 }
 
 /**
- * Admin lookup for the Upgrade dialog: { id, source, track }. Read-only. The stored selection credential, when usable, only
- * raises GitHub's rate limit for these public reads; see newestTrackRelease.
+ * Admin lookup for the Upgrade dialog: { id, source }, and optionally track, which can only be "stable". Read-only. The
+ * stored selection credential, when usable, only raises GitHub's rate limit for these public reads; see newestStableRelease.
  */
 export async function lookupPluginRelease(input: Record<string, unknown>, env?: PluginSelectionEnv) {
   if (Object.keys(input).some((key) => !["id", "source", "track"].includes(key))) fail(400, "invalid_request", "Only the module ID, source and release track are accepted.");
   // Adding a module looks up its release from the repository URL alone, before the module ID is known.
   if (input.id !== undefined && (typeof input.id !== "string" || !moduleIdPattern.test(input.id) || input.id.length > 64)) fail(400, "invalid_request", "Enter a module ID of lowercase letters, digits and single hyphens.");
-  const track = readTrack(input.track) ?? fail(400, "invalid_request", "Choose the Stable or Nightly release track.");
+  refuseUnknownTrack(input.track);
   let source: string;
   if (input.id === undefined) source = readNewSource(input.source);
   else try { source = parseModuleSource(input.source, input.id as string).href; }
   catch (error) { if (error instanceof SelectionError) fail(400, "invalid_request", error.message); throw error; }
-  return newestTrackRelease(source, track, lookupToken(env));
+  return newestStableRelease(source, lookupToken(env));
 }
 
 export type RequiredMigration = { id: string; label: string; plugin: { source: string; commit: string } | null };

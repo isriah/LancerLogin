@@ -133,7 +133,7 @@ test("Verify keeps its required jobs and runs only documentation checks for a do
 // The private workflow that runs the virtual kiosk scenarios on pull requests that touch kiosk-facing code
 // (.github/workflows/virtual-kiosk-pr.yml). It is excluded from public exports, so this checks it only where it exists.
 // Only kiosk-facing paths: catch-alls such as apps/api/src/index.ts and package-lock.json started it on most pull
-// requests, so they are left to the nightly run, which runs the same scenarios on main (checked below).
+// requests, so they are left to the full browser run, which runs the same scenarios on main (checked below).
 const virtualKioskWorkflow = ".github/workflows/virtual-kiosk-pr.yml";
 const virtualKioskPaths = [
   "apps/kiosk/**",
@@ -177,8 +177,8 @@ test("the virtual kiosk scenarios run on private pull requests that touch kiosk-
   for (const pattern of paths) assert.ok(tracked.some((file) => pathFilter(pattern).test(file)), `${pattern} matches no tracked file`);
   // Every file the harness and the scenarios import from the applications is in the filter, except the Worker's entry:
   // the stack's Worker (scripts/virtual-kiosk/worker-entry.mjs) re-exports apps/api/src/index.ts, which nearly every API
-  // change touches, so the nightly run covers it instead (checked in the nightly test below).
-  const nightlyOnly = new Set(["apps/api/src/index.ts"]);
+  // change touches, so the full browser run covers it instead (checked in its test below).
+  const fullRunOnly = new Set(["apps/api/src/index.ts"]);
   const sources = tracked.filter((file) => /^(?:scripts\/virtual-kiosk(?:\.mjs|\/.+\.mjs)|tests-virtual-kiosk\/.+\.ts)$/.test(file));
   assert.ok(sources.length > 5);
   const importedFiles = new Set();
@@ -186,11 +186,11 @@ test("the virtual kiosk scenarios run on private pull requests that touch kiosk-
     for (const [, specifier] of readFileSync(source, "utf8").matchAll(/from "((?:\.\.\/)+(?:apps|packages)\/[^"]+)"/g)) {
       const imported = join(dirname(source), specifier).replaceAll("\\", "/");
       importedFiles.add(imported);
-      if (nightlyOnly.has(imported)) continue;
+      if (fullRunOnly.has(imported)) continue;
       assert.ok(startsVirtualKiosk([imported], paths), `${source} imports ${imported}, which is not in the path filter`);
     }
   }
-  for (const file of nightlyOnly) assert.ok(importedFiles.has(file) && !startsVirtualKiosk([file], paths), `${file} is still imported and left to the nightly run`);
+  for (const file of fullRunOnly) assert.ok(importedFiles.has(file) && !startsVirtualKiosk([file], paths), `${file} is still imported and left to the full browser run`);
 
   for (const files of [
     ["apps/kiosk/src/service.mjs"], ["apps/kiosk/systemd/lancerlogin-kiosk.service"], ["apps/dashboard/src/web-kiosk/member-pin.ts"], ["apps/dashboard/src/kiosks-page.tsx"],
@@ -202,7 +202,7 @@ test("the virtual kiosk scenarios run on private pull requests that touch kiosk-
     ["apps/dashboard/src/reports-page.tsx"], ["apps/dashboard/src/styles.css"], ["apps/api/src/report-builder.ts"], ["apps/api/src/web-updates.ts"], ["apps/api/src/kiosk/nested.ts"], ["apps/api/src/worker/reports.ts"],
     ["docs/EXAMPLE-GUIDE.md"], ["private/WORKFLOW.md"], ["tests/kiosk-discord-code.test.mjs"], ["tests-browser/kiosk-pins-admin.spec.ts"], ["scripts/check-quick.mjs"],
     [".github/workflows/quick-check.yml"], [".github/workflows/ci.yml"], ["playwright.config.ts"], ["package.json"],
-    // Catch-alls that most pull requests touch; the nightly run covers them on main.
+    // Catch-alls that most pull requests touch; the full browser run covers them on main.
     ["apps/api/src/index.ts"], ["package-lock.json"], ["apps/api/src/index.ts", "package-lock.json", "docs/EXAMPLE-GUIDE.md"],
   ]) assert.equal(startsVirtualKiosk(files, paths), false, files.join());
 
@@ -223,21 +223,21 @@ test("the virtual kiosk scenarios run on private pull requests that touch kiosk-
   assert.equal(fromRunner(jobs).trimEnd(), fromRunner(gate).trimEnd());
 });
 
-// The private workflow that runs every browser spec on main once a night (.github/workflows/nightly-browser.yml). It is
+// The private workflow that runs every browser spec on main once a night (.github/workflows/full-browser-run.yml). It is
 // excluded from public exports, so this checks it only where it exists.
-const nightlyBrowserWorkflow = ".github/workflows/nightly-browser.yml";
+const fullBrowserRunWorkflow = ".github/workflows/full-browser-run.yml";
 const jobsOf = (workflow) => Object.fromEntries(workflow.split(/^jobs:\n/m)[1].split(/^(?=  [a-z0-9-]+:\n)/m)
   .filter((chunk) => /^  [a-z0-9-]+:\n/.test(chunk)).map((chunk) => [chunk.match(/^  ([a-z0-9-]+):/)[1], chunk]));
 
-test("the nightly browser run repeats Verify's browser shards on main, privately, when main has moved", { skip: !existsSync(nightlyBrowserWorkflow) && "public export" }, () => {
-  const workflow = readFileSync(nightlyBrowserWorkflow, "utf8").replace(/\r\n/g, "\n");
-  // A nightly schedule and a manual run. Pull requests and pushes keep Quick check as their only check.
+test("the full browser run repeats Verify's browser shards on main, privately, when main has moved", { skip: !existsSync(fullBrowserRunWorkflow) && "public export" }, () => {
+  const workflow = readFileSync(fullBrowserRunWorkflow, "utf8").replace(/\r\n/g, "\n");
+  // A daily schedule and a manual run. Pull requests and pushes keep Quick check as their only check.
   const triggers = workflow.match(/\non:\n([\s\S]*?)\npermissions:\n/)?.[1];
   assert.ok(triggers);
   assert.deepEqual(triggers.split("\n").filter((line) => /^  \S/.test(line)), ["  schedule:", "  workflow_dispatch:"]);
   assert.match(triggers, /^    - cron: "\d{1,2} \d{1,2} \* \* \*"$/m);
   // Read-only, no new secrets, and a run that is still going finishes before the next one starts.
-  assert.match(workflow, /^permissions:\n  contents: read\nconcurrency:\n  group: nightly-browser-\$\{\{ github\.ref \}\}\n  cancel-in-progress: false\n/m);
+  assert.match(workflow, /^permissions:\n  contents: read\nconcurrency:\n  group: full-browser-run-\$\{\{ github\.ref \}\}\n  cancel-in-progress: false\n/m);
   assert.deepEqual([...new Set(workflow.match(/secrets\.\w+/g))], ["secrets.LANCERLOGIN_PLUGIN_TOKEN"]);
   assert.match(workflow, /^env:\n(?: {2}#[^\n]*\n)* {2}LANCERLOGIN_PLUGIN_FREE_BUILD: "1"$/m);
 
@@ -252,20 +252,20 @@ test("the nightly browser run repeats Verify's browser shards on main, privately
   assert.match(jobs.changes, /"\$GITHUB_EVENT_NAME" == "schedule" && "\$PASSED" == "true"[\s\S]*run=false[\s\S]*else[\s\S]*run=true/);
   assert.match(jobs.passed, /^    needs: \[core-browser-shard, plugin-browser-shard, integration-browser-shard, virtual-kiosk-browser\]\n    if: github\.ref == 'refs\/heads\/main'$/m);
   assert.ok(jobs.passed.includes(`uses: actions/cache/save@v4\n        with:\n          path: ${restore[1]}\n          key: ${restore[2]}\n`));
-  assert.equal(restore[2], "nightly-browser-passed-${{ github.sha }}");
+  assert.equal(restore[2], "full-browser-run-passed-${{ github.sha }}");
 
   // Each shard job runs Verify's commands with Verify's matrix, environment and time limits, and keeps the traces of a failure.
   const verify = jobsOf(readFileSync(".github/workflows/ci.yml", "utf8").replace(/\r\n/g, "\n"));
   const same = (job) => job.match(/^ {4}name: .+$|^ {4}timeout-minutes: .+$|^ {8}shard: .+$|^ {6,8}(?:- )?run: .+$|^ {8}timeout-minutes: .+$|^ {10}LANCERLOGIN_\w+: .+$/gm);
   for (const name of ["core-browser-shard", "plugin-browser-shard", "integration-browser-shard"]) {
-    const nightly = jobs[name];
+    const full = jobs[name];
     assert.ok(verify[name], name);
-    assert.match(nightly, /^    needs: changes\n    if: needs\.changes\.outputs\.run == 'true'$/m, name);
-    assert.deepEqual(same(nightly), same(verify[name]), name);
-    assert.ok(same(nightly).some((line) => line.includes("npm run test:browser -- --group ")), name);
+    assert.match(full, /^    needs: changes\n    if: needs\.changes\.outputs\.run == 'true'$/m, name);
+    assert.deepEqual(same(full), same(verify[name]), name);
+    assert.ok(same(full).some((line) => line.includes("npm run test:browser -- --group ")), name);
     const group = name.replace("-browser-shard", "");
-    assert.ok(nightly.includes(`if: \${{ failure() && steps.browser-specs.outcome == 'failure' }}\n        uses: actions/upload-artifact@v4\n        with:\n          name: browser-failure-${group}-\${{ matrix.shard }}\n          path: |\n            test-results/\n            playwright-report/\n`), name);
-    assert.doesNotMatch(nightly, /continue-on-error|--grep|--project|--shard=/, name);
+    assert.ok(full.includes(`if: \${{ failure() && steps.browser-specs.outcome == 'failure' }}\n        uses: actions/upload-artifact@v4\n        with:\n          name: browser-failure-${group}-\${{ matrix.shard }}\n          path: |\n            test-results/\n            playwright-report/\n`), name);
+    assert.doesNotMatch(full, /continue-on-error|--grep|--project|--shard=/, name);
   }
   // The dev server smoke runs after the build shard's traces are kept, since Playwright clears test-results/ on start.
   const core = jobs["core-browser-shard"];
@@ -286,7 +286,7 @@ test("the nightly browser run repeats Verify's browser shards on main, privately
 test("every private-only workflow is excluded from the public export in the release runbooks", { skip: !existsSync("private/BETA-RELEASE.md") && "public export" }, async () => {
   const { readdir } = await import("node:fs/promises");
   const privateOnly = (await readdir(".github/workflows")).filter((file) => /Exclude this file from public exports/.test(readFileSync(`.github/workflows/${file}`, "utf8").split("\n")[0]));
-  assert.deepEqual(privateOnly.sort(), ["nightly-browser.yml", "quick-check.yml", "virtual-kiosk-pr.yml"]);
+  assert.deepEqual(privateOnly.sort(), ["full-browser-run.yml", "quick-check.yml", "virtual-kiosk-pr.yml"]);
   const beta = readFileSync("private/BETA-RELEASE.md", "utf8");
   const exportCommand = beta.match(/^git -C \$D diff --binary .+$/m)?.[0];
   const unchangedCheck = beta.match(/^3\. \*\*The excluded paths didn't change\.\*\* `([^`]+)`/m)?.[1];

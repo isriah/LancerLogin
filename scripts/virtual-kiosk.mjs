@@ -19,6 +19,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { coreRoot, developmentRuntime } from "./plugin-dev.mjs";
 import { defaultNetworkState, networkOnline, rebootExitCode, updateExitCode, validNetworkState } from "./virtual-kiosk/fakes.mjs";
 import { newPasswordCredential, passwordProof } from "../packages/shared/src/password-key.mjs";
@@ -48,6 +49,8 @@ export const testMembers = [
   { memberId: "1014", firstName: "Test Student", lastName: "N", email: "test.student.n@example.test" },
   { memberId: "1015", firstName: "Test Student", lastName: "O", email: "test.student.o@example.test" },
   { memberId: "1016", firstName: "Test Student", lastName: "P", email: "test.student.p@example.test" },
+  { memberId: "1017", firstName: "Test Student", lastName: "Q", email: "test.student.q@example.test" },
+  { memberId: "1018", firstName: "Test Student", lastName: "R", email: "test.student.r@example.test" },
 ];
 // The meeting the control panel's Meeting card moves. Test meeting B stays a week out, so two test meetings always exist.
 export const panelMeetingTitle = "Test meeting A";
@@ -277,23 +280,42 @@ export function pairingKey(apiUrl, code, kioskName) {
  * It can also answer scan deliveries itself while everything else still reaches the Worker: with refuseScans above zero,
  * that many POST /kiosk/attendance requests get a 404 the kiosk does not know, so the scan stays in the kiosk's queue
  * though the server answers. link.scans lists the scan deliveries in the order they arrived, with who each was for
- * (the member ID, or "code" for a Discord code, which is never kept) and the status the kiosk got back.
+ * (the member ID, or "code" for a Discord code, which is never kept), whether the kiosk sent moduleChecks, and the status
+ * the kiosk got back.
+ * It can also stand in for a module's kiosk hooks (module SDK 1.13.0), one answer per scan delivery, from moduleAnswers:
+ * "notice" or "warn" passes the scan to the Worker and adds the notice to its accepted answer, as a module's check-in
+ * notice or check-out warning does; "block" refuses a scan sent with moduleChecks as the Worker does, without passing it
+ * on, and treats a scan without it as "warn". The Worker's own handling of real hooks is covered by its tests.
  */
+export const virtualModuleId = "virtual-test-module";
 export function startCloudLink({ port, target, online }) {
-  const link = { refuseScans: 0, scans: [] };
+  const link = { refuseScans: 0, scans: [], moduleAnswers: [] };
   const server = createServer((incoming, outgoing) => {
     if (!online()) { incoming.socket.destroy(); return; }
-    const forward = (body) => {
-      const upstream = httpRequest(new URL(incoming.url ?? "/", target), { method: incoming.method, headers: { ...incoming.headers, host: new URL(target).host } }, (reply) => {
-        outgoing.writeHead(reply.statusCode ?? 502, reply.headers); reply.pipe(outgoing);
+    const forward = (body, notice) => {
+      // To add a notice, the answer is read as plain JSON: it is asked for uncompressed, and decoded if it comes compressed anyway.
+      const headers = { ...incoming.headers, host: new URL(target).host, ...(notice ? { "accept-encoding": "identity" } : {}) };
+      const upstream = httpRequest(new URL(incoming.url ?? "/", target), { method: incoming.method, headers }, (reply) => {
         if (body !== undefined) noteScan(body, reply.statusCode ?? 502, true);
+        if (!notice) { outgoing.writeHead(reply.statusCode ?? 502, reply.headers); reply.pipe(outgoing); return; }
+        // An accepted scan gets the module's notice in its answer, as the Worker adds it.
+        const parts = []; reply.on("data", (chunk) => parts.push(chunk));
+        reply.once("end", () => {
+          const decode = { gzip: gunzipSync, deflate: inflateSync, br: brotliDecompressSync }[String(reply.headers["content-encoding"] ?? "").toLowerCase()];
+          let answer = Buffer.concat(parts);
+          let plain = !decode;
+          try { if (decode) { answer = decode(answer); plain = true; } } catch { /* Passed on as it came. */ }
+          if (plain && reply.statusCode === 202) { try { const value = JSON.parse(answer.toString("utf8")); if (value.accepted === true) answer = Buffer.from(JSON.stringify({ ...value, notices: [{ moduleId: virtualModuleId, title: notice.title, lines: notice.lines }] })); } catch { /* Not JSON: passed on as it came. */ } }
+          const replyHeaders = { ...reply.headers, "content-length": String(answer.length) }; delete replyHeaders["transfer-encoding"]; if (plain) delete replyHeaders["content-encoding"];
+          outgoing.writeHead(reply.statusCode ?? 502, replyHeaders); outgoing.end(answer);
+        });
       });
       upstream.once("error", () => incoming.socket.destroy());
       if (body === undefined) incoming.pipe(upstream); else upstream.end(body);
     };
     const noteScan = (body, status, forwarded) => {
       let scan; try { scan = JSON.parse(body.toString("utf8")); } catch { scan = undefined; }
-      link.scans.push({ scan: typeof scan?.discordCode === "string" ? "code" : typeof scan?.memberId === "string" ? scan.memberId : null, status, forwarded });
+      link.scans.push({ scan: typeof scan?.discordCode === "string" ? "code" : typeof scan?.memberId === "string" ? scan.memberId : null, moduleChecks: scan?.moduleChecks === true, status, forwarded });
       if (link.scans.length > 200) link.scans.shift();
     };
     if (incoming.method !== "POST" || new URL(incoming.url ?? "/", target).pathname !== "/kiosk/attendance") { forward(); return; }
@@ -302,6 +324,16 @@ export function startCloudLink({ port, target, online }) {
     incoming.once("error", () => outgoing.destroy());
     incoming.once("end", () => {
       const body = Buffer.concat(chunks);
+      if (link.refuseScans <= 0 && link.moduleAnswers.length) {
+        const answer = link.moduleAnswers.shift();
+        let scan; try { scan = JSON.parse(body.toString("utf8")); } catch { scan = undefined; }
+        if (answer.kind === "block" && scan?.moduleChecks === true) {
+          outgoing.writeHead(409, { "content-type": "application/json; charset=utf-8" });
+          outgoing.end(JSON.stringify({ error: answer.title, code: "module_check_out_refused", reason: "module_refused", moduleId: virtualModuleId, title: answer.title, lines: answer.lines, ...(answer.memberName ? { member: { displayName: answer.memberName } } : {}) }));
+          noteScan(body, 409, false); return;
+        }
+        forward(body, answer); return;
+      }
       if (link.refuseScans <= 0) { forward(body); return; }
       link.refuseScans -= 1;
       outgoing.writeHead(404, { "content-type": "application/json; charset=utf-8" }); outgoing.end(JSON.stringify({ error: "Not found" }));
@@ -403,7 +435,13 @@ function superviseKiosk({ index, port, screenPort, linkUrl, directory, readerPat
     const id = ++nextMessage;
     const timer = setTimeout(() => { waiting.delete(id); rejectReply(new Error(`${kiosk.name}'s virtual hardware didn't answer`)); }, 5000);
     waiting.set(id, { resolve: (value) => { clearTimeout(timer); resolveReply(value); }, reject: (error) => { clearTimeout(timer); rejectReply(error); } });
-    kiosk.child.send({ id, ...message });
+    // A child that exits between the connected check and the write fails the send with EPIPE. With a callback Node hands
+    // that to the callback instead of emitting an unhandled 'error' on the ChildProcess, which used to crash the panel.
+    kiosk.child.send({ id, ...message }, (error) => {
+      if (!error) return;
+      const entry = waiting.get(id); waiting.delete(id);
+      entry?.reject(new Error(`${kiosk.name} is restarting`));
+    });
   });
   return kiosk;
 }
@@ -545,8 +583,15 @@ function startPanel({ port, kiosks, worker, api, urls }) {
             kiosk.link.refuseScans = input.refuseScans; kiosk.note(input.refuseScans ? `its link refuses the next ${input.refuseScans} scan deliveries` : "its link passes scan deliveries again");
           }
           if (input.clearScans === true) kiosk.link.scans.length = 0;
+          if (input.moduleAnswers !== undefined) {
+            const text = (value, limit) => typeof value === "string" && value.length <= limit;
+            const valid = Array.isArray(input.moduleAnswers) && input.moduleAnswers.length <= 10 && input.moduleAnswers.every((answer) => ["notice", "warn", "block"].includes(answer?.kind) && text(answer.title, 200) && Array.isArray(answer.lines) && answer.lines.length <= 5 && answer.lines.every((line) => text(line, 200)) && (answer.memberName === undefined || text(answer.memberName, 120)));
+            if (!valid) return json(response, 400, { error: "moduleAnswers must be up to 10 answers, each { kind: notice, warn or block, title, lines, memberName? }" });
+            kiosk.link.moduleAnswers = input.moduleAnswers.map(({ kind, title, lines, memberName }) => ({ kind, title, lines, ...(memberName ? { memberName } : {}) }));
+            kiosk.note(input.moduleAnswers.length ? `its link answers the next ${input.moduleAnswers.length} scan deliveries for a test module` : "its link stops answering for a test module");
+          }
         }
-        return json(response, 200, { refuseScans: kiosk.link.refuseScans, scans: kiosk.link.scans });
+        return json(response, 200, { refuseScans: kiosk.link.refuseScans, moduleAnswers: kiosk.link.moduleAnswers.length, scans: kiosk.link.scans });
       }
       if (pathname === "/api/cloud" && request.method === "POST") { worker.online = Boolean((await readBody(request)).online); return json(response, 200, { cloudOnline: worker.online }); }
       const route = /^\/api\/kiosks\/(\d)\/(pair|unpair|restart|reboot)$/.exec(pathname);

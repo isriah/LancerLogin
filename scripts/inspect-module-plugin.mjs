@@ -27,7 +27,7 @@ const manifest = (await import(pathToFileURL(manifestPath).href)).default;
 const api = (await import(pathToFileURL(apiPath).href)).default;
 if (!manifest || typeof manifest !== "object") throw new Error("The manifest entry must default-export a module definition");
 if (!api || typeof api !== "object") throw new Error("The api entry must default-export an API module contribution");
-const known = new Set(["moduleId", "routes", "coreRoutes", "privateResponseRoutes", "setup", "jobs", "reports", "reportFilters", "discord", "interfaces", "rosterReferences", "cleanup", "installationSeed", "freshEnable", "backup"]);
+const known = new Set(["moduleId", "routes", "coreRoutes", "privateResponseRoutes", "setup", "jobs", "reports", "reportFilters", "discord", "interfaces", "rosterReferences", "cleanup", "installationSeed", "freshEnable", "backup", "kiosk"]);
 const unknown = Object.keys(api).filter((key) => !known.has(key));
 if (unknown.length) throw new Error(`API contribution has unknown fields: ${unknown.join(", ")}`);
 if (!api.setup || typeof api.setup.stepValid !== "function") throw new Error("API contribution setup.stepValid must be a function");
@@ -42,6 +42,9 @@ if (backup !== undefined) {
     || Object.values(backup.tables).some((columns) => !Array.isArray(columns) || columns.some((column) => typeof column !== "string"))) throw new Error("API contribution backup adapter is invalid");
   for (const hook of ["normalize", "validate", "neutralize", "pausedOperations"]) if (backup[hook] !== undefined && typeof backup[hook] !== "function") throw new Error(`API contribution backup.${hook} must be a function`);
 }
+// Kiosk scan hooks (SDK 1.13.0): checkIn and checkOut only.
+const kioskHooks = handlerNames(api.kiosk, "kiosk");
+if (kioskHooks.some((hook) => hook !== "checkIn" && hook !== "checkOut")) throw new Error("API contribution kiosk may hold checkIn and checkOut only");
 const filters = api.reportFilters;
 if (filters !== undefined && (!filters || typeof filters !== "object" || Array.isArray(filters) || Object.values(filters).some((handler) => !handler || typeof handler.options !== "function"))) throw new Error("API contribution reportFilters must map filter IDs to handlers with options");
 // Interface handlers: one function per operation, keyed by interface ID and then operation ID.
@@ -67,6 +70,7 @@ process.stdout.write(JSON.stringify({
     jobs: handlerNames(api.jobs, "jobs"),
     reports: handlerNames(api.reports, "reports"),
     discord: handlerNames(api.discord, "discord"),
+    kiosk: kioskHooks,
     interfaces: interfaceOperations,
     cleanup: { steps: JSON.parse(JSON.stringify(api.cleanup.steps)), blocker: blocker ? { sql: blocker.sql, recordFailure: blocker.recordFailure } : undefined },
   },

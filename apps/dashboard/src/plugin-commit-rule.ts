@@ -6,7 +6,7 @@ export type CommitRuleState = { selection: { sha: string; modules: Pin[] } | nul
  * Whether the Worker would refuse to commit a reviewed change because the module is incompatible, so the Update dialog
  * can disable Commit change exactly when the Worker would refuse it (refuseIncompatible and its exemptions in
  * apps/api/src/plugin-selection.ts). Only a change that newly pins an incompatible commit is refused: one whose source and
- * commit are those the selection already pins (a release track change), or those this build already runs, is accepted.
+ * commit are those the selection already pins, or those this build already runs, is accepted.
  * Removal is never refused for compatibility.
  *
  * The review's source and commit are the Worker's normalized values, and Settings > Modules carries both pins it compares

@@ -1,9 +1,10 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { kiosk, kioskReady, setMeetingState, status, tapFinger, useAuthenticationMethod, type MeetingState, type MeetingStatus } from "./virtual-kiosk";
+import { adminApi, kiosk, kioskReady, scanDebounceMs, setMeetingState, status, tapFinger, useAuthenticationMethod, type MeetingState, type MeetingStatus } from "./virtual-kiosk";
 
 // The control panel's Meeting card: each state it gives Test meeting A, and what the kiosk shows for a fingerprint scan
 // in that state. Test Student M (1013) is scanned only here, so each scan's outcome follows from the ones before it:
-// refused with no meeting open (the kiosk says why), an arrival, a repeat, a departure, then refused as already done. The last scenario and
+// refused with no meeting open (the kiosk says why), an arrival, a repeat, a departure (after an arrival an Admin enters
+// two minutes back, so the Worker's 90-second repeat window is not waited out), then refused as already done. The last scenario and
 // afterAll put the meeting back in progress, as seeded, for the specs that follow.
 test.describe.configure({ mode: "serial" });
 // Each scenario starts from a ready kiosk, so one that fails can't leave the next one a kiosk that is still restarting.
@@ -27,17 +28,17 @@ function refusalScreen(state: MeetingState, meeting: MeetingStatus) {
   if (state === "ended" && (utcDay(meeting.startsAt!) === today || utcDay(meeting.endsAt!) === today)) return { message: "Meeting ended", detail: `Scans for Test meeting A closed at ${utcTime(meeting.closesAt!)}` };
   return noMeetingToday;
 }
-let lastTapAt = 0, arrivedAt = 0;
+let lastTapAt = 0;
 
 async function openScreen(page: Page, request: APIRequestContext) {
   await page.goto((await kiosk(request)).screenUrl);
   await expect(page.locator("#display-message")).toHaveText("Place finger on reader", { timeout: 20_000 });
 }
 
-/** Taps Test Student M's finger once the screen is idle again and the kiosk's 8-second repeat guard for a finger has passed. */
+/** Taps Test Student M's finger once the screen is idle again and the kiosk's repeat guard for a finger has passed. */
 async function scan(page: Page, request: APIRequestContext) {
   await expect(page.locator("#display-message")).toHaveText("Place finger on reader", { timeout: 20_000 });
-  const wait = lastTapAt + 9_500 - Date.now();
+  const wait = lastTapAt + scanDebounceMs + 1_500 - Date.now();
   if (wait > 0) await page.waitForTimeout(wait);
   await tapFinger(request, fingerM);
   lastTapAt = Date.now();
@@ -117,7 +118,6 @@ test("a scan inside the early arrival allowance records an arrival, and a repeat
   await openScreen(page, request);
   await useMeetingState(request, "early", true);
   await scan(page, request);
-  arrivedAt = Date.now();
   await expectScreen(page, "Welcome", "Arrival recorded");
   await expect(page.locator("#display-name")).toHaveText("Test Student M");
   await expect(page.locator("#display-meeting")).toHaveText("Test meeting A");
@@ -130,9 +130,14 @@ test("a scan inside the early arrival allowance records an arrival, and a repeat
 test("a scan inside the late scan allowance records a departure, and the member is then refused as complete", async ({ page, request }) => {
   await openScreen(page, request);
   await useMeetingState(request, "late", true);
-  // The Worker counts a scan within 90 seconds of the member's last one as a repeat, so the departure waits that out.
-  const wait = arrivedAt + 95_000 - Date.now();
-  if (wait > 0) await page.waitForTimeout(wait);
+  // The Worker counts a scan within 90 seconds of the member's last one as a repeat. Instead of waiting that out, M's
+  // arrival from the scenario above is cleared and entered again two minutes earlier, as an Admin enters attendance on
+  // the dashboard, so the next scan is a departure.
+  const api = await adminApi(request);
+  const memberId = (await api.get("/admin/members")).members.find((item: { memberId: string }) => item.memberId === "1013").id as string;
+  const meetingId = (await api.get("/meetings")).meetings.find((item: { title: string }) => item.title === "Test meeting A").id as string;
+  expect((await api.post("/attendance/cleanup", { memberId, meetingId, confirmation: "CLEAR ATTENDANCE" })).cleared).toBe(1);
+  await api.post("/attendance", { eventId: `virtual-arrival-${Date.now()}`, memberId, meetingId, occurredAt: new Date(Date.now() - 120_000).toISOString() });
   await scan(page, request);
   await expectScreen(page, "Goodbye", "Departure recorded");
   await expect(page.locator("#display-meeting")).toHaveText("Test meeting A");

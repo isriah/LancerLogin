@@ -8,13 +8,19 @@ import { type D1Database, type D1Statement } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
 import { recordScanMatch } from "../fingerprint-match.ts";
 import { acceptedScanStatements, findImpossibleScan, recordPossibleWrongMatch } from "../scan-integrity.ts";
-import { type Env, parseJson, requireDatabase, requireRole, response, validTimestamp, writeAudit } from "./core.ts";
+import { type Env, type WorkerContext, parseJson, requireDatabase, requireRole, response, validTimestamp, writeAudit } from "./core.ts";
 import { kioskFor } from "./kiosks.ts";
 import { meetingAudienceIds } from "./meeting-audience.ts";
 import { scanAllowances } from "./meetings.ts";
+import { apiModules } from "./module-runtime.ts";
+import { pokeScheduler } from "./delivery.ts";
+import { moduleSchedulerJobIds } from "./scheduler.ts";
+import { kioskBlockApplies, kioskCheckInNotices, kioskCheckOutDecision, type KioskModuleNotice, type KioskScanInput } from "../module-kiosk-hooks.ts";
 
 // discordCode: the scan named its member with a Discord code, which is used up only by the batch that records the scan.
-type KioskScanOrigin = { kioskId: string; refuseWrongMatches: boolean; matchScore?: unknown; discordCode?: Omit<DiscordCodeLookup, "memberId"> };
+// moduleChecks: the kiosk sent a live scan and can show a module's refusal (module-kiosk-hooks.ts). wake: wakes the jobs
+// of modules whose check-out hook warned or blocked.
+type KioskScanOrigin = { kioskId: string; refuseWrongMatches: boolean; matchScore?: unknown; discordCode?: Omit<DiscordCodeLookup, "memberId">; moduleChecks?: boolean; wake?: (moduleIds: readonly string[]) => void };
 async function recordAttendance(db: D1Database, input: { eventId?: string; memberId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction }, source: "kiosk" | "manual", actorId?: string, origin?: KioskScanOrigin): Promise<Response> {
   if (!input.eventId?.trim() || input.eventId.length > 100 || !input.memberId || !validTimestamp(input.occurredAt)) throw new HttpError(400, "eventId, memberId, and a valid occurredAt timestamp are required", undefined, "invalid_scan");
   const existing = await db.prepare("SELECT action FROM attendance_events WHERE installation_id = 'primary' AND kiosk_event_id = ?").bind(input.eventId.trim()).first<{ action: AttendanceAction }>();
@@ -26,12 +32,12 @@ async function recordAttendance(db: D1Database, input: { eventId?: string; membe
   const allowances = settings;
   // Without a chosen meeting, one read returns the latest meeting that started by the scan and the next one to start, whose
   // early arrival window may hold the scan; scanMeetingFor picks between them.
-  type ScanMeeting = { id: string; title: string; startsAt: string; endsAt: string };
+  type ScanMeeting = { id: string; title: string; startsAt: string; endsAt: string; required: number };
   // A scan with a chosen meeting reads that meeting only, so it has no candidates and its refusals carry no window reason.
-  const candidates = input.meetingId ? undefined : (await db.prepare("SELECT id, title, startsAt, endsAt FROM (SELECT id, title, starts_at AS startsAt, ends_at AS endsAt FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL AND starts_at <= ? ORDER BY starts_at DESC LIMIT 1) UNION ALL SELECT id, title, startsAt, endsAt FROM (SELECT id, title, starts_at AS startsAt, ends_at AS endsAt FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL AND starts_at > ? ORDER BY starts_at LIMIT 1)").bind(input.occurredAt, input.occurredAt).all<ScanMeeting>()).results ?? [];
+  const candidates = input.meetingId ? undefined : (await db.prepare("SELECT id, title, startsAt, endsAt, required FROM (SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, required FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL AND starts_at <= ? ORDER BY starts_at DESC LIMIT 1) UNION ALL SELECT id, title, startsAt, endsAt, required FROM (SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, required FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL AND starts_at > ? ORDER BY starts_at LIMIT 1)").bind(input.occurredAt, input.occurredAt).all<ScanMeeting>()).results ?? [];
   const meeting = candidates
     ? scanMeetingFor(candidates, input.occurredAt, allowances.lateScanMinutes, allowances.earlyScanMinutes)
-    : await db.prepare("SELECT id, title, starts_at AS startsAt, ends_at AS endsAt FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(input.meetingId).first<ScanMeeting>();
+    : await db.prepare("SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, required FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(input.meetingId).first<ScanMeeting>();
   // Why no meeting takes the scan, from the meetings already read: no further query.
   const windowRefusal = () => candidates ? scanWindowRefusal(candidates, input.occurredAt!, settings.timeZone, allowances.lateScanMinutes, allowances.earlyScanMinutes) : undefined;
   if (!member) throw new HttpError(404, "This identity is not linked to an active roster member", undefined, "roster_inactive");
@@ -56,6 +62,22 @@ async function recordAttendance(db: D1Database, input: { eventId?: string; membe
     : nextAttendanceAction(priorEvents, input.occurredAt);
   if (transition.status === "duplicate") return response({ accepted: false, duplicate: true, eventId: input.eventId, action: transition.action, attendanceClosesAt: window.closesAt }, 200);
   if (transition.status === "complete") throw new HttpError(409, "Attendance is already complete for this member and meeting", undefined, "attendance_complete", priorEvents.some((event) => event.action === "check_in") && priorEvents.some((event) => event.action === "check_out") ? alreadyDoneRefusal() : undefined);
+  // Module hooks run on kiosk scans only (module-kiosk-hooks.ts). A check-out asks them before it is recorded: a block
+  // refuses it only for a live scan taken just now on a kiosk that can say so; otherwise it is recorded with the notice.
+  const memberView = { id: member.id, externalId: member.externalId, displayName: `${member.firstName} ${member.lastName}`.trim() };
+  const hookInput: KioskScanInput | undefined = source === "kiosk" && origin ? { installationId: "primary", memberId: member.id, meeting: { id: meeting.id, title: meeting.title, startsAt: meeting.startsAt, endsAt: meeting.endsAt, required: Boolean(meeting.required) }, occurredAt, localDate: policyLocalDate(meeting.startsAt, settings.timeZone), timeZone: settings.timeZone } : undefined;
+  let notices: KioskModuleNotice[] = [];
+  if (hookInput && transition.action === "check_out") {
+    const decision = await kioskCheckOutDecision(db, apiModules.all, hookInput);
+    // A module that warned or blocked gets its jobs run within seconds, refused or not, so it can refresh what it decided
+    // from (Chores re-reads Done from Notion). The scan's own status does not matter.
+    if (decision.woken.length) origin?.wake?.(decision.woken);
+    if (decision.block && kioskBlockApplies(origin?.moduleChecks === true, occurredAt)) {
+      const { moduleId, title, lines } = decision.block;
+      throw new HttpError(409, title, undefined, "module_check_out_refused", { reason: "module_refused", moduleId, title, lines, member: memberView });
+    }
+    notices = [...decision.notices, ...(decision.block ? [decision.block] : [])].slice(0, 2);
+  }
   const id = crypto.randomUUID();
   // A Discord code scan is recorded only while its code is still good, and uses the code up in the same batch: every
   // refusal above, and a failure here, leaves the code for another try. If another scan used it first, this one is refused.
@@ -70,10 +92,12 @@ async function recordAttendance(db: D1Database, input: { eventId?: string; membe
     const refusal = (result.meta?.changes ?? 1) > 0 ? undefined : code.refused(results.slice(1, 1 + code.statements.length));
     if (refusal) throw refusal;
   } else result = origin ? await db.batch([insert, ...accepted]).then(results => results[0]!, () => insert.run()) : await insert.run();
-  return response({ accepted: (result.meta?.changes ?? 1) > 0, duplicate: (result.meta?.changes ?? 1) === 0, eventId: input.eventId, action: transition.action, attendanceClosesAt: window.closesAt, meeting: { id: meeting.id, title: meeting.title }, member: { id: member.id, externalId: member.externalId, displayName: `${member.firstName} ${member.lastName}`.trim() } }, 202);
+  const recorded = (result.meta?.changes ?? 1) > 0;
+  if (hookInput && recorded && transition.action === "check_in") notices = await kioskCheckInNotices(db, apiModules.all, hookInput);
+  return response({ accepted: recorded, duplicate: !recorded, eventId: input.eventId, action: transition.action, attendanceClosesAt: window.closesAt, meeting: { id: meeting.id, title: meeting.title }, member: memberView, ...(recorded && notices.length ? { notices } : {}) }, 202);
 }
-export async function kioskAttendance(request: Request, env: Env): Promise<Response> {
-  const kiosk = await kioskFor(request, env); const input = await parseJson<{ eventId?: string; memberId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction; pairingId?: string; matchScore?: unknown; rescanSupported?: unknown; pin?: unknown; pinCheck?: unknown; discordCode?: unknown }>(request);
+export async function kioskAttendance(request: Request, env: Env, context?: WorkerContext): Promise<Response> {
+  const kiosk = await kioskFor(request, env); const input = await parseJson<{ eventId?: string; memberId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction; pairingId?: string; matchScore?: unknown; rescanSupported?: unknown; pin?: unknown; pinCheck?: unknown; discordCode?: unknown; moduleChecks?: unknown }>(request);
   if ((kiosk.pairingBound || input.pairingId !== undefined) && input.pairingId !== kiosk.pairingId) throw new HttpError(409, "This queued scan belongs to a different kiosk pairing and was not attached to the current kiosk", undefined, "pairing_mismatch");
   const db = requireDatabase(env); let discordCode: Omit<DiscordCodeLookup, "memberId"> | undefined;
   // A kiosk with Require PIN checks the member's PIN before the scan is recorded; other kiosks ignore pin and pinCheck.
@@ -94,7 +118,8 @@ export async function kioskAttendance(request: Request, env: Env): Promise<Respo
   if (input.matchScore !== undefined) await recordScanMatch(db, kiosk.id, input.eventId, input.matchScore).catch(() => undefined);
   // Only kiosks that can ask for a rescan are refused a possible wrong match. Older kiosks retry an unknown refusal
   // forever, holding up every scan queued behind it, so their scans are recorded as before.
-  return recordAttendance(db, input, "kiosk", undefined, { kioskId: kiosk.id, refuseWrongMatches: input.rescanSupported === true, matchScore: input.matchScore, ...(discordCode ? { discordCode } : {}) });
+  // Only kiosks that send moduleChecks (on live scans, never on queued ones) can have a check-out refused by a module.
+  return recordAttendance(db, input, "kiosk", undefined, { kioskId: kiosk.id, refuseWrongMatches: input.rescanSupported === true, matchScore: input.matchScore, moduleChecks: input.moduleChecks === true, wake: (moduleIds) => pokeScheduler(env, context, moduleIds.flatMap(moduleSchedulerJobIds)), ...(discordCode ? { discordCode } : {}) });
 }
 export async function attendance(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const url = new URL(request.url);

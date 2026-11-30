@@ -340,7 +340,7 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     else if (url.pathname === "/kiosk/roster" && request.method === "GET") result = await kioskRoster(request, env);
     else if (url.pathname === "/kiosk/commands" && request.method === "GET") result = await pendingKioskCommand(request, env);
     else if (/^\/kiosk\/commands\/[^/]+\/result$/.test(url.pathname) && request.method === "POST") result = await completeKioskCommand(request, env, decodeURIComponent(url.pathname.split("/")[3]));
-    else if (url.pathname === "/kiosk/attendance" && request.method === "POST") result = await kioskAttendance(request, env);
+    else if (url.pathname === "/kiosk/attendance" && request.method === "POST") result = await kioskAttendance(request, env, context);
     else if (/^\/kiosk\/(?:pin-failures|pin-requests(?:\/[^/]+(?:\/pin)?)?|pins(?:\/[^/]+\/reset)?)$/.test(url.pathname)) {
       const kiosk = await kioskFor(request, env);
       result = await kioskPinRoute(request, url.pathname, { db: requireDatabase(env), kiosk, readJson: parseJson, respond: response }) ?? response({ error: "Not found" }, 404);

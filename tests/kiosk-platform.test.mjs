@@ -2,6 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { configureKioskPlatform, kioskPlatform } from "../apps/kiosk/src/kiosk-platform.mjs";
+import { deliveryBackoffMs } from "../apps/kiosk/src/cloud-client.mjs";
+import { cloudRecheckMs } from "../apps/kiosk/src/cloud-recheck.mjs";
+import { pollIntervals } from "../apps/kiosk/src/kiosk-poll.mjs";
+import { scanDebounceMs } from "../apps/kiosk/src/scanner.mjs";
+import { virtualTiming } from "../scripts/virtual-kiosk/fakes.mjs";
 import { meetingStates, meetingStatus, meetingTimes, parseArguments, pairingKey, virtualPorts } from "../scripts/virtual-kiosk.mjs";
 import { decodePairingKey } from "../apps/kiosk/src/pairing-key.mjs";
 
@@ -10,7 +15,7 @@ test("the kiosk service reaches hardware and the operating system only through t
   for (const direct of ["node:child_process", "createSerialExchange(", "createR503(", "createR503Transaction(", "createNetworkManager(", "startVerifiedKioskUpdate(", "prepareVerifiedKioskUpdate(", "/usr/bin/systemctl"]) {
     assert.equal(service.includes(direct), false, `service.mjs uses ${direct} directly`);
   }
-  for (const hook of ["kioskPlatform.sensor(", "kioskPlatform.templateTransaction(", "kioskPlatform.networkManager()", "kioskPlatform.clock", "kioskPlatform.reboot()", "kioskPlatform.prepareUpdate(", "kioskPlatform.startUpdate("]) {
+  for (const hook of ["kioskPlatform.sensor(", "kioskPlatform.templateTransaction(", "kioskPlatform.networkManager()", "kioskPlatform.clock", "kioskPlatform.reboot()", "kioskPlatform.prepareUpdate(", "kioskPlatform.startUpdate(", "kioskPlatform.timing"]) {
     assert.ok(service.includes(hook), `service.mjs no longer uses ${hook}`);
   }
 });
@@ -20,6 +25,38 @@ test("the default platform keeps the Pi's sensor rule and refuses unknown hooks"
   assert.equal(typeof kioskPlatform.sensor("/dev/serial0").status, "function");
   assert.deepEqual(kioskPlatform.clock, {});
   assert.throws(() => configureKioskPlatform({ shell: () => undefined }), /Unknown kiosk platform hook shell/);
+});
+
+test("a Pi keeps the production timing; only a complete, bounded timing table replaces it", () => {
+  const production = kioskPlatform.timing;
+  assert.deepEqual(production, { pollIntervals, cloudRecheckMs, scanDebounceMs, deliveryBackoff: deliveryBackoffMs });
+  assert.deepEqual(production, {
+    pollIntervals: { commandsMs: 5_000, fingerprintsMs: 15_000, configurationMs: 60_000, heartbeatMs: 60_000 },
+    cloudRecheckMs: 15_000, scanDebounceMs: 8_000, deliveryBackoff: { baseMs: 30_000, maxMs: 900_000 },
+  });
+  const valid = { pollIntervals, cloudRecheckMs, scanDebounceMs, deliveryBackoff: deliveryBackoffMs };
+  for (const timing of [
+    undefined, {}, { pollIntervals }, { ...valid, extra: 1 },
+    { ...valid, pollIntervals: { ...pollIntervals, heartbeatMs: undefined } },
+    { ...valid, pollIntervals: { ...pollIntervals, extraMs: 1_000 } },
+    { ...valid, pollIntervals: { ...pollIntervals, commandsMs: 100 } },
+    { ...valid, pollIntervals: { ...pollIntervals, configurationMs: 1.5 } },
+    { ...valid, cloudRecheckMs: 7_200_000 },
+    { ...valid, scanDebounceMs: 0 },
+    { ...valid, deliveryBackoff: { baseMs: 1_000 } },
+    { ...valid, deliveryBackoff: { baseMs: 20_000, maxMs: 10_000 } },
+  ]) {
+    assert.throws(() => configureKioskPlatform({ timing }), /Kiosk timing needs every poll interval/, JSON.stringify(timing));
+    assert.equal(kioskPlatform.timing, production);
+  }
+  try {
+    configureKioskPlatform({ timing: virtualTiming });
+    assert.equal(kioskPlatform.timing, virtualTiming);
+  } finally { configureKioskPlatform({ timing: production }); }
+  // The virtual kiosk keeps the Pi's order of intervals, only faster.
+  for (const key of Object.keys(pollIntervals)) assert.ok(virtualTiming.pollIntervals[key] < pollIntervals[key], key);
+  assert.ok(virtualTiming.pollIntervals.commandsMs < virtualTiming.pollIntervals.fingerprintsMs && virtualTiming.pollIntervals.fingerprintsMs < virtualTiming.pollIntervals.heartbeatMs);
+  assert.ok(virtualTiming.scanDebounceMs < scanDebounceMs && virtualTiming.deliveryBackoff.baseMs < deliveryBackoffMs.baseMs);
 });
 
 test("virtual kiosk arguments, ports and pairing keys", () => {

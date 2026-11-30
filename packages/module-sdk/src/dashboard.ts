@@ -61,6 +61,12 @@ export { NotionBindingField } from "../../../apps/dashboard/src/notion-binding-f
  * `services.notion`; left blank, comments carry the module's label. Since module SDK 1.9.0.
  */
 export { NotionCommentNameField } from "../../../apps/dashboard/src/notion-comment-name-field.tsx";
+/**
+ * Core's "i" tip: a small button that shows `children` in a tooltip on hover, focus or tap, with Core's `.info-tip`
+ * styles. `label` names the button for screen readers ("More information" by default); `glyph` replaces the "i" with
+ * another icon and `tone` names its colour state for styling. Since module SDK 1.13.0.
+ */
+export { InfoTip } from "../../../apps/dashboard/src/info-tip.tsx";
 
 /**
  * The CSV import kit Core's roster and meeting imports use (SDK 1.4.0): delimited parsing (comma or tab, quotes, byte order

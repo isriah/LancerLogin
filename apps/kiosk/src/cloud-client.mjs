@@ -97,6 +97,9 @@ export const permanentScanRejections = new Set(["roster_inactive", "no_eligible_
 // most likely matched someone else's finger. Nothing was recorded and there is nothing to review: the person rescans.
 // Uploads say `rescanSupported` so the Worker refuses only kiosks that understand this; older Workers ignore it.
 export const rescanScanRefusals = new Set(["possible_wrong_match"]);
+// A module refused a check-out sent live with `moduleChecks` (module SDK 1.13.0). Queued scans never send it, so they are
+// never refused this way.
+export const moduleCheckOutRefusal = "module_check_out_refused";
 
 // Older APIs send no code. Recognize only their exact semantic messages.
 function legacyRejectionCode(status, error) {
@@ -139,7 +142,10 @@ export class TransientDeliveryError extends Error {
 
 // Unexpected HTTP rejections (not plain connectivity loss) pause replay with
 // capped exponential backoff so a misrouted API is not hammered by every scan.
-export function createDeliveryBackoff({ now = Date.now, baseMs = 30_000, maxMs = 15 * 60_000 } = {}) {
+/** Replay pauses after an unexpected rejection: 30 s, doubling to at most 15 minutes. */
+export const deliveryBackoffMs = Object.freeze({ baseMs: 30_000, maxMs: 15 * 60_000 });
+
+export function createDeliveryBackoff({ now = Date.now, baseMs = deliveryBackoffMs.baseMs, maxMs = deliveryBackoffMs.maxMs } = {}) {
   let failures = 0, until = 0;
   return {
     blocked: () => now() < until,
@@ -160,7 +166,7 @@ export async function sendAttendance(config, event, { fetchImpl = fetch } = {}) 
     // pin travels only on a scan sent straight from a Require PIN kiosk; it is never part of a queued event. A scan
     // queued after the kiosk checked its cached hash says pinCheck "offline" instead. discordCode takes the place of
     // memberId on a scan sent straight from the code screen, and is likewise never part of a queued event.
-    body: JSON.stringify({ eventId: event.eventId, ...(typeof event.discordCode === "string" ? { discordCode: event.discordCode } : { memberId: event.memberId }), ...(event.meetingId ? { meetingId: event.meetingId } : {}), occurredAt: event.occurredAt, ...(event.pairingId ? { pairingId: event.pairingId } : {}), ...(Number.isInteger(event.matchScore) ? { matchScore: event.matchScore } : {}), ...(typeof event.pin === "string" ? { pin: event.pin } : {}), ...(event.pinCheck === "offline" ? { pinCheck: "offline" } : {}), rescanSupported: true }),
+    body: JSON.stringify({ eventId: event.eventId, ...(typeof event.discordCode === "string" ? { discordCode: event.discordCode } : { memberId: event.memberId }), ...(event.meetingId ? { meetingId: event.meetingId } : {}), occurredAt: event.occurredAt, ...(event.pairingId ? { pairingId: event.pairingId } : {}), ...(Number.isInteger(event.matchScore) ? { matchScore: event.matchScore } : {}), ...(typeof event.pin === "string" ? { pin: event.pin } : {}), ...(event.pinCheck === "offline" ? { pinCheck: "offline" } : {}), rescanSupported: true, ...(event.moduleChecks === true ? { moduleChecks: true } : {}) }),
   });
   if (response.status >= 400 && response.status < 500) {
     const contentType = response.headers.get("content-type") ?? "";
@@ -174,6 +180,12 @@ export async function sendAttendance(config, event, { fetchImpl = fetch } = {}) 
     if (typeof event.pin !== "string" && pinScanRefusals.has(body?.code)) return { accepted: false, rejected: true, status: response.status, code: body.code, error };
     if (typeof event.discordCode === "string" && codeScanRefusals.has(body?.code)) return { accepted: false, duplicate: false, codeRefused: true, status: response.status, code: body.code, error, ...(typeof body.retryAt === "string" ? { retryAt: body.retryAt } : {}), ...(Number.isInteger(body.retryAfterSeconds) ? { retryAfterSeconds: body.retryAfterSeconds } : {}) };
     if (response.status === 409 && rescanScanRefusals.has(body?.code)) return { accepted: false, duplicate: false, rescan: true, status: response.status, code: body.code, error, eventId: event.eventId };
+    // A module refused a live check-out (module SDK 1.13.0): nothing was recorded, the member stays checked in, and the
+    // scan is settled without review. Only a scan sent with moduleChecks can get this answer.
+    if (response.status === 409 && body?.code === moduleCheckOutRefusal && event.moduleChecks === true) {
+      const refusal = scanRefusalFrom({ ...body, reason: "module_refused" }) ?? { reason: "module_refused", title: "Check-out not recorded", lines: [] };
+      return { accepted: false, duplicate: false, moduleRefused: true, status: response.status, code: body.code, error, eventId: event.eventId, refusal };
+    }
     const code = typeof body?.code === "string" && permanentScanRejections.has(body.code) ? body.code : legacyRejectionCode(response.status, error);
     // A Worker that says why (no meeting open, attendance already settled) lets the kiosk show that instead of its
     // generic refusal screen. Older Workers send no reason, and the screen stays as it was.

@@ -386,9 +386,10 @@ export function createFileQueue(path, { now = Date.now, compactBytes = 1024 * 10
           // Acknowledgements are batched. A crash before the batch is written
           // resends those scans; the server dedupes them on kiosk_event_id.
           // A scan refused as a possible wrong match recorded nothing and needs no review. It is journaled as a
-          // duplicate so releases that know only these three results can still read the journal.
+          // duplicate so releases that know only these three results can still read the journal. So is a live check-out a
+          // module refused: nothing was recorded and the member saw why.
           const item = result?.rejected ? { eventId: event.eventId, result: "rejected", record: rejectionRecord(event, result) }
-            : { eventId: event.eventId, result: result?.duplicate || result?.rescan ? "duplicate" : "accepted" };
+            : { eventId: event.eventId, result: result?.duplicate || result?.rescan || result?.moduleRefused ? "duplicate" : "accepted" };
           apply({ t: "d", items: [item] });
           bufferedAcks.push(item);
           if (bufferedAcks.length >= ackBatch) { await flushAcks(); await maybeCompact(); }

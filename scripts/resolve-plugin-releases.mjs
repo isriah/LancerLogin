@@ -1,20 +1,20 @@
 #!/usr/bin/env node
 // Re-pin plugin selection entries to the highest release on one track.
 //
-//   npm run plugins:resolve -- --selection <file> [--track stable|beta|nightly] [--module <id>] [--dry-run]
+//   npm run plugins:resolve -- --selection <file> [--track stable|beta] [--module <id>] [--dry-run]
 //
 // <file> is an installation's lancerlogin.modules.json, Core's scripts/official-modules.json or a test selection. Each
 // selected entry (every entry, or only --module) must use an https://github.com/<owner>/<repository>.git source. The
 // helper lists that repository's GitHub releases with the maintainer's existing GitHub CLI login, chooses the highest
-// published, immutable release the track offers (Stable: stable; Beta: beta and stable; Nightly: nightly, beta and
-// stable), resolves its tag to the full commit SHA and writes that SHA into the entry. Tags are resolved here and never
-// stored: composition still accepts only exact commits. Nightly releases are for test installations only. Without
-// --track, each entry uses its own release track: "track": "nightly" in the entry, or stable when it has none.
+// published, immutable release the track offers (Stable: stable; Beta: beta and stable), resolves its tag to the full
+// commit SHA and writes that SHA into the entry. Tags are resolved here and never stored: composition still accepts only
+// exact commits. Without --track, every entry uses Stable, the dashboard's only track. An entry that still records the
+// retired "track": "nightly" is resolved as Stable, and the field is dropped when the entry is re-pinned.
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { newestPluginRelease, pluginReleaseKind, pluginReleaseTracks, pluginSelectionTracks } from "../packages/shared/src/release-policy.mjs";
+import { newestPluginRelease, pluginReleaseKind, pluginReleaseTracks, pluginSelectionTracks, retiredPluginSelectionTracks } from "../packages/shared/src/release-policy.mjs";
 
 const commitPattern = /^[0-9a-f]{40}$/;
 
@@ -63,10 +63,10 @@ export function resolveSelection(selection, { track, moduleId, listReleases = li
   if (!selection || typeof selection !== "object" || !Array.isArray(selection.modules)) throw new Error("The selection has no modules list");
   const entries = selection.modules.filter((entry) => moduleId === undefined || entry?.id === moduleId);
   if (!entries.length) throw new Error(moduleId ? `The selection has no module ${moduleId}` : "The selection has no modules");
-  // The entry's own track, as the dashboard stores it; composition ignores it.
-  for (const entry of selection.modules) if (entry?.track !== undefined && !pluginSelectionTracks.includes(entry.track)) throw new Error(`Module ${entry?.id} track ${JSON.stringify(entry.track)} is not supported; use "stable" or "nightly", or leave it out for stable`);
+  // An entry's own track is Stable, or the retired Nightly track, read as Stable; composition ignores it.
+  for (const entry of selection.modules) if (entry?.track !== undefined && !pluginSelectionTracks.includes(entry.track) && !retiredPluginSelectionTracks.includes(entry.track)) throw new Error(`Module ${entry?.id} track ${JSON.stringify(entry.track)} is not supported; use "stable", or leave it out`);
   const planned = entries.map((entry) => {
-    const entryTrack = track ?? entry.track ?? "stable";
+    const entryTrack = track ?? "stable";
     const repository = githubRepository(entry?.source);
     if (!repository) throw new Error(`Module ${entry?.id} source ${entry?.source} is not an https://github.com/<owner>/<repository>.git source; its releases cannot be resolved`);
     const release = newestPluginRelease(listReleases(repository), entryTrack);
@@ -74,7 +74,10 @@ export function resolveSelection(selection, { track, moduleId, listReleases = li
     const commit = resolveTag(repository, release.tag_name);
     return { entry, id: entry.id, repository, track: entryTrack, tag: release.tag_name, kind: pluginReleaseKind(release.tag_name), previous: entry.commit, commit };
   });
-  for (const plan of planned) plan.entry.commit = plan.commit;
+  for (const plan of planned) {
+    plan.entry.commit = plan.commit;
+    if (retiredPluginSelectionTracks.includes(plan.entry.track)) delete plan.entry.track;
+  }
   return planned.map(({ entry: _entry, ...result }) => result);
 }
 
@@ -89,7 +92,7 @@ function parseArguments(argv) {
     else if (argument === "--dry-run") options.dryRun = true;
     else throw new Error(`Unknown argument ${argument}`);
   }
-  if (!options.selection) throw new Error("Usage: npm run plugins:resolve -- --selection <file> [--track stable|beta|nightly] [--module <id>] [--dry-run]");
+  if (!options.selection) throw new Error("Usage: npm run plugins:resolve -- --selection <file> [--track stable|beta] [--module <id>] [--dry-run]");
   return options;
 }
 
@@ -102,7 +105,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     for (const result of results) {
       const change = result.previous === result.commit ? "unchanged" : `was ${result.previous ?? "unpinned"}`;
       console.log(`${result.id}: ${result.repository} ${result.tag} (${result.kind}) -> ${result.commit} (${change})`);
-      if (result.kind === "nightly") console.log(`  ${result.tag} is a nightly testing build. Use it only on test installations.`);
       if (commitPattern.test(result.previous ?? "") && result.previous !== result.commit) console.log("  Review the change between the two commits before deploying it.");
     }
     if (!options.dryRun) writeFileSync(path, `${JSON.stringify(selection, null, 2)}\n`);

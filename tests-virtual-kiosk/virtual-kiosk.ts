@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { expect, type APIRequestContext, type Page } from "@playwright/test";
 import { passwordProof } from "../packages/shared/src/password-key.mjs";
+import { scanDebounceMs as productionScanDebounceMs } from "../apps/kiosk/src/scanner.mjs";
+import { virtualTiming } from "../scripts/virtual-kiosk/fakes.mjs";
 
 // Helpers for the virtual kiosk scenarios. The panel (scripts/virtual-kiosk.mjs) reports each kiosk and drives its
 // virtual reader; the local Worker is called as the virtual Admin.
@@ -12,6 +14,10 @@ export type MeetingState = "in_progress" | "early" | "later" | "none_today" | "l
 export type MeetingStatus = { state: MeetingState | "missing"; title: string; startsAt: string | null; endsAt: string | null; opensAt: string | null; closesAt: string | null; scanAccepted: boolean; scanMeetingTitle: string | null; meetingCount: number };
 export type PanelStatus = { cloudOnline: boolean; apiUrl: string; dashboardUrl: string | null; adminFile: string; meeting: MeetingStatus | null; kiosks: KioskStatus[] };
 const panel = () => process.env.LANCERLOGIN_VIRTUAL_KIOSK_PANEL as string;
+// The kiosk's timing in this run: the virtual kiosk's short timing, or the Pi's with LANCERLOGIN_VIRTUAL_TIMERS=production.
+const productionTimers = process.env.LANCERLOGIN_VIRTUAL_TIMERS === "production";
+/** How long the kiosk ignores the same finger again after a scan. */
+export const scanDebounceMs = productionTimers ? productionScanDebounceMs : virtualTiming.scanDebounceMs;
 
 export async function status(request: APIRequestContext): Promise<PanelStatus> { return (await request.get(`${panel()}/api/status`)).json(); }
 export async function kiosk(request: APIRequestContext) { return (await status(request)).kiosks[0]; }
@@ -45,18 +51,32 @@ export async function kioskReady(request: APIRequestContext, timeoutMs = 30_000)
   throw new Error(`Virtual kiosk 1 was not ready within ${Math.round(timeoutMs / 1000)} s: ${failing}.`);
 }
 
-/** Signs in to the local Worker as the virtual Admin and returns a dashboard-style API caller. */
-export async function adminApi(request: APIRequestContext) {
+// One Admin session for the whole run: the Worker allows 30 sign-ins per address in 10 minutes, and the suite calls
+// adminApi far more often than that. The session is checked before reuse and signed in again only when it has ended.
+let adminSession: { apiUrl: string; cookie: string } | undefined;
+
+/**
+ * Signs in to the local Worker as the virtual Admin (once per run) and returns a dashboard-style API caller. `signIn: true`
+ * signs this request context in for real, so its cookie jar (and a browser context it belongs to) is signed in too.
+ */
+export async function adminApi(request: APIRequestContext, options: { signIn?: boolean } = {}) {
   const { apiUrl, adminFile } = await status(request);
-  const admin = JSON.parse(readFileSync(adminFile, "utf8")) as { username: string; password: string };
   const origin = "http://localhost:" + (Number(new URL(apiUrl).port) + 1);
-  const headers = { origin };
-  const params = await request.post(`${apiUrl}/auth/local/params`, { headers, data: { username: admin.username } });
-  expect(params.ok(), await params.text()).toBe(true);
-  const signIn = await request.post(`${apiUrl}/auth/local`, { headers, data: { username: admin.username, ...await passwordProof(admin.password, await params.json()) } });
-  expect(signIn.ok(), await signIn.text()).toBe(true);
+  const reusable = !options.signIn && adminSession?.apiUrl === apiUrl && (await request.get(`${apiUrl}/auth/session`, { headers: { origin, cookie: adminSession.cookie } })).ok();
+  if (!reusable) {
+    const admin = JSON.parse(readFileSync(adminFile, "utf8")) as { username: string; password: string };
+    const params = await request.post(`${apiUrl}/auth/local/params`, { headers: { origin }, data: { username: admin.username } });
+    expect(params.ok(), await params.text()).toBe(true);
+    const signIn = await request.post(`${apiUrl}/auth/local`, { headers: { origin }, data: { username: admin.username, ...await passwordProof(admin.password, await params.json()) } });
+    expect(signIn.ok(), await signIn.text()).toBe(true);
+    const cookie = signIn.headersArray().filter((header) => header.name.toLowerCase() === "set-cookie").map((header) => header.value.split(";")[0]!).find((value) => value.startsWith("lancerlogin_session="));
+    expect(cookie, "the sign-in sets a session cookie").toBeTruthy();
+    adminSession = { apiUrl, cookie: cookie! };
+  }
+  const headers = { origin, cookie: adminSession!.cookie };
   return {
     get: async (path: string) => (await request.get(`${apiUrl}${path}`, { headers })).json(),
+    put: async (path: string, data: object) => { const response = await request.put(`${apiUrl}${path}`, { headers, data }); expect(response.ok(), await response.text()).toBe(true); return response.json(); },
     patch: async (path: string, data: object) => { const response = await request.patch(`${apiUrl}${path}`, { headers, data }); expect(response.ok(), await response.text()).toBe(true); return response.json(); },
     post: async (path: string, data: object) => { const response = await request.post(`${apiUrl}${path}`, { headers, data }); expect(response.ok(), await response.text()).toBe(true); return response.json(); },
     delete: async (path: string, data: object) => { const response = await request.delete(`${apiUrl}${path}`, { headers, data }); expect(response.ok(), await response.text()).toBe(true); return response.json(); },
@@ -70,7 +90,8 @@ export async function useAuthenticationMethod(request: APIRequestContext, method
   const current = async () => (await (await request.get(`${url}health`)).json()).authenticationMethod;
   if (await current() === method) return api;
   await api.patch(`/admin/kiosks/${kioskId}/authentication-method`, { authenticationMethod: method });
-  // The kiosk picks up its configured method on its next configuration poll, at most a minute away.
+  // The kiosk picks up its configured method on its next configuration poll: seconds on the virtual kiosk, at most a
+  // minute with production timers (LANCERLOGIN_VIRTUAL_TIMERS=production).
   await expect.poll(current, { timeout: 75_000 }).toBe(method);
   return api;
 }
@@ -120,8 +141,11 @@ export async function setMeetingState(request: APIRequestContext, state: Meeting
   return (await status(request)).meeting;
 }
 
-/** One scan delivery the kiosk's link to the Worker saw: who it was for ("code" for a Discord code), and the answer. */
-export type LinkScan = { scan: string | null; status: number; forwarded: boolean };
+/**
+ * One scan delivery the kiosk's link to the Worker saw: who it was for ("code" for a Discord code), whether the kiosk sent
+ * moduleChecks (live scans only), and the answer.
+ */
+export type LinkScan = { scan: string | null; moduleChecks: boolean; status: number; forwarded: boolean };
 /** The scan deliveries the kiosk's link to the Worker has seen, in the order they arrived. */
 export async function linkScans(request: APIRequestContext): Promise<LinkScan[]> {
   return (await (await request.get(`${panel()}/api/kiosks/0/link`)).json()).scans;
@@ -130,6 +154,14 @@ export async function linkScans(request: APIRequestContext): Promise<LinkScan[]>
  * Has the kiosk's link answer its next scan deliveries itself with a refusal the kiosk does not know, so those scans stay
  * queued while the Worker stays reachable. Zero passes scans again. clearScans starts the list of deliveries over.
  */
+/**
+ * Has the kiosk's link answer its next scan deliveries as a module's kiosk hooks would (module SDK 1.13.0): a check-in
+ * notice or check-out warning added to the Worker's answer, or a refused check-out for a live scan.
+ */
+export type ModuleAnswer = { kind: "notice" | "warn" | "block"; title: string; lines: string[]; memberName?: string };
+export async function answerAsModule(request: APIRequestContext, answers: ModuleAnswer[]) {
+  await panelPost(request, "/api/kiosks/0/link", { moduleAnswers: answers, clearScans: true });
+}
 export async function refuseScanDeliveries(request: APIRequestContext, count: number, { clearScans = false } = {}) {
   await panelPost(request, "/api/kiosks/0/link", { refuseScans: count, ...(clearScans ? { clearScans: true } : {}) });
 }

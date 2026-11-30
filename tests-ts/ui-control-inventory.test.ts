@@ -54,7 +54,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "member-label-controls.tsx": { button: 6, input: 2, textarea: 1 },
   "module-access-grants.tsx": { button: 5 },
   "module-controls.tsx": { button: 5, input: 1 },
-  "plugin-management.tsx": { button: 12, input: 5, select: 1, summary: 2 },
+  "plugin-management.tsx": { button: 12, input: 5, summary: 2 },
   "module-setup-workspace.tsx": { button: 11, input: 8 },
   "pair-kiosk-dialog.tsx": { button: 6, input: 5 },
   "pin-request-indicator.tsx": { button: 2 },

@@ -167,16 +167,20 @@ test("a Pi kiosk pauses Discord codes while an earlier scan waits to sync, and t
     await page.getByRole("button", { name: "Confirm" }).click();
   };
   const deliveries = async () => (await linkScans(request)).map((item) => `${item.scan} ${!item.forwarded ? "refused by the link" : item.status < 300 ? "taken" : `answered ${item.status}`}`);
+  // Every delivery so far is N's backup scan, refused by the link: the kiosk retries it after each retry delay (seconds on
+  // the virtual kiosk), and nothing else, a code included, is sent ahead of it.
+  const onlyRefusalsOfN = async () => { const list = await deliveries(); return list.length > 0 && list.every((item) => item === "1014 refused by the link"); };
   expect((await kiosk(request)).pendingScans).toBe(0);
   await openCodeScreen(page, request);
 
-  // The server stays reachable but answers N's backup scan with a refusal the kiosk does not know, so the scan stays queued.
-  await refuseScanDeliveries(request, 1, { clearScans: true });
+  // The server stays reachable but the link answers each delivery of a scan with a refusal the kiosk does not know, until
+  // the scenario lets them through, so N's backup scan stays queued.
+  await refuseScanDeliveries(request, 100, { clearScans: true });
   try {
     await page.getByRole("button", { name: "No code? Use member ID", exact: true }).click();
     await backupScan("1014", "Test Student N");
     await expect(page.locator("#display-detail")).toHaveText("Saved for sync | Welcome", { timeout: 20_000 });
-    await expect.poll(deliveries, { timeout: 20_000 }).toEqual(["1014 refused by the link"]);
+    await expect.poll(onlyRefusalsOfN, { timeout: 20_000 }).toBe(true);
     // The server did answer, so the kiosk is online and its start screen is still the code entry.
     await expect(title(page)).toHaveText("Enter your Discord code", { timeout: 20_000 });
     await expect(page.locator("#display-notice")).toBeHidden();
@@ -190,7 +194,7 @@ test("a Pi kiosk pauses Discord codes while an earlier scan waits to sync, and t
     await expect(page.locator("#display-notice")).toHaveText("Discord codes are paused while earlier scans sync. Sign in with your member ID instead.");
     await expect(page.getByRole("button", { name: "Back to Discord code", exact: true })).toBeHidden();
     expect(await kiosk(request)).toMatchObject({ cloudOnline: true, pendingScans: 1 });
-    expect(await deliveries(), "the code never left the kiosk").toEqual(["1014 refused by the link"]);
+    expect(await onlyRefusalsOfN(), "the code never left the kiosk").toBe(true);
     expect([await arrivals("1014"), await arrivals("1016")]).toEqual([0, 0]);
 
     // O signs in with the backup method meanwhile; that scan joins the queue behind the one from N.
@@ -198,8 +202,8 @@ test("a Pi kiosk pauses Discord codes while an earlier scan waits to sync, and t
     await expect(page.locator("#display-detail")).toHaveText("Saved for sync | Welcome", { timeout: 20_000 });
   } finally { await refuseScanDeliveries(request, 0); }
 
-  // The kiosk sends the queue again once its retry delay (30 seconds) has passed, at its next check-in with the server
-  // (every minute). Both scans reach the server, and the code entry returns with no note.
+  // The kiosk sends the queue again once its retry delay has passed, at its next check-in with the server. Both scans
+  // reach the server, and the code entry returns with no note.
   await expect.poll(async () => (await kiosk(request)).pendingScans, { timeout: 120_000 }).toBe(0);
   await expect(title(page)).toHaveText("Enter your Discord code", { timeout: 30_000 });
   await expect(page.locator("#identity-value")).toBeHidden();
@@ -213,7 +217,12 @@ test("a Pi kiosk pauses Discord codes while an earlier scan waits to sync, and t
   await expect(page.locator("#display-name")).toHaveText("Test Student P", { timeout: 20_000 });
   await expect(page.locator("#display-message")).toHaveText("Welcome");
   await expect.poll(() => arrivals("1016"), { timeout: 20_000 }).toBe(1);
-  // The server got the scans in the order they were made: the one from N, the one from O, then the code.
-  await expect.poll(deliveries, { timeout: 20_000 }).toEqual(["1014 refused by the link", "1014 taken", "1015 taken", "code taken"]);
+  // The server got the scans in the order they were made: the one from N, the one from O, then the code. Before them the
+  // link refused only deliveries, at least one, and none was taken.
+  await expect.poll(async () => (await deliveries()).filter((item) => !item.endsWith(" refused by the link")), { timeout: 20_000 }).toEqual(["1014 taken", "1015 taken", "code taken"]);
+  const delivered = await deliveries();
+  const refusedFirst = delivered.slice(0, delivered.indexOf("1014 taken"));
+  expect(refusedFirst.length).toBeGreaterThanOrEqual(1);
+  expect(refusedFirst.every((item) => item.endsWith(" refused by the link")), JSON.stringify(delivered)).toBe(true);
   expect((await kiosk(request)).pendingScans).toBe(0);
 });

@@ -171,7 +171,7 @@ test("the kiosk service keeps a refusal notice up for five seconds, and an older
   assert.equal((await kiosk.json("/health")).body.pendingEvents, 0, "refused scans are never queued");
 });
 
-test("the kiosk service sends a live code scan with moduleChecks, and shows a module's notice and refusal for five seconds", { timeout: 90000 }, async t => {
+test("the kiosk service sends a live code scan with moduleChecks, and shows a module's notice for ten seconds and its refusal for twenty", { timeout: 90000 }, async t => {
   const kiosk = await runtime(t);
   const member = { id: "roster-1001", externalId: "1001", displayName: "Test Student A" };
   // A module's check-in notice on Welcome (module SDK 1.13.0).
@@ -180,13 +180,13 @@ test("the kiosk service sends a live code scan with moduleChecks, and shows a mo
   assert.deepEqual([welcome.status, welcome.body], [200, { recorded: true }]);
   assert.equal(kiosk.world.requests.at(-1).moduleChecks, true);
   const shown = (await kiosk.state()).display;
-  assert.deepEqual([shown.id, shown.noticeTitle, shown.noticeLines, shown.durationMs], ["welcome", "Your chore today: Classroom", ["Area: Classroom"], 5000]);
+  assert.deepEqual([shown.id, shown.noticeTitle, shown.noticeLines, shown.durationMs], ["welcome", "Your chore today: Classroom", ["Area: Classroom"], 10000]);
 
   // A module refused the check-out: amber notice, the member's name and the module's line, nothing queued.
   kiosk.world.answer = { status: 409, body: { error: "Finish your chore first", code: "module_check_out_refused", reason: "module_refused", moduleId: "chores", title: "Finish your chore first", lines: ["Classroom: tick it Done in Notion, or ask a coach to release you."], member } };
   const refused = await kiosk.json("/identity/code", { code: "804615" });
   assert.deepEqual([refused.status, refused.body], [200, { recorded: false, rejected: true }]);
   const notice = (await kiosk.state()).display;
-  assert.deepEqual([notice.id, notice.message, notice.name, notice.detail, notice.tone, notice.durationMs], ["scan_notice", "Finish your chore first", "Test Student A", "Classroom: tick it Done in Notion, or ask a coach to release you.", "notice", 5000]);
+  assert.deepEqual([notice.id, notice.message, notice.name, notice.detail, notice.tone, notice.durationMs], ["scan_notice", "Finish your chore first", "Test Student A", "Classroom: tick it Done in Notion, or ask a coach to release you.", "notice", 20000]);
   assert.equal((await kiosk.json("/health")).body.pendingEvents, 0, "a refused check-out is never queued");
 });

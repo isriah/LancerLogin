@@ -6,6 +6,7 @@ import type { CleanupStep } from "./module-cleanup.ts";
 import type { DiscordModuleInteractionHandler } from "./module-discord.ts";
 import type { FirstDataService } from "./first-data.ts";
 import type { NotionService } from "./module-notion.ts";
+import type { NotionJson } from "./notion-client.ts";
 import type { ModuleEmailMessage } from "./module-email.ts";
 import type { ReportProjectionHandler } from "./module-reporting.ts";
 
@@ -180,7 +181,15 @@ export type KioskScanContext = {
   readonly occurredAt: string;
   readonly localDate: string;
   readonly timeZone: string;
+  /**
+   * Check-out only (SDK 1.14.0): read one row of a Notion database the module declared with `pages.retrieve`, through
+   * Core's connection, so a hook can confirm what it is about to refuse. Meant for one read per scan (not enforced; each read is a Notion request) inside the hook's time limit;
+   * it throws like `services.notion.page`, and a module should treat a throw or a slow answer as "unknown".
+   */
+  readonly notion?: KioskNotionReader;
 };
+/** What a kiosk check-out hook may read from Notion: one row of a declared database, nothing else. */
+export type KioskNotionReader = { page(bindingId: string, pageId: string): Promise<NotionJson> };
 /** Plain text for the kiosk screen, never HTML: a title of at most 60 characters and at most 2 lines of at most 80. Core cuts anything longer. */
 export type KioskScanNotice = { readonly title: string; readonly lines: readonly string[] };
 /** What a module decides about a kiosk check-out: record it, record it with a notice on Goodbye, or refuse it with the notice. */

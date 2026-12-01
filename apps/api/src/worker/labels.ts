@@ -4,12 +4,13 @@ import { policyChangeImpact } from "../attendance-impact.ts";
 import { HttpError } from "../http-error.ts";
 import { type Env, auditStatement, authorizedRead, parseJson, previewResponse, requireDatabase, requireRole, response, sha256Hex, writeAudit } from "./core.ts";
 import { policyData, policyStateDigest } from "./policy-data.ts";
+import { labelColorSql } from "./discord-label-roles.ts";
 
 type LabelMutation = { memberId: string; label: string; action?: "add" | "remove"; effectiveDate?: string };
 export async function labels(request: Request, env: Env): Promise<Response> {
   if (request.method === "GET") {
     const [, [catalog, history, periods, rules, settings, audiences]] = await authorizedRead(request, env, ["admin", "operator"], async () => { const db = requireDatabase(env); return Promise.all([
-      db.prepare("SELECT l.id, l.name, l.active, l.formula_enabled AS formulaEnabled, EXISTS (SELECT 1 FROM discord_label_role_mappings x WHERE x.installation_id = l.installation_id AND x.label_id = l.id) AS discordLinked FROM member_labels l WHERE l.installation_id = 'primary' ORDER BY l.name COLLATE NOCASE").all(),
+      db.prepare(`SELECT l.id, l.name, l.active, l.formula_enabled AS formulaEnabled, EXISTS (SELECT 1 FROM discord_label_role_mappings x WHERE x.installation_id = l.installation_id AND x.label_id = l.id) AS discordLinked, ${labelColorSql} AS color FROM member_labels l WHERE l.installation_id = 'primary' ORDER BY l.name COLLATE NOCASE`).all(),
       db.prepare("SELECT c.id, c.member_id AS memberId, m.external_id AS externalMemberId, c.label_id AS labelId, c.action, c.effective_date AS effectiveDate, c.created_at AS createdAt, c.source FROM member_label_changes c JOIN members m ON m.id = c.member_id AND m.installation_id = c.installation_id WHERE c.installation_id = 'primary' ORDER BY c.effective_date, c.created_at, c.id").all(),
       db.prepare("SELECT id, label_id AS labelId, starts_on AS startsOn, ends_on AS endsOn, meetings_per_week AS meetingsPerWeek FROM label_attendance_rules WHERE installation_id = 'primary' AND rule_type = 'weekly_count' AND starts_on IS NOT NULL AND ends_on IS NOT NULL ORDER BY starts_on").all(),
       db.prepare("SELECT id, label_id AS labelId, starts_on AS startsOn, ends_on AS endsOn, rule_type AS ruleType, threshold_percent AS thresholdPercent, meetings_per_week AS meetingsPerWeek, excused_handling AS excusedHandling FROM label_attendance_rules WHERE installation_id = 'primary' ORDER BY label_id, starts_on").all(),

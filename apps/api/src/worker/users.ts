@@ -2,6 +2,7 @@ import { passwordHashFromCredential } from "../runtime-security.ts";
 import { HttpError } from "../http-error.ts";
 import { reloadRequired, validPasswordCredential } from "./auth.ts";
 import { type Env, type Role, parseJson, requireDatabase, requireRole, response, validEmail } from "./core.ts";
+import { keepsPasswordAdminSql, lastPasswordAdminRefusal } from "./password-admins.ts";
 
 export async function users(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
@@ -49,10 +50,14 @@ export async function updateUser(request: Request, env: Env, userId: string): Pr
   const passwordHash = input.localPasswordKey !== undefined ? await passwordHashFromCredential(input.localPasswordKey) ?? null : null; const now = new Date().toISOString();
   // A password reset clears any failed-login lock. A reset or deactivation bumps the session epoch, revoking existing sessions.
   const revokeSessions = passwordHash !== null || input.active === false ? 1 : 0;
-  await db.batch([
-    db.prepare("UPDATE users SET role = COALESCE(?, role), active = COALESCE(?, active), password_hash = COALESCE(?, password_hash), failed_login_count = CASE WHEN ? IS NULL THEN failed_login_count ELSE 0 END, locked_until = CASE WHEN ? IS NULL THEN locked_until ELSE NULL END, session_epoch = session_epoch + ?, member_id = CASE WHEN ? = 1 THEN ? ELSE member_id END, email = CASE WHEN ? = 1 THEN ? ELSE email END WHERE installation_id = 'primary' AND id = ?").bind(input.role ?? null, input.active === undefined ? null : input.active ? 1 : 0, passwordHash, passwordHash, passwordHash, revokeSessions, input.memberId === undefined ? 0 : 1, input.memberId?.trim() || null, emailChanged ? 1 : 0, email ?? null, userId),
-    db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', ?, 'user.updated', 'user', ?, ?, ?)").bind(crypto.randomUUID(), principal.userId, userId, JSON.stringify({ role: input.role, active: input.active, passwordReset: passwordHash !== null, memberId: input.memberId, ...(emailChanged ? { emailChanged: true, hasGoogle: Boolean(email) } : {}) }), now),
+  // Deactivating or demoting is refused inside the write when it would leave nobody able to sign in with a password.
+  const removesAdmin = input.active === false || (input.role !== undefined && input.role !== "admin") ? 1 : 0;
+  const written = await db.batch([
+    db.prepare(`UPDATE users SET role = COALESCE(?, role), active = COALESCE(?, active), password_hash = COALESCE(?, password_hash), failed_login_count = CASE WHEN ? IS NULL THEN failed_login_count ELSE 0 END, locked_until = CASE WHEN ? IS NULL THEN locked_until ELSE NULL END, session_epoch = session_epoch + ?, member_id = CASE WHEN ? = 1 THEN ? ELSE member_id END, email = CASE WHEN ? = 1 THEN ? ELSE email END WHERE installation_id = 'primary' AND id = ? AND ${keepsPasswordAdminSql}`).bind(input.role ?? null, input.active === undefined ? null : input.active ? 1 : 0, passwordHash, passwordHash, passwordHash, revokeSessions, input.memberId === undefined ? 0 : 1, input.memberId?.trim() || null, emailChanged ? 1 : 0, email ?? null, userId, removesAdmin),
+    // changes() is the UPDATE's count: a refused change leaves no audit row.
+    db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', ?, 'user.updated', 'user', ?, ?, ? WHERE changes() > 0").bind(crypto.randomUUID(), principal.userId, userId, JSON.stringify({ role: input.role, active: input.active, passwordReset: passwordHash !== null, memberId: input.memberId, ...(emailChanged ? { emailChanged: true, hasGoogle: Boolean(email) } : {}) }), now),
   ]);
+  if (written[0]?.meta?.changes === 0) throw new HttpError(409, lastPasswordAdminRefusal);
   const user = await db.prepare("SELECT id, email, local_username AS localUsername, member_id AS memberId, role, active, created_at AS createdAt FROM users WHERE installation_id = 'primary' AND id = ?").bind(userId).first<{ id: string; email?: string | null; localUsername?: string | null; memberId?: string | null; role: Role; active: number; createdAt: string }>();
   return response({ ok: true, user: user ? { ...user, email: user.email ?? null, localUsername: user.localUsername ?? null, memberId: user.memberId ?? null, active: Boolean(user.active) } : undefined });
 }

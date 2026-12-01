@@ -110,7 +110,7 @@ async function codeRuntime(t, { settings }) {
       if (world.failing) { status = 503; data = { error: "Service unavailable" }; }
       else if (input.discordCode === undefined && world.stuck === "refused") { status = 404; data = { error: "Not found" }; }
       else if (input.discordCode === undefined && world.stuck === "error") { status = 503; data = { error: "Service unavailable" }; }
-      else if (input.discordCode === undefined) { world.attendance.push(input); data = { eventId: input.eventId, accepted: true, action: "check_in" }; }
+      else if (input.discordCode === undefined) { world.attendance.push(input); data = { eventId: input.eventId, accepted: true, action: "check_in", ...(world.notices ? { notices: world.notices } : {}) }; }
       else if (world.settings.discordCode !== true) { status = 409; data = { error: "This kiosk does not take Discord codes.", code: "code_not_enabled" }; }
       else if (world.throttled) { status = 429; data = { error: "Too many wrong codes. Try again in 1 minute.", code: "code_throttled", retryAt: new Date(Date.now() + 60_000).toISOString(), retryAfterSeconds: 60 }; }
       else if (!world.codes.has(input.discordCode)) { status = 403; data = { error: "That code is wrong or has expired. Run /code in Discord for a new one.", code: "code_invalid" }; }
@@ -385,4 +385,37 @@ test("the reachability check is one unauthenticated request for the Worker's hea
   reply = json(200, { ok: true, service: "something-else" }); assert.equal(await workerReachable(config, { fetchImpl }), false);
   reply = json(503, { ok: true, service: "lancerlogin-api" }); assert.equal(await workerReachable(config, { fetchImpl }), false);
   reply = () => { throw new TypeError("fetch failed"); }; assert.equal(await workerReachable(config, { fetchImpl }), false);
+});
+
+// A module's notice (module SDK 1.13.0) on a member ID kiosk's Welcome: ten seconds on screen, or until a tap closes it.
+// The service closes only the screen the tap was for, never a newer one, and never a screen without a module's text.
+test("a tap closes a module's notice early, and only the screen it was meant for", { timeout: 90000 }, async t => {
+  const f = await codeRuntime(t, { settings: { authenticationMethod: "member_id", memberLookup: "entry", requirePin: false, pinLockout: lockout, discordCode: false, discordCodeBackup: "offline" } });
+  const kiosk = await f.start();
+  const state = async () => (await kiosk.json("/display-state")).body;
+  await until(async () => { const value = await state(); return value.authenticationMethod === "member_id" && value.cloudOnline === true && value.display.id === "ready"; }, "the kiosk loaded member ID mode and reached the cloud");
+  const dismiss = async updatedAt => (await kiosk.json("/display/dismiss", { updatedAt })).body.dismissed;
+
+  // A plain Welcome is not closed by a tap: it has no module's text.
+  assert.equal((await kiosk.json("/identity", { method: "member_id", memberId: "1012", confirmed: true })).status, 202);
+  await until(async () => (await state()).display.id === "welcome", "the plain Welcome showed");
+  const plain = (await state()).display;
+  assert.equal(await dismiss(plain.updatedAt), false);
+  await until(async () => (await state()).display.id === "ready", "the plain Welcome ended");
+
+  f.world.notices = [{ moduleId: "chores", title: "Your chore today: Sweep the shop floor", lines: ["Area: Machine shop"] }];
+  assert.equal((await kiosk.json("/identity", { method: "member_id", memberId: "1013", confirmed: true })).status, 202);
+  await until(async () => (await state()).display.noticeTitle !== undefined, "the Welcome with the notice showed");
+  const shown = (await state()).display;
+  assert.deepEqual([shown.id, shown.noticeTitle, shown.noticeLines, shown.durationMs], ["welcome", "Your chore today: Sweep the shop floor", ["Area: Machine shop"], 10000]);
+  // A tap meant for another screen, or with no screen named, changes nothing.
+  for (const other of [plain.updatedAt, undefined, 5, "x".repeat(40)]) assert.equal(await dismiss(other), false);
+  assert.equal((await state()).display.updatedAt, shown.updatedAt);
+  // The tap for this screen returns to the start straight away, long before its ten seconds.
+  assert.equal(await dismiss(shown.updatedAt), true);
+  const after = (await state()).display;
+  assert.deepEqual([after.id, after.message], ["ready", "Enter member ID"]);
+  assert.equal(await dismiss(shown.updatedAt), false);
+  // A body that is not JSON is answered, not a crash.
+  assert.equal((await kiosk.request("/display/dismiss", undefined, "POST")).status, 200);
 });

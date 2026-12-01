@@ -2,12 +2,15 @@
 import { spawn } from "node:child_process";
 import { clientPasswordHash, minimumPasswordLength } from "../packages/shared/src/password-hash.mjs";
 import { derivePasswordKey, newPasswordSalt } from "../packages/shared/src/password-key.mjs";
+import { localRecoverySql } from "./local-recovery-sql.mjs";
 import { verifyCloudflareAccountToken } from "./select-cloudflare-account.mjs";
+import { wranglerSpawn } from "./wrangler-command.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, index, all) => value.startsWith("--") ? [...pairs, [value.slice(2), all[index + 1]]] : pairs, []));
-const database = args.database; const username = args.username?.toLowerCase();
-if (!database || !/^[a-z][a-z0-9-]{2,62}$/.test(database) || !username || !/^[a-z0-9._-]{3,64}$/.test(username)) {
-  console.error("Usage: npm run reset-password -- --database <installation-slug-data> --username <local-username>"); process.exit(2);
+const database = args.database; const username = args.username?.toLowerCase(); const email = args.email?.toLowerCase();
+// Both values end up in SQL, so each is limited to characters that cannot end a quoted string.
+if (!database || !/^[a-z][a-z0-9-]{2,62}$/.test(database) || !username || !/^[a-z0-9._-]{3,64}$/.test(username) || ("email" in args && !/^[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,63}$/.test(email ?? ""))) {
+  console.error("Usage: npm run reset-password -- --database <installation-slug-data> --username <local-username> [--email <google-admin-email>]"); process.exit(2);
 }
 if (!process.stdin.isTTY) { console.error("Password reset requires an interactive terminal."); process.exit(2); }
 const apiToken = process.env.CLOUDFLARE_API_TOKEN;
@@ -32,7 +35,8 @@ if (password !== confirmation || password.length < minimumPasswordLength) { cons
 // The same `scrypt-c` row the dashboard produces: scrypt runs here, and D1 stores only SHA-256("lancerlogin:password:v2" + K).
 const salt = newPasswordSalt();
 const hash = await clientPasswordHash(salt, await derivePasswordKey(password, salt));
-const command = `UPDATE users SET password_hash = '${hash}', failed_login_count = 0, locked_until = NULL WHERE installation_id = 'primary' AND local_username = '${username}'; SELECT changes() AS passwords_reset;`;
-const executable = process.platform === "win32" ? "npx.cmd" : "npx";
-const child = spawn(executable, ["wrangler", "d1", "execute", database, "--remote", "--command", command], { stdio: "inherit", shell: false, env: { ...process.env, CLOUDFLARE_ACCOUNT_ID: accountId } });
+const command = localRecoverySql({ username, email, hash });
+const wrangler = wranglerSpawn(["d1", "execute", database, "--remote", "--command", command]);
+const child = spawn(wrangler.command, wrangler.args, { stdio: "inherit", shell: false, env: { ...process.env, CLOUDFLARE_ACCOUNT_ID: accountId } });
+child.on("error", (error) => { console.error(`Wrangler could not be started: ${error.message}`); process.exit(1); });
 child.on("exit", (code) => process.exit(code ?? 1));

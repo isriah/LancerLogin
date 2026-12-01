@@ -11,6 +11,7 @@ import { discordCommandStatus } from "./discord-commands.ts";
 import { discordConfiguration, discordRequest } from "./discord-core.ts";
 import { type IntegrationProvider, type IntegrationRecord, discordInteractionsUrl, googleCalendarAuthorizationRecord, googleCalendarRedirectUri, googleRedirectUri, integrationFlagColumns, integrationFlagSqlColumns, integrationFlags, integrationIsEnabled, integrationProviders, integrationRecord, markIntegrationVerified, optionalPublicUrl, requireIntegrationConfigured, requireIntegrationEnabled, validateIntegration } from "./integration-support.ts";
 import { firstDataDeps, notionDeps } from "./module-runtime.ts";
+import { googleOffRefusal, passwordAdminExistsSql, requireLocalAdminSignIn } from "./password-admins.ts";
 
 async function googleCalendarIntegrationStatus(env: Env) {
   const db = requireDatabase(env); const [record, queue] = await Promise.all([
@@ -178,22 +179,39 @@ export async function integrationCapabilities(request: Request, env: Env): Promi
   const googleCalendarEnabled = Boolean(calendar?.enabled);
   return response({ integrations: { ...Object.fromEntries([...integrationProviders].map((provider) => [provider, { enabled: Boolean(flags[integrationFlagColumns[provider]]), configured: Boolean(flags[integrationFlagColumns[provider]]) && Boolean(verified.get(provider)) }])), google_calendar: { enabled: googleCalendarEnabled, configured: googleCalendarEnabled && Boolean(calendar?.verifiedAt) } } });
 }
-async function requireLocalAdminSignIn(db: D1Database): Promise<void> {
-  const localAdmin = await db.prepare("SELECT id FROM users WHERE installation_id = 'primary' AND role = 'admin' AND active = 1 AND password_hash IS NOT NULL LIMIT 1").first();
-  if (!localAdmin) throw new HttpError(409, "Google OAuth cannot be disabled because no active Admin has a usable local sign-in");
+/**
+ * N18: when Google is the only sign-in method, new credentials that Google rejects would lock every Admin out once their
+ * sessions end, so Google is asked first. The token endpoint authenticates the client before it looks at the code: a made-up
+ * code answers `invalid_grant` only for a valid client ID and secret, and `redirect_uri_mismatch` when this installation's
+ * callback is not an authorized redirect URI. One subrequest and no stored state; anything else keeps the saved credentials.
+ */
+async function requireGoogleAcceptsClient(env: Env, secret: Record<string, string>): Promise<void> {
+  const kept = "The saved Google credentials were kept, because Google is this installation's only sign-in method.";
+  let answer: { error?: unknown };
+  try {
+    const result = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ code: "lancerlogin-credential-check", client_id: secret.clientId!, client_secret: secret.clientSecret!, redirect_uri: googleRedirectUri(env), grant_type: "authorization_code" }) });
+    answer = await result.json().catch(() => ({})) as { error?: unknown };
+  } catch { throw new HttpError(502, `Google could not be reached to check these credentials. ${kept} Try again.`); }
+  if (answer.error === "invalid_grant") return;
+  if (answer.error === "redirect_uri_mismatch") throw new HttpError(400, `Google does not allow ${googleRedirectUri(env)} as a redirect URI for this client. Add it as an authorized redirect URI in Google Cloud, then save again. ${kept}`);
+  if (["invalid_client", "unauthorized_client", "deleted_client", "disabled_client"].includes(String(answer.error))) throw new HttpError(400, `Google rejected this client ID or client secret. ${kept}`);
+  throw new HttpError(502, `Google could not check these credentials. ${kept} Try again.`);
 }
 export async function integrationConfiguration(request: Request, env: Env, provider: IntegrationProvider): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
   if (request.method === "PATCH") {
     const input = await parseJson<{ enabled?: boolean }>(request); if (typeof input.enabled !== "boolean") throw new HttpError(400, "enabled must be true or false");
     if (provider === "google" && !input.enabled) await requireLocalAdminSignIn(db);
-    const column = integrationFlagSqlColumns[provider]; const statements = [db.prepare(`UPDATE installations SET ${column} = ? WHERE id = 'primary'`).bind(input.enabled ? 1 : 0)];
+    // Turning Google off is written only while an Admin can still sign in with a password, checked inside the write.
+    const googleOff = provider === "google" && !input.enabled; const guard = googleOff ? ` AND ${passwordAdminExistsSql()}` : "";
+    const column = integrationFlagSqlColumns[provider]; const statements = [db.prepare(`UPDATE installations SET ${column} = ? WHERE id = 'primary'${guard}`).bind(input.enabled ? 1 : 0)];
     if (!input.enabled) statements.push(db.prepare("DELETE FROM integration_verification_challenges WHERE installation_id = 'primary' AND provider = ?").bind(provider));
     if (provider === "discord" && !input.enabled) statements.push(db.prepare("UPDATE organization_settings SET discord_anomaly_reports_enabled = 0, discord_anomaly_reports_enabled_at = NULL WHERE installation_id = 'primary'"));
-    if (provider === "google") statements.push(db.prepare(`UPDATE installations SET auth_mode = CASE WHEN ? = 1 AND auth_mode = 'local' THEN 'both' WHEN ? = 0 AND auth_mode = 'both' THEN 'local' ELSE auth_mode END WHERE id = 'primary'`).bind(input.enabled ? 1 : 0, input.enabled ? 1 : 0));
+    if (provider === "google") statements.push(db.prepare(`UPDATE installations SET auth_mode = CASE WHEN ? = 1 AND auth_mode = 'local' THEN 'both' WHEN ? = 0 AND auth_mode IN ('both', 'google') THEN 'local' ELSE auth_mode END WHERE id = 'primary'${guard}`).bind(input.enabled ? 1 : 0, input.enabled ? 1 : 0));
     // Turning Discord back on queues what Sync all would, in this batch: nothing was queued for it while it was off.
     if (provider === "discord" && input.enabled) statements.push(...calendarCatchUp(db, "discord", new Date().toISOString(), principal.userId).statements);
-    await db.batch(statements); await writeAudit(db, principal, input.enabled ? "integration.enabled" : "integration.disabled", "integration", provider);
+    const written = await db.batch(statements); if (googleOff && written[0]?.meta?.changes === 0) throw new HttpError(409, googleOffRefusal);
+    await writeAudit(db, principal, input.enabled ? "integration.enabled" : "integration.disabled", "integration", provider);
     return response({ provider, enabled: input.enabled });
   }
   if (request.method === "DELETE") {
@@ -215,11 +233,18 @@ export async function integrationConfiguration(request: Request, env: Env, provi
         db.prepare("DELETE FROM encrypted_integrations WHERE installation_id = 'primary' AND provider = 'discord' AND ciphertext IS ?").bind(record?.ciphertext ?? null),
       ]);
       if ((results[0] as D1Result<{ held?: number }> | undefined)?.results?.[0]?.held === 0) throw new HttpError(409, "The Discord credentials were changed by another request while the integration was being removed. Nothing was changed by this request. Reload the page and try again.");
-    } else await db.batch([db.prepare("DELETE FROM integration_verification_challenges WHERE installation_id = 'primary' AND provider = ?").bind(provider), db.prepare("DELETE FROM encrypted_integrations WHERE installation_id = 'primary' AND provider = ?").bind(provider), db.prepare(`UPDATE installations SET ${integrationFlagSqlColumns[provider]} = 0 WHERE id = 'primary'`), ...(provider === "google" ? [db.prepare("UPDATE installations SET auth_mode = 'local' WHERE id = 'primary'")] : [])]);
+    } else {
+      // Removing Google is written only while an Admin can still sign in with a password, checked inside the write.
+      const guard = provider === "google" ? ` AND ${passwordAdminExistsSql()}` : "";
+      const written = await db.batch([db.prepare(`UPDATE installations SET ${integrationFlagSqlColumns[provider]} = 0 WHERE id = 'primary'${guard}`), db.prepare(`DELETE FROM integration_verification_challenges WHERE installation_id = 'primary' AND provider = ?${guard}`).bind(provider), db.prepare(`DELETE FROM encrypted_integrations WHERE installation_id = 'primary' AND provider = ?${guard}`).bind(provider), ...(provider === "google" ? [db.prepare(`UPDATE installations SET auth_mode = 'local' WHERE id = 'primary'${guard}`)] : [])]);
+      if (provider === "google" && written[0]?.meta?.changes === 0) throw new HttpError(409, googleOffRefusal);
+    }
     await writeAudit(db, principal, "integration.removed", "integration", provider); return response({ configured: false, provider });
   }
   if (!env.INTEGRATION_KEY) throw new HttpError(503, "Integration encryption is not configured");
-  const existing = await integrationRecord(env, provider); const secret = validateIntegration(provider, await parseJson<Record<string, unknown>>(request)); const encrypted = await sealIntegrationSecret(env, secret); const now = new Date().toISOString();
+  const existing = await integrationRecord(env, provider); const secret = validateIntegration(provider, await parseJson<Record<string, unknown>>(request));
+  if (provider === "google" && (await db.prepare("SELECT auth_mode AS authMode FROM installations WHERE id = 'primary'").first<{ authMode?: string }>())?.authMode === "google") await requireGoogleAcceptsClient(env, secret);
+  const encrypted = await sealIntegrationSecret(env, secret); const now = new Date().toISOString();
   if (provider === "discord") return saveDiscordCredentials(env, db, principal, existing, secret, encrypted, now);
   await db.batch([
     db.prepare("INSERT INTO encrypted_integrations (id, installation_id, provider, ciphertext, iv, verified_at, updated_at) VALUES (?, 'primary', ?, ?, ?, NULL, ?) ON CONFLICT(installation_id, provider) DO UPDATE SET ciphertext = excluded.ciphertext, iv = excluded.iv, verified_at = NULL, key_version = key_version + 1, updated_at = excluded.updated_at").bind(crypto.randomUUID(), provider, encrypted.ciphertext, encrypted.iv, now),

@@ -1,9 +1,9 @@
 // The kiosk's frame (brand row, main area, footer), the settings PIN pad and the result screen.
-import { useRef, useState, type ReactNode } from "react";
-import type { KioskDisplay } from "../../../kiosk/src/kiosk-presentation.mjs";
+import { useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { closesOnTap, type KioskDisplay } from "../../../kiosk/src/kiosk-presentation.mjs";
 import { settingsPinMaxLength } from "./settings-pin.ts";
 import { Keypad, usePhysicalKeys } from "./on-screen-keys.tsx";
-import { maintenanceHoldMs } from "./kiosk-flow.ts";
+import { maintenanceHoldMs, moduleNoticeBox } from "./kiosk-flow.ts";
 
 export type Brand = { organizationName: string; logoData?: string };
 
@@ -59,13 +59,23 @@ export function PinPad({ title, detail, error, note, onSubmit, onCancel, submitL
   </div>;
 }
 
+/** The result screen. A module's notice or refusal shows in the notice box, with a bar for the time left; a tap closes it. */
 export function ResultView({ display }: { display: KioskDisplay }) {
-  const detail = [display.detail, display.meetingTitle].filter(Boolean).join(" · ");
-  return <div className="wk-result" data-tone={display.tone} data-state={display.id} role="status">
-    <div className={`wk-ring wk-ring-${display.tone}`} aria-hidden="true" />
+  const box = moduleNoticeBox(display);
+  const detail = [box?.refusal ? undefined : display.detail, display.meetingTitle].filter(Boolean).join(" · ");
+  // Text only, never markup: React sets each line as a text node.
+  return <div className={`wk-result${box ? " wk-result-module" : ""}`} data-tone={display.tone} data-state={display.id} role="status">
+    {!box && <div className={`wk-ring wk-ring-${display.tone}`} aria-hidden="true" />}
     <h1 className="wk-title">{display.message}</h1>
     {display.name && <p className="wk-result-name">{display.name}</p>}
     {detail && <p className={display.tone === "success" ? "wk-meeting" : "wk-sub"}>{detail}</p>}
+    {box && <div className={`wk-notice${box.warn ? " wk-notice-warn" : ""}`}>
+      <strong className="wk-notice-title">{box.heading}</strong>
+      {box.lines.map((line, index) => <span key={index} className={`wk-notice-line${box.refusal ? " wk-notice-plain" : ""}`}>{line}</span>)}
+    </div>}
+    {box && closesOnTap(display) && display.durationMs ? <div key={display.updatedAt} className={`wk-timer${box.warn ? " wk-timer-warn" : ""}`}>
+      <i aria-hidden="true"><b style={{ "--wk-time-ms": `${display.durationMs}ms` } as CSSProperties} /></i><span>Tap to close</span>
+    </div> : null}
   </div>;
 }
 

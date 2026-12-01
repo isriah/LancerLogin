@@ -9,8 +9,6 @@ import { createFingerprintResetStore } from "../apps/kiosk/src/fingerprint-reset
 import { createFingerprintResetClient } from "../apps/kiosk/src/fingerprint-reset-client.mjs";
 import { freshFingerprintSource } from "../apps/kiosk/src/fingerprint-source.mjs";
 import { enrollFingerprint } from "../apps/kiosk/src/fingerprint-enrollment.mjs";
-import { createFingerprintSync } from "../apps/kiosk/src/fingerprint-sync.mjs";
-import { createFingerprintIdentityStore } from "../apps/kiosk/src/fingerprint-identity-store.mjs";
 import { acquireFingerprintStateLock } from "../apps/kiosk/src/fingerprint-state-lock.mjs";
 
 async function fixture(context) {
@@ -131,16 +129,6 @@ test("reset client uses bounded authenticated reset-only routes and sanitizes pr
   for (const fetchImpl of [async () => new Response("synthetic-private-details", { status: 403 }), async () => new Response("x".repeat(4097))]) {
     await assert.rejects(createFingerprintResetClient(config, { fetchImpl }).commands(), error => !error.message.includes("synthetic-private-details"));
   }
-});
-
-test("reset permanently pauses initialized peer sharing without provider or sensor access", async context => {
-  const current = await fixture(context), directory = join(current.directory, "peer");
-  const binding = { installationId: "synthetic-installation", ...current.config };
-  const identities = createFingerprintIdentityStore(join(directory, "identity.json"), binding); await identities.setEnabled(true);
-  let calls = 0;
-  const controller = createFingerprintSync({ directory, config: current.config, mappings: current.mappings, sensor: {}, templates: {}, withSensor: () => assert.fail("No reset reader operation"), fetchRoster: () => assert.fail("No reset roster operation"),
-    client: { configuration: async () => { calls++; throw new Error("Synthetic offline"); } } });
-  await controller.stopForReset(); assert.equal((await identities.status()).enabled, false); assert.equal((await controller.tick()).status, "reset"); assert.equal(calls, 0);
 });
 
 test("local mapping edits preserve retired review markers and cannot fabricate a new enrollment or stable identity", async context => {

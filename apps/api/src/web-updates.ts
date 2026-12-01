@@ -187,7 +187,8 @@ export async function startWebUpdate(env: WebUpdateEnv, input: Record<string, un
   }
   return updateView(await requestRow(env, row.id), env);
 }
-const maintenanceSql = "SELECT id FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1 LIMIT 1";
+/** Any row means an update has suspended writes. */
+export const maintenanceSql = "SELECT id FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1 LIMIT 1";
 export async function webUpdateMaintenance(env: WebUpdateEnv): Promise<boolean> {
   if (!env.DB) return false;
   return Boolean(await db(env).prepare(maintenanceSql).first());

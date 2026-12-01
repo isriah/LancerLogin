@@ -32,7 +32,7 @@ test("integration secrets are encrypted and status never discloses saved values"
 });
 
 test("local recovery tool requires hidden interactive input and adopter D1 authorization", async () => {
-  const tool = await readFile("scripts/reset-local-password.mjs", "utf8");
+  const tool = await readFile("scripts/reset-local-password.mjs", "utf8") + await readFile("scripts/local-recovery-sql.mjs", "utf8");
   const guide = await readFile("docs/LOCAL-RECOVERY.md", "utf8");
   assert.match(tool, /isTTY/);
   assert.match(tool, /setRawMode/);

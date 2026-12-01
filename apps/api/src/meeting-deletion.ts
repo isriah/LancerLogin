@@ -38,7 +38,10 @@ export async function restoreMeetingDeletion(db: D1Database, deletion: MeetingDe
   try {
     return (await db.batch([guard, db.prepare("UPDATE meetings SET deleted_at = NULL WHERE installation_id='primary' AND deleted_at=? AND id IN (SELECT value FROM json_each(?))").bind(deletion.deletedAt, ids), ...after])).slice(2);
   } catch (error) {
-    if (error instanceof Error && error.message.includes(marker)) throw new HttpError(409, "Meetings changed or their attendance windows now overlap. Nothing was restored. Refresh the meeting list before continuing.");
-    throw error;
+    if (!(error instanceof Error) || !error.message.includes(marker)) throw error;
+    // Only after a refusal: say so when the reason is that an Admin deleted one of these meetings' data.
+    const purged = await db.prepare("SELECT 1 AS purged FROM audit_log WHERE installation_id='primary' AND action='meeting.data_deleted' AND target_id IN (SELECT value FROM json_each(?)) LIMIT 1").bind(ids).first<{ purged: number }>();
+    if (purged) throw new HttpError(409, "The data of one of these meetings was deleted, so they can't be restored. Nothing was restored.");
+    throw new HttpError(409, "Meetings changed or their attendance windows now overlap. Nothing was restored. Refresh the meeting list before continuing.");
   }
 }

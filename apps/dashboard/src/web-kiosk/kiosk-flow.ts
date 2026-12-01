@@ -2,7 +2,7 @@
 // code from the address, the attendance steps (Discord code, or entry or search, confirm, sending, result) and how API
 // answers display.
 import type { CSSProperties } from "react";
-import { kioskDisplayForAttendance, kioskDisplayForQueuedScan, kioskDisplayForRefusal, kioskState, type KioskDisplay, type ScanRefusal } from "../../../kiosk/src/kiosk-presentation.mjs";
+import { attendanceNoticeFrom, closesOnTap, kioskDisplayForAttendance, moduleRefusalRows, kioskDisplayForQueuedScan, kioskDisplayForRefusal, kioskState, type KioskDisplay, type ScanRefusal } from "../../../kiosk/src/kiosk-presentation.mjs";
 import { findMemberById, membersUseNumericIds } from "../../../../packages/shared/src/member-lookup.mjs";
 import { normalizePairingCode, pairingCodeAlphabet, validWebPairingCode } from "../../../../packages/shared/src/pairing-code.mjs";
 import { brandTheme } from "../theme.ts";
@@ -230,6 +230,8 @@ export function flowReducer(flow: Flow, action: FlowAction, home: IdleMode = "lo
   const start = startFlowFor(home);
   switch (action.type) {
     case "key":
+      // Typing during a module's notice or refusal (up to 20 s) starts the next member's entry instead of being lost.
+      if (flow.step === "result" && closesOnTap(flow.display)) return flowReducer(start, action, home);
       if (flow.step === "code") return flow.digits.length < discordCodeLength && /^\d$/.test(action.key) ? { step: "code", digits: flow.digits + action.key } : flow;
       return flow.step === "entry" && flow.text.length < maxEntryLength ? { step: "entry", text: flow.text + action.key } : flow;
     case "set": return flow.step === "entry" ? { step: "entry", text: action.text.slice(0, maxEntryLength) } : flow;
@@ -304,12 +306,25 @@ export function flowReducer(flow: Flow, action: FlowAction, home: IdleMode = "lo
   }
 }
 
-/** The result screen for a recorded scan, with the member's name and meeting when the API gives them. */
+/**
+ * The result screen for a recorded scan, with the member's name and meeting when the API gives them, and a module's
+ * notice (module SDK 1.13.0) for ten seconds, as on the Pi kiosk.
+ */
 export function displayForAttendance(result: AttendanceResult, member?: KioskMember): KioskDisplay {
-  const display = kioskDisplayForAttendance(result);
+  const display = { ...kioskDisplayForAttendance(result), ...attendanceNoticeFrom(result) };
   const name = result.member?.displayName || (member ? memberName(member) : undefined);
   const meetingTitle = result.meeting?.title;
   return { ...display, ...(name ? { name } : {}), ...(meetingTitle ? { meetingTitle } : {}) };
+}
+
+/**
+ * A module's text for the notice box (module SDK 1.13.0), as on the Pi kiosk: a notice on Welcome or Goodbye (its title
+ * and up to two lines), or a module's refusal (its first line as the heading, the second under it). Undefined otherwise.
+ */
+export function moduleNoticeBox(display: KioskDisplay) {
+  if (display.noticeTitle) return { heading: display.noticeTitle, lines: (display.noticeLines ?? []).filter((line) => typeof line === "string" && line).slice(0, 2), warn: display.noticeTone === "warn", refusal: false };
+  if (display.id === "scan_notice" && display.moduleNotice === true) return { ...moduleRefusalRows(display), warn: true, refusal: true };
+  return undefined;
 }
 
 /**

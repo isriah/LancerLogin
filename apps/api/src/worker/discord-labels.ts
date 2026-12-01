@@ -6,7 +6,7 @@ import { forgetTwoWayStatements, isTwoWayPaused, sortRolesByName } from "../disc
 import { type Env, type Principal, type WorkerContext, parseJson, previewResponse, requireDatabase, requireRole, response, writeAudit } from "./core.ts";
 import { discordConfiguration } from "./discord-core.ts";
 import { DISCORD_LABEL_ROLE_ITEMS_AFTER_REQUEST, DISCORD_LABEL_ROLE_ITEMS_AFTER_SINGLE_SYNC, processDiscordLabelRoleJobs } from "./discord-label-jobs.ts";
-import { type DiscordGuildRole, type DiscordLabelMapping, type DiscordLabelSet, type DiscordRoleAccess, type DiscordRoleSnapshot, discordAccessibleRole, discordAllGuildMembers, discordLabelMapping, discordLabelSources, discordManageableRole, discordRoleAccess, discordRoleSnapshot, discordRoleSnapshotFrom, discordSnowflake } from "./discord-label-roles.ts";
+import { type DiscordGuildRole, type DiscordLabelMapping, type DiscordLabelSet, type DiscordRoleAccess, type DiscordRoleSnapshot, discordAccessibleRole, discordAllGuildMembers, discordRoleColor, discordRoleColorStatement, hexColor, discordLabelMapping, discordLabelSources, discordManageableRole, discordRoleAccess, discordRoleSnapshot, discordRoleSnapshotFrom, discordSnowflake } from "./discord-label-roles.ts";
 import { integrationRecord } from "./integration-support.ts";
 
 export async function discordLabelMappings(request: Request, env: Env): Promise<Response> {
@@ -16,6 +16,7 @@ export async function discordLabelMappings(request: Request, env: Env): Promise<
   let config: Record<string, string> | undefined; let access: DiscordRoleAccess | undefined; let accessError = "";
   if (available) config = await discordConfiguration(env);
   if (config && rows.results?.length) try { access = await discordRoleAccess(config); } catch (error) { accessError = (error as Error).message; }
+  if (config && access) await discordRoleColorStatement(db, access, config.guildId).run();
   const settings = await db.prepare("SELECT time_zone AS timeZone FROM organization_settings WHERE installation_id = 'primary'").first<{ timeZone: string }>(); const timeZone = settings?.timeZone ?? "UTC"; const today = policyLocalDate(new Date().toISOString(), timeZone);
   // Each label's latest role sync job with its progress, for every label in one query. The page shows a job the
   // scheduler queued (a two-way check) as syncing, and one that makes no progress as stuck.
@@ -30,7 +31,7 @@ export async function discordLabelMappings(request: Request, env: Env): Promise<
     const syncState = !latest || mapping.createdAt > latest.createdAt ? "never_synced" : changed ? "label_changes" : "no_label_changes";
     if (!config || !mapping.active) return { ...mapping, health: !mapping.active ? "retired" : "integration_unavailable", syncState, latestJob: latest };
     if (mapping.guildId !== config.guildId) return { ...mapping, health: "different_server", syncState, latestJob: latest };
-    try { if (!access) throw new HttpError(502, accessError || "Discord roles are unavailable"); const role = discordAccessibleRole(access, config, mapping.roleId); return { ...mapping, roleName: role.name, health: "ready", syncState, latestJob: latest }; }
+    try { if (!access) throw new HttpError(502, accessError || "Discord roles are unavailable"); const role = discordAccessibleRole(access, config, mapping.roleId); return { ...mapping, roleName: role.name, roleColor: hexColor(discordRoleColor(role)), health: "ready", syncState, latestJob: latest }; }
     catch (error) { return { ...mapping, health: "unavailable", healthDetail: (error as Error).message, syncState, latestJob: latest }; }
   }));
   return response({ mappings, integrationAvailable: available });
@@ -77,7 +78,7 @@ export async function discordLabelPreviewAll(request: Request, env: Env): Promis
     try { records.push(discordLabelPreviewRecord(db, principal, config, await discordRoleSnapshotFrom(sources, config, row.labelId, { access, guildMembers }))); }
     catch (error) { if (!(error instanceof HttpError)) throw error; skipped.push({ ...row, reason: error.message }); }
   }
-  if (records.length) await db.batch(records.map((record) => record.statement));
+  await db.batch([...records.map((record) => record.statement), discordRoleColorStatement(db, access, config.guildId)]);
   return previewResponse({ previews: records.map((record) => record.preview), skipped });
 }
 export async function discordLabelApply(request: Request, env: Env, context?: WorkerContext): Promise<Response> {
@@ -161,6 +162,7 @@ async function applyDiscordLabelPreview(db: D1Database, principal: Principal, co
 export async function discordGuildRoles(request: Request, env: Env): Promise<Response> {
   await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const config = await discordConfiguration(env);
   const [access, links] = await Promise.all([discordRoleAccess(config), db.prepare("SELECT x.role_id AS roleId, x.label_id AS labelId, l.name AS labelName FROM discord_label_role_mappings x JOIN member_labels l ON l.id = x.label_id AND l.installation_id = x.installation_id WHERE x.installation_id = 'primary' AND x.guild_id = ?").bind(config.guildId).all<{ roleId: string; labelId: string; labelName: string }>()]);
+  if (links.results?.length) await discordRoleColorStatement(db, access, config.guildId).run();
   const linked = new Map((links.results ?? []).map((link) => [link.roleId, link]));
   const roles = sortRolesByName(access.roles.filter((role) => role.id !== config.guildId)).map((role) => {
     const problem = access.canManageRoles ? access.problem(role) : "The bot needs the Manage Roles permission";
@@ -173,7 +175,7 @@ async function saveDiscordLabelMapping(db: D1Database, principal: Principal, lab
   const conflict = await db.prepare("SELECT label_id AS labelId FROM discord_label_role_mappings WHERE installation_id = 'primary' AND (label_id = ? OR (guild_id = ? AND role_id = ?))").bind(label.id, guildId, role.id).first<{ labelId: string }>();
   if (conflict) throw new HttpError(409, conflict.labelId === label.id ? `${label.name} is already linked to a Discord role. Unlink it first.` : `${role.name} is already linked to another label. Unlink it first.`);
   const now = new Date().toISOString();
-  try { await db.prepare("INSERT INTO discord_label_role_mappings (installation_id, label_id, guild_id, role_id, role_name, created_by, created_at) VALUES ('primary', ?, ?, ?, ?, ?, ?)").bind(label.id, guildId, role.id, role.name, principal.userId, now).run(); }
+  try { await db.prepare("INSERT INTO discord_label_role_mappings (installation_id, label_id, guild_id, role_id, role_name, role_color, created_by, created_at) VALUES ('primary', ?, ?, ?, ?, ?, ?, ?)").bind(label.id, guildId, role.id, role.name, discordRoleColor(role), principal.userId, now).run(); }
   catch (error) { if (/unique|constraint/i.test(String(error))) throw new HttpError(409, "That label or role was just linked by another Admin. Reload and review it."); throw error; }
   await writeAudit(db, principal, "discord.label_role_associated", "member_label", label.id, { guildId, roleId: role.id, source: "dashboard" });
   return { labelId: label.id, labelName: label.name, roleId: role.id, roleName: role.name };
@@ -222,7 +224,7 @@ export async function discordLabelsFromRoles(request: Request, env: Env): Promis
     if (links.some((link) => (link.guildId === config.guildId && link.roleId === role.id) || (existing && link.labelId === existing.id))) throw new HttpError(409, `${role.name} or its label is already linked. Unlink it first.`);
     const label = existing ?? { id: crypto.randomUUID(), name };
     if (!existing) statements.push(db.prepare("INSERT INTO member_labels (id, installation_id, name, formula_enabled, created_by, created_at) VALUES (?, 'primary', ?, 0, ?, ?)").bind(label.id, name, principal.userId, now), audit("label.created", label.id, { name, formulaEnabled: false, discordRoleId: role.id }));
-    statements.push(db.prepare("INSERT INTO discord_label_role_mappings (installation_id, label_id, guild_id, role_id, role_name, created_by, created_at) VALUES ('primary', ?, ?, ?, ?, ?, ?)").bind(label.id, config.guildId, role.id, role.name, principal.userId, now), audit("discord.label_role_associated", label.id, { guildId: config.guildId, roleId: role.id, source: "dashboard" }));
+    statements.push(db.prepare("INSERT INTO discord_label_role_mappings (installation_id, label_id, guild_id, role_id, role_name, role_color, created_by, created_at) VALUES ('primary', ?, ?, ?, ?, ?, ?, ?)").bind(label.id, config.guildId, role.id, role.name, discordRoleColor(role), principal.userId, now), audit("discord.label_role_associated", label.id, { guildId: config.guildId, roleId: role.id, source: "dashboard" }));
     linked.push({ labelId: label.id, labelName: label.name, roleId: role.id, roleName: role.name, created: !existing });
   }
   try { await db.batch(statements); }

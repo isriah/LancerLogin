@@ -14,7 +14,7 @@ import { encryptIntegration, moduleCredentials } from "../apps/api/src/integrati
 import { notionCallsPerInvocation, notionIntegrationStatus, notionService, removeNotionBinding, setNotionBinding, type NotionDeps } from "../apps/api/src/module-notion.ts";
 import {
   assertWritable, coreNotionCaller, coreNotionModule, cronSlices, peopleColumns, interruptedLimit, leaseMs, mapPeople, mapTask, matchRows, maximumRejectedWritesPerRun, maximumRequestsPerStep, mergeTaskPeople, normaliseName, notionPeopleStatus, NotionPeopleError,
-  peopleProperties, planPeopleWrites, planSuggestions, requestNotionPeopleSync, retryAfterFailures, retryMs, runNotionPeopleSync, saveNotionPeopleSettings, saveNotionPeopleView, verifyNotionPeople, type NotionPeopleSchema,
+  notionLabelName, notionLabels, peopleProperties, planPeopleWrites, planSuggestions, requestNotionPeopleSync, retryAfterFailures, retryMs, runNotionPeopleSync, saveNotionPeopleSettings, saveNotionPeopleView, verifyNotionPeople, type NotionPeopleSchema,
 } from "../apps/api/src/notion-people.ts";
 import { listNotionPeopleAccounts } from "../apps/api/src/core-notion-people-projection.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
@@ -53,15 +53,28 @@ function taskSource(): any {
 }
 const user = (id: string, name: string) => ({ object: "user", id, type: "person", name, person: { email: "never.shared@example.test" } });
 /** A People row as Notion returns it. */
-function peopleRow(input: { name: string; memberId: string; active?: boolean; accounts?: { id: string; name: string }[]; suggested?: { id: string; name: string }[]; source?: string }): any {
-  return { object: "page", id: crypto.randomUUID(), url: "https://www.notion.so/test-person", parent: { type: "data_source_id", data_source_id: input.source ?? ids.peopleSource }, properties: {
+function peopleRow(input: { name: string; memberId: string; active?: boolean; accounts?: { id: string; name: string }[]; suggested?: { id: string; name: string }[]; source?: string; labels?: string[] }): any {
+  const row = labelled(input.labels, { object: "page", id: crypto.randomUUID(), url: "https://www.notion.so/test-person", parent: { type: "data_source_id", data_source_id: input.source ?? ids.peopleSource }, properties: {
     Name: { id: "title", type: "title", title: [{ plain_text: input.name, text: { content: input.name } }] },
     "LancerLogin member ID": { id: "mb%3Aid", type: "rich_text", rich_text: input.memberId ? [{ plain_text: input.memberId, text: { content: input.memberId } }] : [] },
     "Notion account": { id: "ac%3Act", type: "people", people: (input.accounts ?? []).map((account) => user(account.id, account.name)) },
     "Suggested account": { id: "sugg", type: "people", people: (input.suggested ?? []).map((account) => user(account.id, account.name)) },
     Active: { id: "actv", type: "checkbox", checkbox: input.active ?? true },
-  } };
+  } });
+  return row;
 }
+/** A People database with the optional LancerLogin labels column. */
+function labelledSource(): any {
+  const source = peopleSource();
+  source.properties["LancerLogin labels"] = { id: "lb%3Als", type: "multi_select", multi_select: { options: [] } };
+  return source;
+}
+/** A row with the labels column when labels are given. */
+const labelled = (labels: string[] | undefined, row: any) => {
+  if (labels) row.properties["LancerLogin labels"] = { id: "lb%3Als", type: "multi_select", multi_select: labels.map((name) => ({ id: `option-${name}`, name, color: "default" })) };
+  return row;
+};
+const labelsOf = (row: any): string[] | undefined => row.properties["LancerLogin labels"]?.multi_select.map((option: any) => option.name);
 function taskRow(owners: { id: string; name: string; type?: string }[]): any {
   return { object: "page", id: crypto.randomUUID(), parent: { type: "data_source_id", data_source_id: ids.taskSource }, properties: {
     Task: { id: "title", type: "title", title: [{ plain_text: "Test task" }] },
@@ -304,7 +317,7 @@ test("People declares its columns for Core's table, guessed from usual names and
   validateNotionColumns(peopleColumns, ["task"]);
   assert.deepEqual(peopleColumns.map((column) => [column.id, column.label, column.types, column.required]), [
     ["name", "Name", ["title"], true], ["memberId", "LancerLogin member ID", ["rich_text"], true], ["account", "Notion account", ["people"], true],
-    ["suggested", "Suggested account", ["people"], true], ["active", "Active", ["checkbox"], true],
+    ["suggested", "Suggested account", ["people"], true], ["active", "Active", ["checkbox"], true], ["labels", "LancerLogin labels", ["multi_select"], false],
   ]);
   const people = coreNotionModule.notion.bindings.find((binding) => binding.id === "people")!;
   const task = coreNotionModule.notion.bindings.find((binding) => binding.id === "task")!;
@@ -317,7 +330,7 @@ test("People declares its columns for Core's table, guessed from usual names and
   } };
   const suggested = suggestNotionColumns(peopleColumns, notionProperties(renamed));
   assert.deepEqual(Object.fromEntries(Object.entries(suggested).map(([id, hit]) => [id, [hit.propertyId, hit.reason]])), {
-    name: ["title", "only"], memberId: ["mb%3Aid", "alias"], account: ["ac%3Act", "alias"], suggested: ["sugg", "alias"], active: ["actv", "similar"],
+    name: ["title", "only"], memberId: ["mb%3Aid", "alias"], account: ["ac%3Act", "alias"], suggested: ["sugg", "alias"], active: ["actv", "similar"], labels: [undefined, undefined],
   });
 });
 
@@ -1225,4 +1238,169 @@ test("a scan's cursor and found names belong to one task database and are discar
   // The suggestion counted comes from the new database's people only: the old one's names were discarded.
   assert.deepEqual(JSON.parse(t.sync().summary_json).planned, { created: 1, updated: 0, unticked: 0, suggested: 1 });
   assert.equal(t.sync().last_error, null);
+});
+
+// ---- LancerLogin labels: the optional multi-select column the sync keeps equal to each member's active labels
+
+test("labels are planned only for rows whose labels changed, commas become middle dots, and nothing when the column is not matched", () => {
+  assert.equal(notionLabelName("Build, Mechanical"), "Build · Mechanical");
+  assert.equal(notionLabelName("  A ,B,  C  "), "A · B · C");
+  assert.equal(notionLabelName("Pit  crew"), "Pit crew");
+  assert.deepEqual(notionLabels(["Programming", "Build, Mechanical", "Build , Mechanical", "Build · Mechanical"]), ["Build · Mechanical", "Programming"], "sorted, and one option for names that read the same in Notion");
+  const roster = [
+    { id: "m-a", externalId: "9001", firstName: "Test Student", lastName: "A", labels: ["Programming", "Build, Mechanical"] },
+    { id: "m-b", externalId: "9002", firstName: "Test Student", lastName: "B", labels: ["Programming"] },
+    { id: "m-c", externalId: "9003", firstName: "Test Student", lastName: "C", labels: [] },
+    { id: "m-d", externalId: "9004", firstName: "Test Student", lastName: "D", labels: ["Programming"] },
+    { id: "m-e", externalId: "9005", firstName: "Test Student", lastName: "E", labels: ["Programming"] },
+  ];
+  const rows = [
+    // Edited in Notion: written back.
+    { pageId: "p1", externalId: "9001", name: "Test Student A", active: 1, labels: JSON.stringify(["Build · Mechanical"]) },
+    // Unchanged: no write.
+    { pageId: "p2", externalId: "9002", name: "Test Student B", active: 1, labels: JSON.stringify(["Programming"]) },
+    { pageId: "p3", externalId: "9003", name: "Test Student C", active: 1, labels: "[]" },
+    // Never read with the column (stored before it was matched): written once.
+    { pageId: "p5", externalId: "9005", name: "Test Student E", active: 1, labels: null },
+    // A departed member's row is unticked and its labels cleared.
+    { pageId: "p9", externalId: "9099", name: "Test Student Z", active: 1, labels: JSON.stringify(["Programming"]) },
+  ];
+  assert.deepEqual(planPeopleWrites(rows, roster, { labels: true }), [
+    { kind: "update", pageId: "p1", labels: ["Build · Mechanical", "Programming"] },
+    { kind: "create", memberId: "m-d", externalId: "9004", name: "Test Student D", labels: ["Programming"] },
+    { kind: "update", pageId: "p5", labels: ["Programming"] },
+    { kind: "untick", pageId: "p9", labels: [] },
+  ]);
+  // A rename and a label change of one row are one write.
+  assert.deepEqual(planPeopleWrites([{ ...rows[0]!, name: "Old Name" }], [roster[0]!], { labels: true }), [{ kind: "update", pageId: "p1", name: "Test Student A", labels: ["Build · Mechanical", "Programming"] }]);
+  // Column not matched: labels are never planned, whatever the copy or the roster holds.
+  assert.deepEqual(planPeopleWrites(rows, roster), [{ kind: "create", memberId: "m-d", externalId: "9004", name: "Test Student D" }, { kind: "untick", pageId: "p9" }]);
+  // And never sent: without a matched column the property is left out, and with one it is on the allow-list.
+  const plain: NotionPeopleSchema = { people: mapPeople(columnCheck(peopleSource()), ids.peopleDatabase) };
+  assert.deepEqual(peopleProperties(plain, { labels: ["Programming"] }), {});
+  const withLabels: NotionPeopleSchema = { people: mapPeople(columnCheck(labelledSource()), ids.peopleDatabase) };
+  assert.deepEqual(withLabels.people.properties.labels, { id: "lb%3Als", type: "multi_select" });
+  const properties = peopleProperties(withLabels, { labels: ["Build · Mechanical"] });
+  assert.deepEqual(properties, { "lb%3Als": { multi_select: [{ name: "Build · Mechanical" }] } });
+  assertWritable(withLabels, properties);
+  assert.throws(() => assertWritable(plain, { "lb%3Als": { multi_select: [] } }), /may not write/);
+});
+
+/** Roster labels for the sync tests: one with a comma, one archived, one starting in the future, one removed. */
+function seedLabels(t: ReturnType<typeof setup>) {
+  t.run(`INSERT INTO member_labels(id,installation_id,name,active,created_at) VALUES ('l-build','primary','Build, Mechanical',1,'2026-01-01'),('l-prog','primary','Programming',1,'2026-01-01'),
+    ('l-old','primary','Old Team',0,'2026-01-01'),('l-next','primary','Next Season',1,'2026-01-01')`);
+  const change = (id: string, member: string, label: string, action: string, date: string) => t.run("INSERT INTO member_label_changes(id,installation_id,member_id,label_id,action,effective_date,created_at) VALUES (?,'primary',?,?,?,?,'2026-01-01T00:00:00.000Z')", id, member, label, action, date);
+  change("c1", "m-a", "l-build", "add", "2026-09-01"); change("c2", "m-a", "l-prog", "add", "2026-09-01");
+  change("c3", "m-a", "l-old", "add", "2026-09-01"); change("c4", "m-a", "l-next", "add", "2026-12-15");
+  change("c5", "m-b", "l-prog", "add", "2026-09-01"); change("c6", "m-b", "l-prog", "remove", "2026-10-01");
+}
+
+test("the sync keeps LancerLogin labels equal to each member's active labels, writes only changed rows and overwrites Notion edits", async () => {
+  const t = setup(); t.notion.sources.set(ids.peopleSource, labelledSource());
+  await t.connect(); t.settings({ enabled: true, dryRun: false }); seedLabels(t);
+  const a = peopleRow({ name: "Test Student A", memberId: "9001", labels: ["Typed in Notion"] });
+  const b = peopleRow({ name: "Test Student B", memberId: "9002", labels: [] });
+  t.notion.seed(ids.peopleSource, [a, b]);
+  const slices = await t.runJob(true);
+  assert.equal(slices.at(-1)!.outcome.done, true, JSON.stringify(slices.at(-1)!.outcome));
+  slices.forEach((slice, index) => withinBudget(slice.cost, `slice ${index}`));
+  // Archived "Old Team" and the future "Next Season" are left out; the comma became a middle dot.
+  assert.deepEqual(labelsOf(a), ["Build · Mechanical", "Programming"]);
+  assert.deepEqual(labelsOf(b), [], "a removed label is gone, and the row already matched, so it was not written");
+  assert.deepEqual(writes(t.notion).map((call) => [call.path, Object.keys(call.body.properties)]), [[`/pages/${a.id}`, ["lb%3Als"]]], "only labels are sent, and only for the row that changed");
+  assert.deepEqual(t.rows("SELECT external_id AS id,labels_json AS labels FROM notion_people ORDER BY external_id"), [{ id: "9001", labels: '["Build · Mechanical","Programming"]' }, { id: "9002", labels: "[]" }]);
+  assert.doesNotMatch(JSON.stringify(t.rows("SELECT summary_json,last_error FROM notion_people_sync")), /Programming|Mechanical/);
+
+  // Unchanged: the next run writes nothing.
+  t.run("UPDATE notion_people_sync SET next_due_ms=0"); t.notion.calls.length = 0;
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.equal(writes(t.notion).length, 0);
+
+  // An edit made in Notion is overwritten, and a new member's row is created with their labels.
+  a.properties["LancerLogin labels"].multi_select = [{ id: "x", name: "Programming" }, { id: "y", name: "Typed in Notion" }];
+  t.run("INSERT INTO members(id,installation_id,external_id,first_name,last_name,created_at) VALUES ('m-c','primary','9003','Test Student','C','2026-01-01')");
+  t.run("INSERT INTO member_label_changes(id,installation_id,member_id,label_id,action,effective_date,created_at) VALUES ('c7','primary','m-c','l-prog','add','2026-11-01','2026-01-01')");
+  t.run("UPDATE notion_people_sync SET next_due_ms=0"); t.notion.calls.length = 0;
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.deepEqual(labelsOf(a), ["Build · Mechanical", "Programming"]);
+  const created = t.notion.rows.get(ids.peopleSource)!.find((row: any) => row.properties["LancerLogin member ID"].rich_text[0]?.plain_text === "9003");
+  assert.deepEqual(labelsOf(created), ["Programming"]);
+  assert.equal(writes(t.notion).length, 2);
+  assert.equal(accountWritten(t.notion), false);
+});
+
+test("matching the labels column after verifying needs a new check, and the first full sync updates every row once within Free limits", async () => {
+  const t = setup(); await t.connect(); t.settings({ enabled: true, dryRun: false });
+  t.run("INSERT INTO member_labels(id,installation_id,name,active,created_at) VALUES ('l-prog','primary','Programming',1,'2026-01-01')");
+  const rows: any[] = [];
+  for (let index = 1; index <= 40; index++) {
+    const id = index === 1 ? "m-a" : index === 2 ? "m-b" : `m-${index}`, external = String(9100 + index);
+    if (index > 2) t.run("INSERT INTO members(id,installation_id,external_id,first_name,last_name,created_at) VALUES (?,'primary',?,'Test Student',?,'2026-01-01')", id, external, `N${index}`);
+    else t.run("UPDATE members SET external_id=?,first_name='Test Student',last_name=? WHERE id=?", external, `N${index}`, id);
+    t.run("INSERT INTO member_label_changes(id,installation_id,member_id,label_id,action,effective_date,created_at) VALUES (?,'primary',?,'l-prog','add','2026-09-01','2026-01-01')", `c-${index}`, id);
+    rows.push(peopleRow({ name: `Test Student N${index}`, memberId: external }));
+  }
+  t.notion.seed(ids.peopleSource, rows);
+  // A run without the column writes no labels.
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.equal(writes(t.notion).length, 0);
+  // Someone adds the column in Notion and the Admin's table matches it: the old check no longer describes the database.
+  t.notion.sources.set(ids.peopleSource, labelledSource());
+  for (const row of rows) labelled([], row);
+  await notionService(t.deps, coreNotionCaller).columns("people");
+  t.run("UPDATE notion_people_sync SET next_due_ms=0");
+  assert.deepEqual((await t.slice()).outcome, { skipped: "not_verified" });
+  assert.equal((await t.status()).problem, "not_verified");
+  await verifyNotionPeople(t.admin(), {}); t.notion.calls.length = 0;
+  // The first sync with the column: one update per row, one step per slice, each inside the slice budget.
+  const slices = await t.runJob(true);
+  assert.equal(slices.at(-1)!.outcome.done, true, JSON.stringify(slices.at(-1)!.outcome));
+  slices.forEach((slice, index) => withinBudget(slice.cost, `slice ${index}`));
+  assert.equal(writes(t.notion).length, 40);
+  assert.ok(rows.every((row) => JSON.stringify(labelsOf(row)) === '["Programming"]'));
+  assert.equal(JSON.parse(t.sync().summary_json).updated, 40);
+  // Under the cron fallback the same first sync stays inside the pass budget and the Notion cap.
+  t.run("UPDATE notion_people SET labels_json=NULL"); for (const row of rows) labelled([], row);
+  t.run("UPDATE notion_people_sync SET next_due_ms=0"); t.notion.calls.length = 0;
+  const passes = await t.runJob(false);
+  assert.equal(passes.at(-1)!.outcome.done, true);
+  passes.forEach((pass, index) => withinBudget(pass.cost, `cron pass ${index}`, false));
+  assert.equal(writes(t.notion).length, 40);
+});
+
+test("dry-run counts label updates and writes nothing", async () => {
+  const t = setup(); t.notion.sources.set(ids.peopleSource, labelledSource());
+  await t.connect(); t.settings({ enabled: true }); seedLabels(t);
+  t.notion.seed(ids.peopleSource, [peopleRow({ name: "Test Student A", memberId: "9001", labels: [] }), peopleRow({ name: "Test Student B", memberId: "9002", labels: [] })]);
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.dryRun, true);
+  assert.equal(writes(t.notion).length, 0);
+  assert.deepEqual(JSON.parse(t.sync().summary_json).planned, { created: 0, updated: 1, unticked: 0, suggested: 0 });
+});
+
+test("a row whose labels are too long to keep does not stop the sync: it is stored as too long and written again", async () => {
+  const t = setup(); t.notion.sources.set(ids.peopleSource, labelledSource());
+  await t.connect(); t.settings({ enabled: true, dryRun: false }); seedLabels(t);
+  // 100 options of quotes typed in Notion escape to over 20,000 characters of JSON.
+  const quotes = Array.from({ length: 100 }, (_, index) => `${'"'.repeat(98)}${String(index).padStart(2, "0")}`);
+  const a = peopleRow({ name: "Test Student A", memberId: "9001", labels: quotes });
+  t.notion.seed(ids.peopleSource, [a, peopleRow({ name: "Test Student B", memberId: "9002", labels: [] })]);
+  const slices = await t.runJob(true);
+  assert.equal(slices.at(-1)!.outcome.done, true, JSON.stringify(slices.at(-1)!.outcome));
+  assert.equal(t.sync().last_error, null);
+  assert.deepEqual(labelsOf(a), ["Build · Mechanical", "Programming"], "the row was written back");
+  assert.equal(t.rows("SELECT labels_json FROM notion_people WHERE external_id='9001'")[0]!.labels_json, '["Build · Mechanical","Programming"]');
+});
+
+test("a departed member's labels are cleared in the same request that unticks Active", async () => {
+  const t = setup(); t.notion.sources.set(ids.peopleSource, labelledSource());
+  await t.connect(); t.settings({ enabled: true, dryRun: false }); seedLabels(t);
+  t.run("UPDATE members SET active=0 WHERE id='m-b'");
+  const a = peopleRow({ name: "Test Student A", memberId: "9001", labels: ["Build · Mechanical", "Programming"] });
+  const b = peopleRow({ name: "Test Student B", memberId: "9002", labels: ["Programming"] });
+  t.notion.seed(ids.peopleSource, [a, b]);
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.deepEqual(writes(t.notion).map((call) => [call.path, Object.keys(call.body.properties).sort()]), [[`/pages/${b.id}`, ["actv", "lb%3Als"]]], "one request for the untick and the labels");
+  assert.deepEqual([b.properties.Active.checkbox, labelsOf(b)], [false, []]);
+  assert.equal(t.rows("SELECT labels_json FROM notion_people WHERE external_id='9002'")[0]!.labels_json, "[]");
 });

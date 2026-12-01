@@ -28,9 +28,9 @@ const callerDb = (db: Database) => captureModuleServiceDatabase(db, "carpool", 1
 test("listLabels returns every label, including ones nobody holds and archived ones, ordered by name", async () => {
   const labels = await listLabels(callerDb(new Database()), "primary");
   assert.deepEqual(labels, [
-    { id: "label-old", name: "test archived", active: false },
-    { id: "label-exempt", name: "Test Chores exempt", active: true },
-    { id: "label-mech", name: "Test Mechanical", active: true },
+    { id: "label-old", name: "test archived", active: false, color: null },
+    { id: "label-exempt", name: "Test Chores exempt", active: true, color: null },
+    { id: "label-mech", name: "Test Mechanical", active: true, color: null },
   ]);
 });
 

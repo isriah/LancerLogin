@@ -5,7 +5,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../apps/api/src/index.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
-import { meetingDataDeletionStatements, purgedNoticeCleanup } from "../apps/api/src/meeting-data-deletion.ts";
+import { deletedWithData, meetingDataDeletionStatements, purgedNoticeCleanup } from "../apps/api/src/meeting-data-deletion.ts";
+import { seriesDataDeletionCap } from "../apps/api/src/worker/meetings.ts";
 import { TestD1Database } from "./fixtures/d1-database.ts";
 
 const tables = ["attendance_events", "attendance_corrections", "discord_attendance_contests", "discord_attendance_notifications"] as const;
@@ -183,4 +184,130 @@ test("a purged meeting that a meetings restore brought back keeps its notice rec
   db.sqlite.exec("UPDATE meetings SET deleted_at = NULL WHERE id = 'meeting-1'; UPDATE discord_attendance_notifications SET expires_at = NULL WHERE meeting_id = 'meeting-1'");
   await jobDeleted(db, "meeting-1");
   assert.equal(db.notice("meeting-1")?.deletedAt, "2026-10-30T00:00:00.000Z"); assert.equal(db.recipients("meeting-1"), 1);
+});
+
+// The Deleted meetings card (ledger N27): its list, and deleting the data of a whole series of deleted meetings.
+const deleteAt = (db: Database, id: string, deletedAt: string) => db.sqlite.prepare("UPDATE meetings SET deleted_at = ? WHERE id = ?").run(deletedAt, id);
+const addMeeting = (db: Database, id: string, startsAt: string, series: string | null, scans = 1) => {
+  db.sqlite.prepare("INSERT INTO meetings(id,installation_id,title,starts_at,ends_at,required,created_by,created_at,series_id) VALUES(?,'primary',?,?,?,1,'admin','2026-10-18',?)").run(id, `Test Meeting ${id}`, startsAt, new Date(Date.parse(startsAt) + 7_200_000).toISOString(), series);
+  for (let index = 0; index < scans; index += 1) db.sqlite.prepare("INSERT INTO attendance_events(id,installation_id,member_id,meeting_id,occurred_at,source,action) VALUES(?,'primary','member-a',?,?,'kiosk','check_in')").run(`scan-${id}-${index}`, id, startsAt);
+};
+const ids = (body: Record<string, any>) => (body.meetings as { id: string }[]).map((row) => row.id);
+
+test("the deleted-meetings list shows deleted meetings that still have data, newest deletion first, for Admins only", async () => {
+  const db = new Database();
+  deleteAt(db, "meeting-1", "2026-11-02T10:00:00.000Z"); deleteAt(db, "other", "2026-11-03T10:00:00.000Z");
+  addMeeting(db, "empty", "2026-10-24T15:00:00.000Z", null, 0); deleteAt(db, "empty", "2026-11-04T10:00:00.000Z");
+  addMeeting(db, "purged", "2026-10-25T15:00:00.000Z", null); deleteAt(db, "purged", "2026-11-01T10:00:00.000Z");
+  assert.equal((await call(db, "/meetings/purged/delete-data", "POST", { confirmation: "DELETE" })).status, 200);
+  const list = await call(db, "/meetings/deleted-with-data", "GET");
+  assert.equal(list.status, 200, JSON.stringify(list.body));
+  // meeting-2 is live, "empty" has no data and "purged" already had its data deleted.
+  assert.deepEqual(list.body, { more: false, meetings: [
+    { id: "other", title: "other", startsAt: "2026-10-22T15:00:00.000Z", deletedAt: "2026-11-03T10:00:00.000Z", seriesId: null, counts: { scans: 1, corrections: 1, contests: 2, openContests: 1, notices: 1 }, otherRecords: 1 },
+    { id: "meeting-1", title: "meeting-1", startsAt: "2026-10-20T15:00:00.000Z", deletedAt: "2026-11-02T10:00:00.000Z", seriesId: "series-1", counts: { scans: 1, corrections: 1, contests: 2, openContests: 1, notices: 1 }, otherRecords: 1 },
+  ] });
+  // The deletion the dashboard can still Undo is left out until that Undo is gone.
+  assert.deepEqual(ids((await call(db, "/meetings/deleted-with-data?undoable=2026-11-03T10:00:00.000Z", "GET")).body), ["meeting-1"]);
+  assert.equal((await call(db, "/meetings/deleted-with-data?undoable=yesterday", "GET")).status, 400);
+  assert.equal((await call(db, "/meetings/deleted-with-data", "GET", undefined, "operator")).status, 403);
+});
+
+test("a deleted meeting whose only data is an anomaly report or a missed-meeting email record is listed, as other records", async () => {
+  const db = new Database();
+  addMeeting(db, "flagged", "2026-10-24T15:00:00.000Z", null, 0); deleteAt(db, "flagged", "2026-11-04T10:00:00.000Z");
+  addMeeting(db, "mailed", "2026-10-25T15:00:00.000Z", null, 0); deleteAt(db, "mailed", "2026-11-03T10:00:00.000Z");
+  // A key that only starts with the meeting's ID belongs to another meeting.
+  addMeeting(db, "mail", "2026-10-26T15:00:00.000Z", null, 0); deleteAt(db, "mail", "2026-11-02T10:00:00.000Z");
+  db.sqlite.exec(`INSERT INTO discord_anomaly_reports(installation_id,meeting_id,channel_id,status,nonce,updated_at) VALUES('primary','flagged','223456789012345678','delivered','synthetic','2026-10-28');
+    INSERT INTO integration_deliveries(id,installation_id,provider,delivery_key,status,created_at,updated_at) VALUES('mail-mailed','primary','resend','missed:mailed:member-a','delivered','2026-10-28','2026-10-28');`);
+  const list = await call(db, "/meetings/deleted-with-data", "GET");
+  assert.deepEqual(list.body.meetings.map((row: { id: string; otherRecords: number }) => [row.id, row.otherRecords]), [["flagged", 1], ["mailed", 1]]);
+  // Deleting the data removes them, and the meeting leaves the list.
+  assert.equal((await call(db, "/meetings/mailed/delete-data", "POST", { confirmation: "DELETE" })).status, 200);
+  assert.deepEqual(ids((await call(db, "/meetings/deleted-with-data", "GET")).body), ["flagged"]);
+});
+
+test("the list's check for data already deleted reads the audit log once, not once per deleted meeting", () => {
+  const db = new Database();
+  const plan = db.sqlite.prepare(`EXPLAIN QUERY PLAN SELECT m.id FROM meetings m WHERE m.installation_id = 'primary' AND ${deletedWithData("m")}`).all() as { id: number; parent: number; detail: string }[];
+  const auditReads = plan.filter((row) => /audit_log/.test(row.detail));
+  assert.ok(auditReads.length > 0, JSON.stringify(plan));
+  for (const read of auditReads) {
+    const parent = plan.find((row) => row.id === read.parent);
+    assert.doesNotMatch(parent?.detail ?? "", /CORRELATED/, JSON.stringify(plan));
+  }
+});
+
+test("the deleted-meetings list stops at its row limit and says there are more", async () => {
+  const db = new Database();
+  for (let index = 0; index < 51; index += 1) { addMeeting(db, `bulk-${index}`, new Date(Date.parse("2026-09-01T15:00:00.000Z") + index * 86_400_000).toISOString(), null); deleteAt(db, `bulk-${index}`, "2026-11-05T10:00:00.000Z"); }
+  const list = await call(db, "/meetings/deleted-with-data", "GET");
+  assert.equal(list.body.meetings.length, 50); assert.equal(list.body.more, true);
+});
+
+test("deleting a series' data removes the data of that series' deleted meetings only, never a live meeting's", async () => {
+  const db = new Database();
+  addMeeting(db, "meeting-3", "2026-11-03T15:00:00.000Z", "series-1"); addMeeting(db, "elsewhere", "2026-10-21T15:00:00.000Z", "series-2");
+  deleteAt(db, "meeting-1", "2026-11-02T10:00:00.000Z"); deleteAt(db, "elsewhere", "2026-11-02T10:00:00.000Z");
+  // A live meeting is refused, as for one meeting, and so is a meeting outside any series.
+  assert.equal((await call(db, "/meetings/meeting-2/delete-data", "POST", { confirmation: "DELETE", scope: "series" })).status, 409);
+  deleteAt(db, "other", "2026-11-02T10:00:00.000Z");
+  assert.equal((await call(db, "/meetings/other/delete-data", "POST", { confirmation: "DELETE", scope: "series" })).status, 400);
+  assert.equal((await call(db, "/meetings/meeting-1/delete-data", "POST", { confirmation: "DELETE", scope: "series" }, "operator")).status, 403);
+  assert.equal((await call(db, "/meetings/meeting-1/delete-data", "POST", { scope: "series" })).status, 400);
+  assert.equal((await call(db, "/meetings/meeting-1/delete-data", "POST", { confirmation: "DELETE", scope: "everything" })).status, 400);
+  deleteAt(db, "meeting-2", "2026-11-04T10:00:00.000Z");
+  // meeting-3 is still live: the series counts and the deletion cover meeting-1 and meeting-2 only.
+  const preview = await call(db, "/meetings/meeting-1/data?scope=series", "GET");
+  assert.deepEqual(preview.body, { deleted: true, scans: 2, corrections: 2, contests: 4, openContests: 2, notices: 2, meetings: 2 });
+  assert.equal((await call(db, "/meetings/meeting-1/data?scope=series", "GET", undefined, "operator")).status, 403);
+  const deleted = await call(db, "/meetings/meeting-1/delete-data", "POST", { confirmation: "DELETE", scope: "series" });
+  assert.deepEqual(deleted, { status: 200, body: { dataDeleted: true, scope: "series", meetings: 2, remaining: 0, removed: { scans: 2, corrections: 2, contests: 4, openContests: 2, notices: 2 } } });
+  assert.deepEqual([db.counts("meeting-1"), db.counts("meeting-2"), db.counts("other")], [empty, empty, full]);
+  assert.equal(db.count("attendance_events", "meeting-3"), 1, "the live meeting of the series keeps its data");
+  assert.equal(db.count("attendance_events", "elsewhere"), 1, "another series' deleted meeting keeps its data");
+  assert.deepEqual(db.audit("meeting.data_deleted").map((row) => row.targetId), ["meeting-1", "meeting-2"]);
+  assert.deepEqual(ids((await call(db, "/meetings/deleted-with-data", "GET")).body), ["other", "elsewhere"]);
+});
+
+test("a series deletion racing another Admin's deletion of one meeting's data counts and audits that meeting once", async () => {
+  const db = new Database();
+  deleteAt(db, "meeting-1", "2026-11-02T10:00:00.000Z"); deleteAt(db, "meeting-2", "2026-11-04T10:00:00.000Z");
+  // Just before this request's batch runs, another Admin deletes meeting-2's data.
+  const batch = db.batch.bind(db); let raced = false;
+  db.batch = async (statements) => {
+    if (!raced && statements.some((statement) => /INSERT INTO audit_log[^]*meeting.data_deleted/.test((statement as { sql?: string }).sql ?? ""))) { raced = true; await batch(meetingDataDeletionStatements(db, "operator", { sql: "SELECT ?", values: ["meeting-2"] }, new Date().toISOString(), null)); }
+    return batch(statements);
+  };
+  const deleted = await call(db, "/meetings/meeting-1/delete-data", "POST", { confirmation: "DELETE", scope: "series" });
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+  assert.deepEqual([deleted.body.meetings, deleted.body.remaining], [1, 0]);
+  assert.deepEqual(deleted.body.removed, { scans: 1, corrections: 1, contests: 2, openContests: 1, notices: 1 });
+  assert.deepEqual(db.audit("meeting.data_deleted").map((row) => row.targetId), ["meeting-1", "meeting-2"], "one audit row per meeting");
+  assert.deepEqual([db.counts("meeting-1"), db.counts("meeting-2")], [empty, empty]);
+});
+
+test("an Undo refused because a meeting's data was deleted says so", async () => {
+  const db = new Database();
+  const deleted = await call(db, "/meetings/meeting-1", "DELETE", { scope: "future" }, "operator");
+  assert.equal((await call(db, "/meetings/meeting-2/delete-data", "POST", { confirmation: "DELETE" })).status, 200);
+  const undo = await call(db, "/meetings/meeting-1/restore", "POST", { scope: "future", deletion: deleted.body.deletion }, "operator");
+  assert.equal(undo.status, 409);
+  assert.match(undo.body.error, /The data of one of these meetings was deleted, so they can't be restored/);
+});
+
+test("a series deletion leaves out the deletion Undo can still restore, and goes past its cap one request at a time", async () => {
+  const db = new Database();
+  deleteAt(db, "meeting-1", "2026-11-02T10:00:00.000Z"); deleteAt(db, "meeting-2", "2026-11-04T10:00:00.000Z");
+  const kept = await call(db, "/meetings/meeting-1/delete-data", "POST", { confirmation: "DELETE", scope: "series", undoable: "2026-11-04T10:00:00.000Z" });
+  assert.deepEqual([kept.body.meetings, kept.body.remaining], [1, 0]);
+  assert.deepEqual([db.counts("meeting-1"), db.counts("meeting-2")], [empty, full]);
+  for (let index = 0; index < seriesDataDeletionCap + 1; index += 1) { addMeeting(db, `long-${index}`, new Date(Date.parse("2026-01-01T15:00:00.000Z") + index * 86_400_000).toISOString(), "series-1"); deleteAt(db, `long-${index}`, "2026-11-05T10:00:00.000Z"); }
+  const first = await call(db, "/meetings/meeting-1/delete-data", "POST", { confirmation: "DELETE", scope: "series" });
+  assert.deepEqual([first.body.meetings, first.body.remaining, first.body.removed.scans], [seriesDataDeletionCap, 2, seriesDataDeletionCap]);
+  const second = await call(db, "/meetings/meeting-1/delete-data", "POST", { confirmation: "DELETE", scope: "series" });
+  assert.deepEqual([second.body.meetings, second.body.remaining], [2, 0]);
+  assert.deepEqual(db.counts("meeting-2"), empty);
+  assert.equal((await call(db, "/meetings/deleted-with-data", "GET")).body.meetings.length, 0);
 });

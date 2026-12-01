@@ -3,6 +3,7 @@ import { access } from "node:fs/promises";
 import { resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { verifyCloudflareAccountToken } from "./select-cloudflare-account.mjs";
+import { wranglerSpawn } from "./wrangler-command.mjs";
 
 export function parseD1MaintenanceArgs(argv) {
   const [operation, ...values] = argv;
@@ -37,10 +38,10 @@ export async function runD1Maintenance(config, dependencies = {}) {
     catch { throw new Error(`Restore file is not readable: ${config.file}`); }
   }
   const accountId = await verifyCloudflareAccountToken(process.env.CLOUDFLARE_API_TOKEN, process.env.CLOUDFLARE_ACCOUNT_ID, dependencies.fetchImpl);
-  const executable = process.platform === "win32" ? "npx.cmd" : "npx";
+  const wrangler = wranglerSpawn(wranglerD1Args(config).slice(1));
   const spawnImpl = dependencies.spawnImpl ?? spawn;
   return await new Promise((resolveExit, reject) => {
-    const child = spawnImpl(executable, wranglerD1Args(config), {
+    const child = spawnImpl(wrangler.command, wrangler.args, {
       stdio: "inherit",
       shell: false,
       env: { ...process.env, CLOUDFLARE_ACCOUNT_ID: accountId },

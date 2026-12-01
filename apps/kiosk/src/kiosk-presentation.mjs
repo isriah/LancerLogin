@@ -42,8 +42,23 @@ const refusalText = (value, limit) => typeof value === "string" && value.trim() 
 // point), so text the Worker passed is never cut again here, and an emoji is never cut in half.
 const moduleText = (value, limit) => typeof value === "string" ? Array.from(value.replace(/\s+/g, " ").trim()).slice(0, limit).join("") || undefined : undefined;
 const moduleLines = lines => Array.isArray(lines) ? lines.map(line => moduleText(line, 80)).filter(Boolean).slice(0, 2) : [];
-/** How long Welcome and Goodbye stay up with a module's notice, and a module's refusal. */
-export const moduleNoticeDurationMs = 5000;
+/** How long Welcome and Goodbye stay up with a module's notice. A tap on the screen or the next scan closes it sooner. */
+export const moduleNoticeDurationMs = 10_000;
+/** How long a module's refusal stays up, long enough to read what to do. A tap or the next scan closes it sooner. */
+export const moduleRefusalDurationMs = 20_000;
+/** A screen a tap closes early: Welcome or Goodbye with a module's notice, and a module's refusal. */
+export function closesOnTap(display) { return Boolean(display && (display.noticeTitle || display.moduleNotice === true)); }
+/** A module refusal's text for its notice box: the first row as the heading, the next (if any) under it. Text only. */
+export function moduleRefusalRows(display) {
+  const rows = typeof display?.detail === "string" ? display.detail.split("\n").map(row => row.trim()).filter(Boolean) : [];
+  return { heading: rows[0] ?? "", lines: rows.slice(1, 2) };
+}
+/** The share of a timed screen still to run, 0 to 1, from when it was shown (`updatedAt`) and its `durationMs`. */
+export function displayTimeLeft(display, now) {
+  const duration = Number(display?.durationMs), shown = Date.parse(display?.updatedAt ?? "");
+  if (!(duration > 0) || !Number.isFinite(shown)) return 0;
+  return Math.min(1, Math.max(0, 1 - (now - shown) / duration));
+}
 
 /**
  * The Worker's reason for refusing a scan that has nothing wrong with it, read from its refusal body: `reason` with the
@@ -74,8 +89,9 @@ export function kioskDisplayForRefusal(refusal) {
     case "no_meeting_today": return kioskState("scan_notice", { message: "No meeting today", detail: "Nothing to scan in for right now" });
     case "already_done": return kioskState("scan_notice", { message: "Already done", detail: "You've already checked in and out of this meeting" });
     case "not_started_yet": return kioskState("scan_notice", { message: "Not started yet", detail: `Your attendance begins on ${refusal.date}` });
-    // Amber, not red: the scan worked and the member stays checked in. Each line on its own row.
-    case "module_refused": return kioskState("scan_notice", { message: refusal.title, detail: refusal.lines.length ? refusal.lines.join("\n") : "Your check-out was not recorded", ...(refusal.name ? { name: refusal.name } : {}), moduleNotice: true, durationMs: moduleNoticeDurationMs });
+    // Amber, not red: the scan worked and the member stays checked in. One line per row: the screens show the first as
+    // the notice box's heading and the second under it (moduleRefusalRows).
+    case "module_refused": return kioskState("scan_notice", { message: refusal.title, detail: refusal.lines.length ? refusal.lines.join("\n") : "Your check-out was not recorded", ...(refusal.name ? { name: refusal.name } : {}), moduleNotice: true, durationMs: moduleRefusalDurationMs });
     default: return undefined;
   }
 }
@@ -87,7 +103,7 @@ export function refusalOverrides(notice) {
 
 /**
  * The first module notice on an accepted scan (module SDK 1.13.0), for Welcome or Goodbye: its title and lines in the
- * notice box, about five seconds on screen. A check-out notice is a reminder, in the notice amber. Nothing for a response
+ * notice box, ten seconds on screen. A check-out notice is a reminder, in the notice amber. Nothing for a response
  * without notices, as older Workers send.
  */
 export function attendanceNoticeFrom(result) {

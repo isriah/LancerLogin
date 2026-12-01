@@ -238,6 +238,7 @@ const server = createServer(async (request, response) => {
     : path === "/reports/leaderboard" ? leaderboardReport
     : path === "/reports/query" ? customReport
     : path === "/reports/attendance" ? (() => { const type = url.searchParams.get("meetingType"); const from = url.searchParams.get("from"); const to = url.searchParams.get("to"); const selected = report.meetings.filter((meeting) => (!type || type === "all" || Boolean(meeting.required) === (type === "required")) && (!from || meeting.startsAt.slice(0, 10) >= from) && (!to || meeting.startsAt.slice(0, 10) <= to)); const ids = new Set(selected.map((meeting) => meeting.id)); return { ...report, meetings: selected, members: report.members.map((member) => ({ ...member, rows: member.rows.filter((row) => ids.has(row.meetingId)) })) }; })()
+    : path === "/meetings/deleted-with-data" ? { meetings: [], more: false }
     : path.endsWith("/impact") && path.startsWith("/meetings/") ? { changed: false, completed: false, impact: [], previewToken: "current" }
     : path.startsWith("/meetings/") ? requestedMeeting ? { meeting: requestedMeeting } : { error: "Meeting not found" }
     : path === "/meeting-templates" ? { templates: [] }

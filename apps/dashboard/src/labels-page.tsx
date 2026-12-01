@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { api } from "./dashboard-api";
 import { InfoHeading, InfoTip } from "./info-tip";
+import { LabelChip } from "./label-chip";
 import { useModalFocus } from "./modal-focus";
 import { AttendanceSettingsSections } from "./settings-section-navigation";
 import { RouteLink, usePath } from "./router";
@@ -12,7 +13,7 @@ import { DiscordLabelReconciliation, type ReconciliationConfirmInput, type Recon
 type LabelsData = LabelData & { rules?: { labelId: string }[]; meetingCounts?: Record<string, number> };
 type SyncState = "never_synced" | "label_changes" | "no_label_changes";
 type SyncDirection = "to_discord" | "two_way";
-type Mapping = { labelId: string; labelName: string; roleId: string; roleName: string; health: string; healthDetail?: string; syncState?: SyncState; syncDirection?: SyncDirection; twoWayCheckedAt?: string | null; twoWayError?: string | null; twoWayPaused?: boolean; latestJob?: RoleJobProgress & { id: string; completedAt?: string } };
+type Mapping = { labelId: string; labelName: string; roleId: string; roleName: string; health: string; healthDetail?: string; syncState?: SyncState; syncDirection?: SyncDirection; twoWayCheckedAt?: string | null; twoWayError?: string | null; twoWayPaused?: boolean; roleColor?: string | null; latestJob?: RoleJobProgress & { id: string; completedAt?: string } };
 type Role = { id: string; name: string; manageable: boolean; problem?: string; labelId?: string; labelName?: string };
 type Person = { discordUserId: string; displayName: string; memberId?: string };
 type Preview = { previewId: string; expiresAt: string; labelId: string; labelName?: string; roleName: string; memberCount: number; additions: Person[]; removals: Person[]; unpaired: { memberId: string; name: string }[]; absent: { memberId: string; name: string; discordUserId: string }[]; inactive: { memberId: string; name: string; discordUserId?: string }[] };
@@ -257,7 +258,7 @@ export function LabelsPage({ role }: { role: "admin" | "operator" }) {
         const primary = !admin || !mapping || !status ? undefined : status.stuck ? <button className="ui-button label-primary-action" type="button" disabled={busy} onClick={() => showJob(mapping.latestJob!.id, label.id, label.name)}>View sync</button> : status.state === "syncing" ? <button className="ui-button label-primary-action" type="button" disabled>Syncing…</button> : mapping.latestJob?.status === "partial" && mapping.health === "ready" ? <button className="ui-button label-primary-action" type="button" disabled={busy} onClick={() => retry(mapping.latestJob!.id, label.id)}>Retry failed</button> : pausedTwoWay ? <button className="ui-button label-primary-action" type="button" disabled={busy || mapping.health !== "ready"} onClick={() => changeDirection(mapping, "two_way")}>Review differences</button> : twoWay ? <><span className="label-auto-sync" role="note" title={autoSyncText} aria-describedby={`label-auto-sync-${label.id}`}><SyncIcon state="syncing" /><span>Every 5 min</span></span><span id={`label-auto-sync-${label.id}`} hidden>{autoSyncText}</span></> : <button className="ui-button label-primary-action" type="button" disabled={busy || mapping.health !== "ready"} onClick={() => previewOne(label.id)}>Sync to Discord</button>;
         const menu: MenuItem[] = [...(admin ? [{ label: "Rename", onSelect: () => setRenaming({ id: label.id, name: label.name }) }] : []), ...(mapping?.latestJob ? [{ label: running(mapping.latestJob) ? "View sync" : "View last sync", onSelect: () => showJob(mapping.latestJob!.id, label.id, label.name) }] : []), ...(admin && mapping ? [{ label: "Unlink role", danger: true, onSelect: () => unlink(mapping) }] : []), ...(admin ? [{ label: "Retire label", danger: true, onSelect: () => setActive(label, false) }] : [])];
         return <tr key={label.id}>
-          <th scope="row">{label.name}</th>
+          <th scope="row"><LabelChip name={label.name} color={mapping?.roleColor !== undefined ? mapping.roleColor : label.color} /></th>
           <td data-label="Members"><RouteLink href={`/roster?label=${encodeURIComponent(label.id)}&scope=all`} currentPath={path} navigate={navigate}>{plural(holders, "member")}</RouteLink></td>
           <td data-label="Attendance policy">{data.rules?.some((rule) => rule.labelId === label.id) ? <RouteLink href="/settings/attendance" currentPath={path} navigate={navigate}>Has a policy</RouteLink> : "None"}</td>
           <td data-label="Meetings">{plural(meetings, "meeting")}</td>

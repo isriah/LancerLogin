@@ -555,6 +555,16 @@
       "name": "0111_notion_binding_columns.sql",
       "sha256": "8d5290881a542dced756f1f0a72177ed1d6ba2fe72eac887da87db96b3f10f06",
       "forwardCompatible": true
+    },
+    {
+      "name": "0112_discord_label_role_color.sql",
+      "sha256": "a3edc60d42fc430824dd85b994bee055816e64b2be7211223ce5996624014e07",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0113_notion_people_labels.sql",
+      "sha256": "98042c597d23ec2ee7f6460ee7389b8eb216f784dcd7e6cb92248d139bc0fc31",
+      "forwardCompatible": true
     }
   ]
 }

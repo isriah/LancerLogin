@@ -7,7 +7,7 @@ import { guardedMeetingBatch, meetingOverlapGuard } from "../meeting-overlap-gua
 import { type D1Database, type D1Result, type D1Statement } from "../d1-usage.ts";
 import { meetingChangeImpact } from "../attendance-impact.ts";
 import { HttpError } from "../http-error.ts";
-import { meetingDataDeletionStatements, meetingDataSummary, type MeetingTarget } from "../meeting-data-deletion.ts";
+import { countsJson, dataDeletedIds, deletedWithData, meetingDataDeletionStatements, otherRecords, meetingDataSummary, type MeetingDataSummary, type MeetingTarget } from "../meeting-data-deletion.ts";
 import { type Env, type MeetingInput, type RecurrenceFrequency, authorizedRead, parseJson, previewResponse, requireDatabase, requireRole, response, sha256Hex, validTimeZone, validTimestamp, writeAudit } from "./core.ts";
 import { discordCalendarIsReady } from "./discord-calendar.ts";
 import { discordConfiguration } from "./discord-core.ts";
@@ -259,18 +259,95 @@ const meetingScope = (meeting: DataMeeting, scope: unknown): MeetingTarget => sc
   ? { sql: `SELECT id FROM meetings WHERE installation_id = 'primary' AND series_id = ? AND starts_at >= ? AND ${meeting.deletedAt ? "deleted_at = ?" : "deleted_at IS NULL"}`, values: [meeting.seriesId, meeting.startsAt, ...(meeting.deletedAt ? [meeting.deletedAt] : [])] }
   : calendarTargets.ids([meeting.id]);
 const meetingForData = (db: D1Database, meetingId: string) => db.prepare("SELECT id, series_id AS seriesId, starts_at AS startsAt, deleted_at AS deletedAt FROM meetings WHERE installation_id = 'primary' AND id = ?").bind(meetingId).first<DataMeeting>();
-/** GET /meetings/{id}/data?scope=: what deleting this meeting's attendance data would remove. Admin only. */
-export async function meetingData(request: Request, env: Env, meetingId: string): Promise<Response> {
-  await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
-  const meeting = await meetingForData(db, meetingId); if (!meeting) throw new HttpError(404, "Meeting not found");
-  return response({ deleted: Boolean(meeting.deletedAt), ...(await meetingDataSummary(db, meetingScope(meeting, new URL(request.url).searchParams.get("scope")))) });
+
+/** The most deleted meetings GET /meetings/deleted-with-data lists; `more` says when there are others. */
+export const deletedMeetingListLimit = 50;
+/**
+ * The most meetings whose data one series request deletes. The statements are set-based, so the D1 query count does
+ * not grow with it (about ten per request); the cap bounds how long the one batch runs. Past it, the response gives
+ * `remaining` and the same request deletes the next ones; each request is one atomic batch.
+ */
+export const seriesDataDeletionCap = 25;
+/**
+ * The deletion time of the deletion the dashboard can still Undo, if any. Undo lasts while the dashboard that made the
+ * deletion still shows it (meeting-deletion-undo.ts); the server accepts it whenever it gets that exact deletion back,
+ * and every meeting one deletion removed shares its `deleted_at`. Such meetings are left out of the list and of a series
+ * deletion, so deleting their data cannot break an Undo that is still on screen.
+ */
+function undoableDeletedAt(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) throw new HttpError(400, "undoable must be the deletion time the server returned");
+  return value;
 }
-/** POST /meetings/{id}/delete-data: delete the attendance data of a meeting that was deleted earlier with its data kept. Admin only. */
+/** Deleted meetings of one series that still have data, Undo's meetings left out, soonest first. */
+const deletedSeriesMeetings = (seriesId: string, undoable: string | null) => ({
+  sql: `SELECT m.id FROM meetings m WHERE m.installation_id = 'primary' AND m.series_id = ? AND ${deletedWithData("m")}${undoable ? " AND m.deleted_at <> ?" : ""}`,
+  values: [seriesId, ...(undoable ? [undoable] : [])],
+});
+function requireSeries(meeting: DataMeeting): string {
+  if (!meeting.seriesId) throw new HttpError(400, "This meeting is not part of a recurring series");
+  return meeting.seriesId;
+}
+
+/** GET /meetings/deleted-with-data?undoable=: deleted meetings that still have attendance data, newest deletion first. Admin only. */
+export async function deletedMeetingsWithData(request: Request, env: Env): Promise<Response> {
+  await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
+  const undoable = undoableDeletedAt(new URL(request.url).searchParams.get("undoable"));
+  const rows = await db.prepare(`SELECT m.id, m.title, m.starts_at AS startsAt, m.deleted_at AS deletedAt, m.series_id AS seriesId, ${countsJson("m")} AS counts, ${otherRecords("m")} AS otherRecords
+    FROM meetings m WHERE m.installation_id = 'primary' AND ${deletedWithData("m")}${undoable ? " AND m.deleted_at <> ?" : ""}
+    ORDER BY m.deleted_at DESC, m.starts_at DESC, m.id LIMIT ?`).bind(...(undoable ? [undoable] : []), deletedMeetingListLimit + 1)
+    .all<{ id: string; title: string; startsAt: string; deletedAt: string; seriesId: string | null; counts: string; otherRecords: number }>();
+  const results = rows.results ?? [];
+  return response({
+    meetings: results.slice(0, deletedMeetingListLimit).map(({ counts, ...meeting }) => ({ ...meeting, seriesId: meeting.seriesId ?? null, counts: JSON.parse(counts) as MeetingDataSummary, otherRecords: Number(meeting.otherRecords ?? 0) })),
+    more: results.length > deletedMeetingListLimit,
+  });
+}
+/**
+ * GET /meetings/{id}/data?scope=: what deleting this meeting's attendance data would remove. Admin only. scope=series
+ * (a deleted meeting of a series) counts every deleted meeting of that series that still has data, Undo's left out
+ * (`undoable`), and adds how many meetings that is.
+ */
+export async function meetingData(request: Request, env: Env, meetingId: string): Promise<Response> {
+  await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const params = new URL(request.url).searchParams;
+  const meeting = await meetingForData(db, meetingId); if (!meeting) throw new HttpError(404, "Meeting not found");
+  if (params.get("scope") === "series") {
+    const target = deletedSeriesMeetings(requireSeries(meeting), undoableDeletedAt(params.get("undoable")));
+    const [summary, count] = await Promise.all([meetingDataSummary(db, target), db.prepare(`SELECT COUNT(*) AS meetings FROM (${target.sql})`).bind(...target.values).first<{ meetings: number }>()]);
+    return response({ deleted: Boolean(meeting.deletedAt), ...summary, meetings: Number(count?.meetings ?? 0) });
+  }
+  return response({ deleted: Boolean(meeting.deletedAt), ...(await meetingDataSummary(db, meetingScope(meeting, params.get("scope")))) });
+}
+/**
+ * POST /meetings/{id}/delete-data: delete the attendance data of a meeting that was deleted earlier with its data kept.
+ * Admin only. With `scope: "series"`, the data of every deleted meeting of its series that still has some, at most
+ * seriesDataDeletionCap per request (see there); live meetings of the series are never touched.
+ */
 export async function deleteMeetingData(request: Request, env: Env, meetingId: string): Promise<Response> {
-  const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const input = await parseJson<{ confirmation?: string }>(request);
+  const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const input = await parseJson<{ confirmation?: string; scope?: string; undoable?: string }>(request);
   requireDataDeletion(principal, input.confirmation);
+  if (input.scope !== undefined && input.scope !== "occurrence" && input.scope !== "series") throw new HttpError(400, "scope must be occurrence or series");
   const meeting = await meetingForData(db, meetingId); if (!meeting) throw new HttpError(404, "Meeting not found");
   if (!meeting.deletedAt) throw new HttpError(409, "Delete the meeting first, or delete it with its attendance data from the meeting's page");
+  if (input.scope === "series") {
+    const seriesId = requireSeries(meeting); const undoable = undoableDeletedAt(input.undoable); const eligible = deletedSeriesMeetings(seriesId, undoable);
+    const chosen = ((await db.prepare(`${eligible.sql} ORDER BY m.starts_at, m.id LIMIT ?`).bind(...eligible.values, seriesDataDeletionCap).all<{ id: string }>()).results ?? []).map((row) => row.id);
+    const removed: MeetingDataSummary = { scans: 0, corrections: 0, contests: 0, openContests: 0, notices: 0 }; let deleted = 0;
+    if (chosen.length) {
+      // The batch rechecks each chosen meeting itself: still deleted, not the deletion Undo can restore, and its data not
+      // deleted meanwhile by another Admin (an audit row other than the one this batch writes first). "Has data" is not
+      // rechecked: the batch's own deletes change it between statements. What was removed is read back from the audit
+      // rows the batch wrote, so a meeting another Admin got to first is neither counted nor audited twice.
+      const now = new Date().toISOString();
+      const target: MeetingTarget = { sql: `SELECT m.id FROM meetings m WHERE m.installation_id = 'primary' AND m.series_id = ? AND m.deleted_at IS NOT NULL${undoable ? " AND m.deleted_at <> ?" : ""}
+        AND m.id IN (SELECT value FROM json_each(?)) AND m.id NOT IN ${dataDeletedIds(true)}`, values: [seriesId, ...(undoable ? [undoable] : []), JSON.stringify(chosen), principal.userId, now] };
+      const results = await db.batch(meetingDataDeletionStatements(db, principal.userId, target, now, await discordNoticeChannel(env)));
+      const audited = (results[0] as D1Result<{ counts: string }>).results ?? []; deleted = audited.length;
+      for (const row of audited) { const counts = JSON.parse(row.counts) as MeetingDataSummary; for (const key of Object.keys(removed) as (keyof MeetingDataSummary)[]) removed[key] += Number(counts[key] ?? 0); }
+    }
+    const remaining = await db.prepare(`SELECT COUNT(*) AS remaining FROM (${eligible.sql})`).bind(...eligible.values).first<{ remaining: number }>();
+    return response({ dataDeleted: true, scope: "series", meetings: deleted, remaining: Number(remaining?.remaining ?? 0), removed });
+  }
   // Only while it is still deleted: a restore that lands first leaves nothing to target.
   const target: MeetingTarget = { sql: "SELECT id FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NOT NULL", values: [meeting.id] };
   const removed = await meetingDataSummary(db, target);

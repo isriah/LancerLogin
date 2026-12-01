@@ -48,7 +48,7 @@ export function MeetingFields({ value, onChange, categories = [], currentMeeting
   </>;
 }
 
-function ManagementDialog({ titleId, title, description, busy, onClose, children }: { titleId: string; title: string; description: string; busy: boolean; onClose: () => void; children: ReactNode }) {
+export function ManagementDialog({ titleId, title, description, busy, onClose, children }: { titleId: string; title: string; description: string; busy: boolean; onClose: () => void; children: ReactNode }) {
   const dialog = useRef<HTMLElement>(null);
   useModalFocus(dialog, true, busy, onClose);
   const descriptionId = `${titleId}-description`;

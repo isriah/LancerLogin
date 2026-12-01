@@ -4,7 +4,7 @@
 // by failing: a throw, a timeout or a malformed answer counts as no notice or "allow", and is logged with the module
 // and a code only, never member data.
 import type { D1Database } from "./d1-usage.ts";
-import type { KioskScanContext, KioskScanNotice, ModuleKioskHooks } from "./module-contributions.ts";
+import type { KioskNotionReader, KioskScanContext, KioskScanNotice, ModuleKioskHooks } from "./module-contributions.ts";
 import { captureModuleServiceDatabase } from "./module-database-scope.ts";
 import { moduleServiceGenerations, moduleServiceGenerationsStatement } from "./module-platform.ts";
 
@@ -26,6 +26,8 @@ export type KioskHookOptions = {
   /** Module ID to generation for modules that are enabled and set up; read in one query when omitted. */
   readonly generations?: ReadonlyMap<string, number>;
   readonly scopedDatabase?: (db: D1Database, moduleId: string, generation: number) => D1Database;
+  /** Check-out only (SDK 1.14.0): the module's Notion reader, given its scoped database. None means no `notion` on the context. */
+  readonly notion?: (moduleId: string, db: D1Database) => KioskNotionReader;
   readonly now?: () => number;
   /** Shorter limits for tests; Core always uses KIOSK_HOOK_TIMEOUT_MS and KIOSK_HOOKS_TOTAL_MS. */
   readonly limits?: { readonly hookMs: number; readonly totalMs: number };
@@ -83,7 +85,9 @@ async function callHooks(db: D1Database, modules: readonly KioskHookModule[], ho
     if (remaining <= 0) { fail(module.moduleId, "time_budget"); continue; }
     let value: unknown;
     try {
-      const context: KioskScanContext = Object.freeze({ ...input, meeting: Object.freeze({ ...input.meeting }), db: scoped(db, module.moduleId, generation) });
+      const moduleDb = scoped(db, module.moduleId, generation);
+      const notion = hook === "checkOut" && options.notion ? options.notion(module.moduleId, moduleDb) : undefined;
+      const context: KioskScanContext = Object.freeze({ ...input, meeting: Object.freeze({ ...input.meeting }), db: moduleDb, ...(notion ? { notion: Object.freeze({ page: (bindingId: string, pageId: string) => notion.page(bindingId, pageId) }) } : {}) });
       const run = module.kiosk![hook]! as (context: KioskScanContext) => Promise<unknown>;
       value = await withinTime(() => run(context), remaining);
     } catch { fail(module.moduleId, "error"); continue; }

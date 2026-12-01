@@ -67,6 +67,12 @@ export { NotionCommentNameField } from "../../../apps/dashboard/src/notion-comme
  * another icon and `tone` names its colour state for styling. Since module SDK 1.13.0.
  */
 export { InfoTip } from "../../../apps/dashboard/src/info-tip.tsx";
+/**
+ * A roster label as Core shows it: a chip with Core's `.label-chip` styles. Pass the `color` that `listLabels` returns
+ * (`#rrggbb` or null) and a label linked to a colored Discord role gets a colored left edge; anything other than
+ * `#rrggbb` is ignored and the chip stays plain. The text keeps the theme's color. Since module SDK 1.14.0.
+ */
+export { LabelChip } from "../../../apps/dashboard/src/label-chip.tsx";
 
 /**
  * The CSV import kit Core's roster and meeting imports use (SDK 1.4.0): delimited parsing (comma or tab, quotes, byte order

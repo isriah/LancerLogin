@@ -23,6 +23,7 @@ function seedPolicy(database: FakeDatabase, options: {
 } = {}) {
   database.lists.set("SELECT id, external_id AS memberId, first_name AS firstName", options.members ?? []);
   database.lists.set("SELECT id, name, active, formula_enabled AS formulaEnabled FROM member_labels", options.labels ?? []);
+  database.lists.set("SELECT l.id, l.name, l.active, l.formula_enabled AS formulaEnabled, (SELECT printf", options.labels ?? []);
   database.lists.set("SELECT member_id AS memberId, label_id AS labelId, action, effective_date AS effectiveDate", options.changes ?? []);
   database.lists.set("rule_type AS ruleType, threshold_percent AS thresholdPercent", options.rules ?? []);
   database.lists.set("SELECT id, label_id AS labelId, starts_on AS startsOn", options.targets ?? []);
@@ -1423,7 +1424,7 @@ test("Google disablement requires an active Admin local credential and updates s
   const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: blockedDatabase } as unknown as Env;
   const blocked = await worker.fetch(request("/admin/integrations/google", { enabled: false }, { method: "PATCH", cookie: await sessionCookie("admin") }), env);
   assert.equal(blocked.status, 409);
-  assert.match((await blocked.json() as { error: string }).error, /no active Admin has a usable local sign-in/);
+  assert.match((await blocked.json() as { error: string }).error, /no active Admin has a username and password/);
   assert.equal(blockedDatabase.batches.length, 0);
 
   const database = new FakeDatabase();

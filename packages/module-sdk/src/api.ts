@@ -29,6 +29,8 @@ export type {
   KioskScanContext,
   KioskScanNotice,
   ModuleKioskHooks,
+  // From SDK 1.14.0: `notion.page` on a check-out's context.
+  KioskNotionReader,
 } from "../../../apps/api/src/module-contributions.ts";
 export type { CleanupStep } from "../../../apps/api/src/module-cleanup.ts";
 export type { ModuleCredentials } from "../../../apps/api/src/integration-crypto.ts";

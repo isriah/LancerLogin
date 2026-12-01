@@ -7,8 +7,10 @@
 //
 // The sync reads every People row into notion_people, then makes the rows follow the active roster: it creates a row
 // for an active member without one, corrects a changed name, ticks Active again for a returning member and unticks it
-// for a member no longer active. It never deletes a row and never writes Notion account: every write is checked
-// against an allow-list (Name, LancerLogin member ID, Active, Suggested account) before it reaches the connection. With
+// for a member no longer active. With the optional LancerLogin labels column matched, it also keeps that column equal to
+// each active member's labels (archived labels left out), writing only rows whose labels changed. It never deletes a row
+// and never writes Notion account: every write is checked against an allow-list (Name, LancerLogin member ID, Active,
+// Suggested account, LancerLogin labels) before it reaches the connection. With
 // a task database chosen it then scans that database's people properties and writes Suggested account on a row only
 // when the row's name matches exactly one account by normalised name and its Notion account is empty. A suggestion is
 // never a match. In dry-run it reads and counts what it would write, and writes nothing to Notion.
@@ -50,6 +52,8 @@ export const peopleColumns: readonly NotionColumnDefinition[] = Object.freeze([
   { id: "account", label: "Notion account", types: ["people"], required: true, help: "Each person fills this in. LancerLogin never writes it.", aliases: ["Notion user", "Account"] },
   { id: "suggested", label: "Suggested account", types: ["people"], required: true, help: "LancerLogin suggests an account here for a person to confirm.", aliases: ["Suggested user", "Suggestion"] },
   { id: "active", label: "Active", types: ["checkbox"], required: true, help: "Ticked for active members. LancerLogin writes it." },
+  // Optional, and matched by its exact name or by an Admin only: LancerLogin overwrites what it holds.
+  { id: "labels", label: "LancerLogin labels", types: ["multi_select"], required: false, help: "Optional. The member's active labels. LancerLogin writes it and overwrites changes made in Notion." },
 ] satisfies NotionColumnDefinition[]);
 const notionPeopleDeclaration: ModuleNotionDefinition = Object.freeze({
   bindings: Object.freeze([
@@ -177,14 +181,19 @@ export function notionPeopleFailure(notion: Pick<NotionService, "errorCode" | "p
 // ---- The databases' layouts
 
 export type PropertyMapping = { readonly id: string; readonly type: string };
-/** The People columns the sync reads, by their column IDs in `peopleColumns`. Any other property is ignored and never written. */
+/** The required People columns the sync reads, by their column IDs in `peopleColumns`. Any other property is ignored and never written. */
 export const peopleFields = ["name", "memberId", "account", "suggested", "active"] as const;
 export type PeopleField = (typeof peopleFields)[number];
+/** The optional People columns: used only when matched. */
+export type OptionalPeopleField = "labels";
 /** The account column's usual name, refused as a property key even where Notion would read it as a name. */
 const accountLabel = "Notion account";
 /** The only People properties Core may write. "Notion account" is deliberately absent. */
-export const peopleWritable: readonly PeopleField[] = ["name", "memberId", "active", "suggested"];
-export type PeopleSchema = { readonly databaseId: string; readonly dataSourceId: string; readonly name?: string; readonly properties: Readonly<Record<PeopleField, PropertyMapping>> };
+export const peopleWritable: readonly (PeopleField | OptionalPeopleField)[] = ["name", "memberId", "active", "suggested", "labels"];
+export type PeopleSchema = {
+  readonly databaseId: string; readonly dataSourceId: string; readonly name?: string;
+  readonly properties: Readonly<Record<PeopleField, PropertyMapping>> & { readonly labels?: PropertyMapping };
+};
 export type TaskSchema = { readonly databaseId: string; readonly dataSourceId: string; readonly name?: string; readonly peoplePropertyIds: readonly string[] };
 export type NotionPeopleSchema = { readonly people: PeopleSchema; readonly task?: TaskSchema };
 
@@ -197,18 +206,23 @@ const named = (name: string) => name.trim() ? { name: name.trim().slice(0, 200) 
  */
 export function mapPeople(check: { readonly matches: NotionColumnMatches; readonly messages: readonly string[]; readonly source: NotionJson }, databaseId: string, listedName = ""): PeopleSchema {
   if (check.messages.length) throw new NotionPeopleError(`People database: ${check.messages.join(" ")} Nothing was changed.`, "schema");
-  const properties = {} as Record<PeopleField, PropertyMapping>;
+  const properties = {} as Record<PeopleField, PropertyMapping> & { labels?: PropertyMapping };
   for (const field of peopleFields) {
     const match = Object.hasOwn(check.matches, field) ? check.matches[field] : undefined;
     const column = peopleColumns.find((item) => item.id === field)!;
     if (!match || !(column.types as readonly string[]).includes(match.type)) throw new NotionPeopleError(`People database: choose a column for ${column.label}. Nothing was changed.`, "schema");
     properties[field] = { id: String(match.propertyId), type: match.type };
   }
+  // The optional labels column counts only when matched to a multi-select; otherwise labels are not written at all.
+  const labels = Object.hasOwn(check.matches, "labels") ? check.matches.labels : undefined;
+  if (labels && labels.type === "multi_select") properties.labels = { id: String(labels.propertyId), type: labels.type };
   return { databaseId, dataSourceId: String(check.source?.id ?? ""), ...named(listedName || sourceTitle(check.source)), properties };
 }
 /** The property IDs a verified layout recorded, as Core's column check takes them: kept for columns renamed since. */
-export const knownPeopleColumns = (schema: PeopleSchema): NonNullable<NotionColumnsOptions["known"]> =>
-  Object.fromEntries(peopleFields.map((field) => [field, { propertyId: schema.properties[field].id }]));
+export const knownPeopleColumns = (schema: PeopleSchema): NonNullable<NotionColumnsOptions["known"]> => ({
+  ...Object.fromEntries(peopleFields.map((field) => [field, { propertyId: schema.properties[field].id }])),
+  ...(schema.properties.labels ? { labels: { propertyId: schema.properties.labels.id } } : {}),
+});
 
 /** The optional task database only needs a people property to scan. */
 export function mapTask(source: NotionJson, databaseId: string, listedName = ""): TaskSchema {
@@ -218,7 +232,37 @@ export function mapTask(source: NotionJson, databaseId: string, listedName = "")
 }
 
 const text = (value: string) => [{ type: "text", text: { content: value } }];
-export type PeopleValues = { readonly name?: string; readonly memberId?: string; readonly active?: boolean; readonly suggested?: readonly string[] };
+export type PeopleValues = { readonly name?: string; readonly memberId?: string; readonly active?: boolean; readonly suggested?: readonly string[]; readonly labels?: readonly string[] };
+
+// ---- Labels in Notion
+
+/** The most label options read from or written to one row, and the longest option name Notion keeps. */
+export const maximumLabelsPerRow = 100;
+const maximumLabelNameLength = 100;
+/**
+ * A roster label's name as a Notion option. Notion refuses a comma in an option name, so each comma, with the spaces
+ * around it, becomes " · " (a middle dot): "Build, Mechanical" is "Build · Mechanical" in Notion. Runs of spaces become
+ * one and the ends are trimmed.
+ */
+export const notionLabelName = (name: string) => name.replace(/\s*,\s*/g, " \u00b7 ").replace(/\s+/g, " ").trim().slice(0, maximumLabelNameLength);
+/** Option names as the copy keeps them: no blanks, no repeats, sorted, so two sets compare by their JSON. */
+export const canonicalLabels = (names: readonly string[]): string[] =>
+  [...new Set(names.map((name) => name.trim()).filter(Boolean))].sort((a, b) => a < b ? -1 : a > b ? 1 : 0).slice(0, maximumLabelsPerRow);
+/** A member's labels as the People row should hold them. */
+export const notionLabels = (labels: readonly string[]): string[] => canonicalLabels(labels.map(notionLabelName));
+/** The longest labels_json the copy keeps (migration 0113's CHECK). */
+export const maximumStoredLabelsLength = 20_000;
+/**
+ * What the copy stores for a row's labels: their canonical JSON, or, when that is longer than the copy keeps (options
+ * full of quotes or backslashes typed in Notion escape to twice their length), a JSON string that no canonical array
+ * equals, so the row is written again at the next sync. Null when the labels column is not matched.
+ */
+export const overlongLabels = '"too_long"';
+export const storedLabels = (labels: readonly string[] | null | undefined): string | null => {
+  if (!labels) return null;
+  const json = JSON.stringify(labels);
+  return json.length > maximumStoredLabelsLength ? overlongLabels : json;
+};
 
 /** People properties for the given values, keyed by property ID. */
 export function peopleProperties(schema: NotionPeopleSchema, values: PeopleValues): NotionJson {
@@ -228,13 +272,14 @@ export function peopleProperties(schema: NotionPeopleSchema, values: PeopleValue
   if (values.memberId !== undefined) properties[map.memberId.id] = { rich_text: text(values.memberId.slice(0, 2000)) };
   if (values.active !== undefined) properties[map.active.id] = { checkbox: values.active };
   if (values.suggested !== undefined) properties[map.suggested.id] = { people: values.suggested.map((id) => ({ object: "user", id })) };
+  if (values.labels !== undefined && map.labels) properties[map.labels.id] = { multi_select: values.labels.map((name) => ({ name })) };
   return properties;
 }
 
 /** Refuse any property outside the allow-list, and Notion account by name, before anything is sent. */
 export function assertWritable(schema: NotionPeopleSchema, properties: NotionJson): void {
   const map = schema.people.properties;
-  const allowed = new Set(peopleWritable.map((field) => decodedNotionPropertyId(map[field].id)));
+  const allowed = new Set(peopleWritable.flatMap((field) => { const mapping = map[field]; return mapping ? [decodedNotionPropertyId(mapping.id)] : []; }));
   const forbidden = decodedNotionPropertyId(map.account.id);
   const keys = Object.keys(properties);
   if (!keys.length || keys.some((key) => !allowed.has(decodedNotionPropertyId(key)) || decodedNotionPropertyId(key) === forbidden || key === accountLabel)) throw new NotionPeopleError("People matching may not write that Notion property.", "write_not_allowed");
@@ -310,9 +355,9 @@ export class PeopleNotion {
     return { results: page.results, ...(page.nextCursor ? { next: page.nextCursor } : {}) };
   }
 
-  /** Create a People row for a member: Name, LancerLogin member ID and Active ticked. Never Notion account. */
-  async createPeopleRow(schema: NotionPeopleSchema, values: { readonly name: string; readonly memberId: string }): Promise<string> {
-    const properties = peopleProperties(schema, { name: values.name, memberId: values.memberId, active: true });
+  /** Create a People row for a member: Name, LancerLogin member ID, Active ticked and, when given, LancerLogin labels. Never Notion account. */
+  async createPeopleRow(schema: NotionPeopleSchema, values: { readonly name: string; readonly memberId: string; readonly labels?: readonly string[] }): Promise<string> {
+    const properties = peopleProperties(schema, { name: values.name, memberId: values.memberId, active: true, ...(values.labels ? { labels: values.labels } : {}) });
     assertWritable(schema, properties);
     const page = await this.#call(1, () => this.#notion.createPage("people", { properties }));
     const id = formatNotionId(page.id);
@@ -333,11 +378,14 @@ export class PeopleNotion {
 
 // ---- Pure helpers: reading rows, matching, and planning writes
 
-export type PeopleRow = { readonly pageId: string; readonly externalId: string; readonly name: string; readonly active: boolean; readonly accounts: readonly string[]; readonly suggested: readonly string[] };
-export type Member = { readonly id: string; readonly externalId: string; readonly firstName: string; readonly lastName: string };
+/** `labels`: the labels column's option names, canonical, or null when no column is matched to it. */
+export type PeopleRow = { readonly pageId: string; readonly externalId: string; readonly name: string; readonly active: boolean; readonly accounts: readonly string[]; readonly suggested: readonly string[]; readonly labels: readonly string[] | null };
+/** `labels`: the member's active label names as the roster has them, read only when the labels column is matched. */
+export type Member = { readonly id: string; readonly externalId: string; readonly firstName: string; readonly lastName: string; readonly labels?: readonly string[] };
+/** `labels`: notion_people.labels_json, the labels column as last read or written, or null. */
 export type StoredRow = {
   readonly pageId: string; readonly externalId: string; readonly memberId: string | null; readonly name: string; readonly active: number;
-  readonly accountCount: number; readonly notionUserId: string | null; readonly suggestedUserId: string | null; readonly matchState: string;
+  readonly accountCount: number; readonly notionUserId: string | null; readonly suggestedUserId: string | null; readonly matchState: string; readonly labels?: string | null;
 };
 
 /** One People page as the sync needs it, read by the mapped property IDs. A page without a usable ID has an empty `pageId`. */
@@ -350,6 +398,7 @@ export function readPeopleRow(schema: NotionPeopleSchema, page: NotionJson): Peo
     active: pageProperty(page, map.active)?.checkbox === true,
     accounts: peopleIds(pageProperty(page, map.account)),
     suggested: peopleIds(pageProperty(page, map.suggested)),
+    labels: map.labels ? canonicalLabels(((pageProperty(page, map.labels)?.multi_select ?? []) as NotionJson[]).flatMap((option) => typeof option?.name === "string" ? [option.name.slice(0, maximumLabelNameLength)] : [])) : null,
   };
 }
 
@@ -380,9 +429,9 @@ export function matchRows(rows: readonly Pick<StoredRow, "pageId" | "externalId"
 }
 
 export type PeopleAction =
-  | { readonly kind: "create"; readonly memberId: string; readonly externalId: string; readonly name: string }
-  | { readonly kind: "update"; readonly pageId: string; readonly name?: string; readonly active?: true }
-  | { readonly kind: "untick"; readonly pageId: string };
+  | { readonly kind: "create"; readonly memberId: string; readonly externalId: string; readonly name: string; readonly labels?: readonly string[] }
+  | { readonly kind: "update"; readonly pageId: string; readonly name?: string; readonly active?: true; readonly labels?: readonly string[] }
+  | { readonly kind: "untick"; readonly pageId: string; readonly labels?: readonly string[] };
 
 /** Active members whose member ID is too long to keep. They get no People row; the summary counts them. */
 export const overlongMembers = (roster: readonly Member[]) => roster.filter((member) => member.externalId.trim().length > maximumMemberIdLength);
@@ -390,9 +439,11 @@ export const overlongMembers = (roster: readonly Member[]) => roster.filter((mem
 /**
  * Every write that would make People follow the active roster, in a stable order. Rows with no member ID are left
  * alone, members with an over-long ID are skipped, and with `untick: false` (a roster that may be cut short) no row is
- * unticked.
+ * unticked. With `labels: true` (the labels column is matched) a member's row is also written when its labels as last
+ * read differ from the member's labels, and a new row carries them; otherwise labels are never written. A row that is
+ * unticked has its labels cleared in the same write.
  */
-export function planPeopleWrites(rows: readonly Pick<StoredRow, "pageId" | "externalId" | "name" | "active">[], roster: readonly Member[], options: { readonly untick?: boolean } = {}): PeopleAction[] {
+export function planPeopleWrites(rows: readonly (Pick<StoredRow, "pageId" | "externalId" | "name" | "active"> & { readonly labels?: string | null })[], roster: readonly Member[], options: { readonly untick?: boolean; readonly labels?: boolean } = {}): PeopleAction[] {
   const rowsById = byExternalId(rows);
   const actions: PeopleAction[] = [];
   const seen = new Set<string>();
@@ -403,16 +454,18 @@ export function planPeopleWrites(rows: readonly Pick<StoredRow, "pageId" | "exte
     if (key.length > maximumMemberIdLength) { seen.add(key.slice(0, maximumMemberIdLength)); continue; }
     const found = rowsById.get(key) ?? [];
     const name = fullName(member);
-    if (!found.length) { actions.push({ kind: "create", memberId: member.id, externalId: key, name }); continue; }
+    const labels = options.labels ? notionLabels(member.labels ?? []) : undefined;
+    if (!found.length) { actions.push({ kind: "create", memberId: member.id, externalId: key, name, ...(labels ? { labels } : {}) }); continue; }
     // Two rows with one member ID need a person to choose; the sync changes neither.
     if (found.length > 1) continue;
     const row = found[0]!;
     const rename = row.name !== name;
-    if (rename || row.active !== 1) actions.push({ kind: "update", pageId: row.pageId, ...(rename ? { name } : {}), ...(row.active !== 1 ? { active: true as const } : {}) });
+    const relabel = labels !== undefined && row.labels !== JSON.stringify(labels);
+    if (rename || row.active !== 1 || relabel) actions.push({ kind: "update", pageId: row.pageId, ...(rename ? { name } : {}), ...(row.active !== 1 ? { active: true as const } : {}), ...(relabel ? { labels } : {}) });
   }
   if (options.untick !== false) for (const row of rows) {
     const key = row.externalId.trim();
-    if (key && row.active === 1 && !seen.has(key)) actions.push({ kind: "untick", pageId: row.pageId });
+    if (key && row.active === 1 && !seen.has(key)) actions.push({ kind: "untick", pageId: row.pageId, ...(options.labels ? { labels: [] } : {}) });
   }
   return actions;
 }
@@ -488,6 +541,11 @@ export function nextLocalHour(now: number, zone: string, hour: number): number {
 async function timeZone(db: D1Database): Promise<string> {
   try { const zone = await installationTimeZone(db, installationId); new Intl.DateTimeFormat("en-US", { timeZone: zone }); return zone; } catch (error) { if (error instanceof SchedulerBudgetError) throw error; return "UTC"; }
 }
+/** The installation-local date (YYYY-MM-DD) at an instant. */
+export function localDate(ms: number, zone: string): string {
+  const p = parts(ms, zone);
+  return `${String(p.year).padStart(4, "0")}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+}
 
 // ---- Stored state
 
@@ -509,28 +567,44 @@ type Sync = {
   readonly phase: string; readonly cursor: string | null; readonly pages: number; readonly generation: number; readonly dataJson: string | null; readonly summaryJson: string | null;
   readonly nextDue: number; readonly leaseUntil: number; readonly leaseToken: string | null; readonly pendingWrite: string | null; readonly requestedMs: number | null;
   readonly startedMs: number | null; readonly finishedMs: number | null; readonly lastError: string | null; readonly failedMs: number | null; readonly failures: number;
-  readonly steppedMs: number | null; readonly skippedJson: string | null;
+  readonly steppedMs: number | null; readonly skippedJson: string | null; readonly labelsDate: string | null;
 };
 const syncSelect = (db: D1Database) => db.prepare(`SELECT phase,cursor,pages,generation,data_json AS dataJson,summary_json AS summaryJson,next_due_ms AS nextDue,lease_until_ms AS leaseUntil,
-  lease_token AS leaseToken,pending_write AS pendingWrite,requested_ms AS requestedMs,started_ms AS startedMs,finished_ms AS finishedMs,last_error AS lastError,failed_ms AS failedMs,failures,stepped_ms AS steppedMs,skipped_json AS skippedJson
-  FROM notion_people_sync WHERE installation_id=?`).bind(installationId);
+  lease_token AS leaseToken,pending_write AS pendingWrite,requested_ms AS requestedMs,started_ms AS startedMs,finished_ms AS finishedMs,last_error AS lastError,failed_ms AS failedMs,failures,stepped_ms AS steppedMs,skipped_json AS skippedJson,
+  labels_date AS labelsDate FROM notion_people_sync WHERE installation_id=?`).bind(installationId);
 const ensureSync = (db: D1Database) => db.prepare("INSERT INTO notion_people_sync(installation_id) VALUES (?) ON CONFLICT(installation_id) DO NOTHING").bind(installationId);
 
 /** The copy of People. With a generation, only rows read or written in that run: anything an earlier run left is ignored. */
 const rowsSelect = (db: D1Database, generation?: number) => db.prepare(`SELECT page_id AS pageId,external_id AS externalId,member_id AS memberId,name,active,account_count AS accountCount,notion_user_id AS notionUserId,
-  suggested_user_id AS suggestedUserId,match_state AS matchState FROM notion_people WHERE installation_id=?${generation === undefined ? "" : " AND scan_generation=?"} ORDER BY page_id`)
+  suggested_user_id AS suggestedUserId,match_state AS matchState,labels_json AS labels FROM notion_people WHERE installation_id=?${generation === undefined ? "" : " AND scan_generation=?"} ORDER BY page_id`)
   .bind(installationId, ...generation === undefined ? [] : [generation]);
 /** Active members as the roster projection lists them, without email addresses, which the sync never needs. */
 const rosterSelect = (db: D1Database) => db.prepare("SELECT id,external_id AS externalId,first_name AS firstName,last_name AS lastName FROM members WHERE installation_id=? AND active=1 ORDER BY last_name,first_name,id LIMIT ?").bind(installationId, rosterLimit);
 const resultRows = <T>(result: D1Result | undefined): T[] => (result?.results ?? []) as T[];
+/**
+ * The labels active members hold on the installation-local date `localDate`, archived labels left out: Core's label fold
+ * (core-roster-projection.ts) done in SQL, where the latest change of each member and label decides. Only labels held
+ * come back, so the Worker does no fold of its own.
+ */
+const rosterLabelsSelect = (db: D1Database, localDate: string) => db.prepare(`SELECT x.member_id AS memberId,l.name AS name FROM (SELECT c.member_id,c.label_id,c.action,
+  ROW_NUMBER() OVER (PARTITION BY c.member_id,c.label_id ORDER BY c.effective_date DESC,c.created_at DESC,c.id DESC) AS n FROM member_label_changes c
+  JOIN members m ON m.installation_id=c.installation_id AND m.id=c.member_id AND m.active=1 WHERE c.installation_id=? AND c.effective_date<=?) x
+  JOIN member_labels l ON l.installation_id=? AND l.id=x.label_id AND l.active=1 WHERE x.n=1 AND x.action='add' ORDER BY x.member_id,l.name`).bind(installationId, localDate, installationId);
+/** The roster with each member's labels from `rosterLabelsSelect`. */
+const withLabels = (roster: readonly Member[], result: D1Result | undefined): Member[] => {
+  const held = new Map<string, string[]>();
+  for (const row of resultRows<{ memberId: string; name: string }>(result)) held.set(row.memberId, [...held.get(row.memberId) ?? [], row.name]);
+  return roster.map((member) => ({ ...member, labels: held.get(member.id) ?? [] }));
+};
 
 type SyncFields = Partial<{
   phase: string; cursor: string | null; pages: number; generation: number; dataJson: string | null; summary: NotionPeopleSummary; nextDue: number; startedMs: number; finishedMs: number;
-  lastError: string | null; failedMs: number | null; failures: number; pendingWrite: string | null; requestedMs: number | null; steppedMs: number; skippedJson: string | null;
+  lastError: string | null; failedMs: number | null; failures: number; pendingWrite: string | null; requestedMs: number | null; steppedMs: number; skippedJson: string | null; labelsDate: string | null;
 }>;
 const syncColumns: Readonly<Record<keyof SyncFields, string>> = {
   phase: "phase", cursor: "cursor", pages: "pages", generation: "generation", dataJson: "data_json", summary: "summary_json", nextDue: "next_due_ms", startedMs: "started_ms", finishedMs: "finished_ms",
   lastError: "last_error", failedMs: "failed_ms", failures: "failures", pendingWrite: "pending_write", requestedMs: "requested_ms", steppedMs: "stepped_ms", skippedJson: "skipped_json",
+  labelsDate: "labels_date",
 };
 /**
  * Change the sync's row. With `token`, only while that runner still holds the lease: verifying another People database
@@ -551,12 +625,12 @@ const matchFieldsChanged = "notion_people.external_id IS NOT excluded.external_i
  * member in the same statement, until the end of the read decides again: nobody reading the copy meanwhile sees a match
  * put together from two reads.
  */
-const upsertRow = (db: D1Database, row: PeopleRow, generation: number, now: number, token: string) => db.prepare(`INSERT INTO notion_people(installation_id,page_id,external_id,name,active,account_count,notion_user_id,suggested_user_id,match_state,scan_generation,seen_ms)
-  SELECT ?,?,?,?,?,?,?,?,'unmatched',?,? WHERE ${leaseHeld} ON CONFLICT(installation_id,page_id) DO UPDATE SET member_id=CASE WHEN ${matchFieldsChanged} THEN NULL ELSE notion_people.member_id END,
+const upsertRow = (db: D1Database, row: PeopleRow, generation: number, now: number, token: string) => db.prepare(`INSERT INTO notion_people(installation_id,page_id,external_id,name,active,account_count,notion_user_id,suggested_user_id,match_state,scan_generation,seen_ms,labels_json)
+  SELECT ?,?,?,?,?,?,?,?,'unmatched',?,?,? WHERE ${leaseHeld} ON CONFLICT(installation_id,page_id) DO UPDATE SET member_id=CASE WHEN ${matchFieldsChanged} THEN NULL ELSE notion_people.member_id END,
   match_state=CASE WHEN ${matchFieldsChanged} THEN 'unmatched' ELSE notion_people.match_state END,external_id=excluded.external_id,name=excluded.name,active=excluded.active,
-  account_count=excluded.account_count,notion_user_id=excluded.notion_user_id,suggested_user_id=excluded.suggested_user_id,scan_generation=excluded.scan_generation,seen_ms=excluded.seen_ms`)
+  account_count=excluded.account_count,notion_user_id=excluded.notion_user_id,suggested_user_id=excluded.suggested_user_id,scan_generation=excluded.scan_generation,seen_ms=excluded.seen_ms,labels_json=excluded.labels_json`)
   .bind(installationId, row.pageId, row.externalId.slice(0, maximumMemberIdLength), row.name.slice(0, 400), row.active ? 1 : 0, row.accounts.length, row.accounts.length === 1 ? row.accounts[0] : null,
-    row.suggested.length === 1 ? row.suggested[0] : row.suggested.length > 1 ? "*" : null, generation, now, installationId, token);
+    row.suggested.length === 1 ? row.suggested[0] : row.suggested.length > 1 ? "*" : null, generation, now, storedLabels(row.labels), installationId, token);
 
 export function parseNotionPeopleSchema(json: string | null | undefined): NotionPeopleSchema | undefined {
   if (!json) return undefined;
@@ -564,6 +638,7 @@ export function parseNotionPeopleSchema(json: string | null | undefined): Notion
     const schema = JSON.parse(json) as NotionPeopleSchema;
     const properties = schema?.people?.properties;
     if (!formatNotionId(schema?.people?.dataSourceId) || !properties || peopleFields.some((field) => typeof properties[field]?.id !== "string")) return undefined;
+    if (properties.labels !== undefined && typeof properties.labels?.id !== "string") return undefined;
     if (schema.task !== undefined && (!formatNotionId(schema.task?.dataSourceId) || !Array.isArray(schema.task.peoplePropertyIds))) return undefined;
     return schema;
   } catch { return undefined; }
@@ -588,7 +663,12 @@ function verifiedForBindings(row: SettingsRow | null, core: CoreState): boolean 
   const checked: Record<NotionPeopleBindingId, string | undefined> = { people: schema.people.dataSourceId, task: schema.task?.dataSourceId };
   if (!notionPeopleBindingIds.every((id) => core.bindings[id] ? sameNotionId(checked[id], core.bindings[id]!.dataSourceId) : checked[id] === undefined)) return false;
   const matches = core.bindings.people?.columns;
-  return !matches || peopleFields.every((field) => Object.hasOwn(matches, field) && sameNotionPropertyId(matches[field]!.propertyId, schema.people.properties[field].id));
+  if (!matches) return true;
+  // The optional labels column too: matched or unmatched since the check, the layout is checked again before labels are written by it.
+  const labels = Object.hasOwn(matches, "labels") && matches.labels!.type === "multi_select" ? matches.labels! : undefined;
+  const checkedLabels = schema.people.properties.labels;
+  if (labels ? !checkedLabels || !sameNotionPropertyId(labels.propertyId, checkedLabels.id) : checkedLabels !== undefined) return false;
+  return peopleFields.every((field) => Object.hasOwn(matches, field) && sameNotionPropertyId(matches[field]!.propertyId, schema.people.properties[field].id));
 }
 /** Why people matching cannot use Notion, if anything, in the order an Admin fixes it. */
 function connectionProblem(row: SettingsRow | null, core: CoreState): string | undefined {
@@ -661,7 +741,7 @@ async function finish(context: StepContext, summary: NotionPeopleSummary): Promi
   const { db, now } = context;
   const next = nextLocalHour(now, await timeZone(db), context.hour);
   await db.batch([
-    setSync(db, { phase: "idle", cursor: null, pages: 0, dataJson: null, pendingWrite: null, skippedJson: null, summary, nextDue: next, finishedMs: now, steppedMs: now, lastError: null, failedMs: null, failures: 0, requestedMs: null }, context.token),
+    setSync(db, { phase: "idle", cursor: null, pages: 0, dataJson: null, pendingWrite: null, skippedJson: null, labelsDate: null, summary, nextDue: next, finishedMs: now, steppedMs: now, lastError: null, failedMs: null, failures: 0, requestedMs: null }, context.token),
     auditRun(db, context.token, "finished", null, now),
   ]);
   return false;
@@ -682,11 +762,23 @@ async function step(context: StepContext, current: Sync): Promise<boolean> {
   const set = (fields: SyncFields) => setSync(db, { ...fields, steppedMs: now }, token);
   let sync = current;
   let summary = parseSummary(sync.summaryJson, dryRun);
+  const labelled = schema.people.properties.labels !== undefined;
   if (sync.phase === "idle") {
     summary = { ...emptyCounts(), dryRun, planned: null, writes: 0 };
-    sync = { ...sync, phase: "read", cursor: null, pages: 0, generation: sync.generation + 1, skippedJson: null };
-    await set({ phase: "read", cursor: null, pages: 0, generation: sync.generation, dataJson: null, pendingWrite: null, skippedJson: null, summary, startedMs: now, nextDue: 0, requestedMs: null }).run();
+    // The date labels are read on is fixed for the whole run, so every step plans from the same labels.
+    const labelsDate = labelled ? localDate(now, await timeZone(db)) : null;
+    sync = { ...sync, phase: "read", cursor: null, pages: 0, generation: sync.generation + 1, skippedJson: null, labelsDate };
+    await set({ phase: "read", cursor: null, pages: 0, generation: sync.generation, dataJson: null, pendingWrite: null, skippedJson: null, summary, startedMs: now, nextDue: 0, requestedMs: null, labelsDate }).run();
   }
+  /**
+   * The roster's labels when the labels column is matched: the date this run reads them on, fixed when it started. A run
+   * that started before the column was matched (or before this version) fixes it now, once.
+   */
+  const labelsStatement = async () => {
+    if (!labelled) return undefined;
+    if (!sync.labelsDate) { const labelsDate = localDate(now, await timeZone(db)); await set({ labelsDate }).run(); sync = { ...sync, labelsDate }; }
+    return rosterLabelsSelect(db, sync.labelsDate!);
+  };
 
   // Two reasons to read People again before writing anything more. A write was sent but never recorded (the local batch
   // failed, or the run stopped): it may have happened, and reading adopts a row Notion created rather than sending the
@@ -716,15 +808,17 @@ async function step(context: StepContext, current: Sync): Promise<boolean> {
     const upserts = page.results.map((result) => readPeopleRow(schema, result)).filter((row) => row.pageId).map((row) => upsertRow(db, row, sync.generation, now, token));
     if (page.next) { await db.batch([...upserts, set({ cursor: page.next, pages: sync.pages + 1 })]); return true; }
     // Every row is read: drop what an earlier run left, then decide which member each row belongs to and whether it is a match.
-    const read = await db.batch([...upserts, db.prepare("DELETE FROM notion_people WHERE installation_id=? AND scan_generation<?").bind(installationId, sync.generation), rowsSelect(db, sync.generation), rosterSelect(db)]);
-    const stored = resultRows<StoredRow>(read.at(-2)); const roster = resultRows<Member>(read.at(-1));
+    const labels = dryRun ? await labelsStatement() : undefined;
+    const read = await db.batch([...upserts, db.prepare("DELETE FROM notion_people WHERE installation_id=? AND scan_generation<?").bind(installationId, sync.generation), rowsSelect(db, sync.generation), rosterSelect(db), ...labels ? [labels] : []]);
+    const at = labels ? -3 : -2;
+    const stored = resultRows<StoredRow>(read.at(at)); const roster = labels ? withLabels(resultRows<Member>(read.at(-2)), read.at(-1)) : resultRows<Member>(read.at(-1));
     const before = new Map(stored.map((row) => [row.pageId, row]));
     // Only rows whose member or state changed are written, so a daily run of an unchanged database writes none.
     const matches = matchRows(stored, roster).filter((match) => { const row = before.get(match.pageId); return !row || row.memberId !== match.memberId || row.matchState !== match.matchState; });
     const skipped = overlongMembers(roster).length;
     const truncated = roster.length >= rosterLimit;
     const codes = [...skipped ? ["member_id_too_long"] : [], ...truncated ? ["roster_truncated"] : []];
-    summary = { ...summary, skipped, codes, ...(dryRun ? { planned: countKinds(planPeopleWrites(stored, roster, { untick: !truncated })) } : {}) };
+    summary = { ...summary, skipped, codes, ...(dryRun ? { planned: countKinds(planPeopleWrites(stored, roster, { untick: !truncated, labels: labelled })) } : {}) };
     await db.batch([
       ...matches.map((match) => db.prepare("UPDATE notion_people SET member_id=?,match_state=? WHERE installation_id=? AND page_id=? AND scan_generation=?").bind(match.memberId, match.matchState, installationId, match.pageId, sync.generation)),
       set({ phase: "write", cursor: null, pages: 0, summary }),
@@ -734,37 +828,40 @@ async function step(context: StepContext, current: Sync): Promise<boolean> {
 
   if (sync.phase === "write") {
     if (dryRun) return afterWrites(context, summary);
-    const read = await db.batch([rowsSelect(db, sync.generation), rosterSelect(db)]);
-    const stored = resultRows<StoredRow>(read[0]); const roster = resultRows<Member>(read[1]);
+    // One batch, so the labels cost no request of their own.
+    const labels = await labelsStatement();
+    const read = await db.batch([rowsSelect(db, sync.generation), rosterSelect(db), ...labels ? [labels] : []]);
+    const stored = resultRows<StoredRow>(read[0]); const roster = labels ? withLabels(resultRows<Member>(read[1]), read[2]) : resultRows<Member>(read[1]);
     // A full page of members may be cut short: unticking then could mark real members inactive.
     const keyOf = (item: PeopleAction) => item.kind === "create" ? `create:${item.memberId}` : `${item.kind}:${item.pageId}`;
-    const action = summary.writes < maximumWritesPerRun ? planPeopleWrites(stored, roster, { untick: roster.length < rosterLimit }).find((item) => !skippedKeys.includes(keyOf(item))) : undefined;
+    const action = summary.writes < maximumWritesPerRun ? planPeopleWrites(stored, roster, { untick: roster.length < rosterLimit, labels: labelled }).find((item) => !skippedKeys.includes(keyOf(item))) : undefined;
     if (!action) return afterWrites(context, summary);
     if (!await markWrite(context, action.kind)) return false;
     summary = { ...summary, writes: summary.writes + 1 };
     if (action.kind === "create") {
       let pageId: string;
-      try { pageId = await client.createPeopleRow(schema, { name: action.name, memberId: action.externalId }); } catch (error) { return skipRejected(error, keyOf(action)); }
+      try { pageId = await client.createPeopleRow(schema, { name: action.name, memberId: action.externalId, ...(action.labels ? { labels: action.labels } : {}) }); } catch (error) { return skipRejected(error, keyOf(action)); }
       summary.created++;
       await db.batch([
-        db.prepare(`INSERT INTO notion_people(installation_id,page_id,external_id,member_id,name,active,account_count,match_state,scan_generation,seen_ms) SELECT ?,?,?,?,?,1,0,'unmatched',?,? WHERE ${leaseHeld}
-          ON CONFLICT(installation_id,page_id) DO NOTHING`).bind(installationId, pageId, action.externalId, action.memberId, action.name.slice(0, 400), sync.generation, now, installationId, token),
+        db.prepare(`INSERT INTO notion_people(installation_id,page_id,external_id,member_id,name,active,account_count,match_state,scan_generation,seen_ms,labels_json) SELECT ?,?,?,?,?,1,0,'unmatched',?,?,? WHERE ${leaseHeld}
+          ON CONFLICT(installation_id,page_id) DO NOTHING`).bind(installationId, pageId, action.externalId, action.memberId, action.name.slice(0, 400), sync.generation, now, storedLabels(action.labels), installationId, token),
         set({ summary, pendingWrite: null }),
       ]);
     } else if (action.kind === "update") {
-      try { await client.updatePeopleRow(schema, action.pageId, { ...(action.name !== undefined ? { name: action.name } : {}), ...(action.active ? { active: true } : {}) }); } catch (error) { return skipRejected(error, keyOf(action)); }
+      try { await client.updatePeopleRow(schema, action.pageId, { ...(action.name !== undefined ? { name: action.name } : {}), ...(action.active ? { active: true } : {}), ...(action.labels ? { labels: action.labels } : {}) }); } catch (error) { return skipRejected(error, keyOf(action)); }
       summary.updated++;
       await db.batch([
-        db.prepare(`UPDATE notion_people SET name=COALESCE(?,name),active=CASE WHEN ? THEN 1 ELSE active END,
+        db.prepare(`UPDATE notion_people SET name=COALESCE(?,name),active=CASE WHEN ? THEN 1 ELSE active END,labels_json=COALESCE(?,labels_json),
           match_state=CASE WHEN match_state<>'ambiguous' AND account_count=1 AND member_id IS NOT NULL AND (? OR active=1) THEN 'matched' ELSE match_state END WHERE installation_id=? AND page_id=?`)
-          .bind(action.name?.slice(0, 400) ?? null, action.active ? 1 : 0, action.active ? 1 : 0, installationId, action.pageId),
+          .bind(action.name?.slice(0, 400) ?? null, action.active ? 1 : 0, storedLabels(action.labels), action.active ? 1 : 0, installationId, action.pageId),
         set({ summary, pendingWrite: null }),
       ]);
     } else {
-      try { await client.updatePeopleRow(schema, action.pageId, { active: false }); } catch (error) { return skipRejected(error, keyOf(action)); }
+      // With the labels column matched, a departed member's labels are cleared in the same request.
+      try { await client.updatePeopleRow(schema, action.pageId, { active: false, ...(action.labels ? { labels: action.labels } : {}) }); } catch (error) { return skipRejected(error, keyOf(action)); }
       summary.unticked++;
       await db.batch([
-        db.prepare("UPDATE notion_people SET active=0,match_state=CASE WHEN match_state='matched' THEN 'unmatched' ELSE match_state END WHERE installation_id=? AND page_id=?").bind(installationId, action.pageId),
+        db.prepare("UPDATE notion_people SET active=0,labels_json=COALESCE(?,labels_json),match_state=CASE WHEN match_state='matched' THEN 'unmatched' ELSE match_state END WHERE installation_id=? AND page_id=?").bind(storedLabels(action.labels), installationId, action.pageId),
         set({ summary, pendingWrite: null }),
       ]);
     }
@@ -859,7 +956,7 @@ export async function runNotionPeopleSync(deps: NotionPeopleJobDeps): Promise<Re
    */
   const failRun = (code: string, failures: number) => db.batch([
     auditRun(db, token, "failed", code.slice(0, 60), now),
-    setSync(db, { phase: "idle", cursor: null, pages: 0, dataJson: null, pendingWrite: null, skippedJson: null, requestedMs: null, nextDue: now + retryAfterFailures(failures), lastError: code.slice(0, 60), failedMs: now, failures }, token),
+    setSync(db, { phase: "idle", cursor: null, pages: 0, dataJson: null, pendingWrite: null, skippedJson: null, labelsDate: null, requestedMs: null, nextDue: now + retryAfterFailures(failures), lastError: code.slice(0, 60), failedMs: now, failures }, token),
     release(),
   ]);
 
@@ -935,7 +1032,7 @@ const resetSyncStatements = (db: D1Database): D1Statement[] => [
   db.prepare("DELETE FROM notion_people WHERE installation_id=?").bind(installationId),
   ensureSync(db),
   db.prepare(`UPDATE notion_people_sync SET phase='idle',cursor=NULL,pages=0,data_json=NULL,summary_json=NULL,pending_write=NULL,requested_ms=NULL,generation=generation+1,next_due_ms=0,lease_until_ms=0,lease_token=NULL,
-    started_ms=NULL,finished_ms=NULL,stepped_ms=NULL,skipped_json=NULL,last_error=NULL,failed_ms=NULL,failures=0 WHERE installation_id=?`).bind(installationId),
+    started_ms=NULL,finished_ms=NULL,stepped_ms=NULL,skipped_json=NULL,labels_date=NULL,last_error=NULL,failed_ms=NULL,failures=0 WHERE installation_id=?`).bind(installationId),
 ];
 
 // ---- Settings > Integrations > Notion > People matching. Each function is the body of one Admin route; the Worker

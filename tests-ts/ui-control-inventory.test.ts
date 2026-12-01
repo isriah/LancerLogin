@@ -18,6 +18,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "contest-review-list.tsx": { button: 9, input: 4, textarea: 2, summary: 1 },
   "data-settings.tsx": { button: 6, input: 3, summary: 1 },
   "date-input.tsx": { input: 1 },
+  "deleted-meetings.tsx": { button: 3, input: 3, summary: 1 },
   "discord-label-reconciliation.tsx": { button: 5, input: 1 },
   "discord-unmatched-role-members.tsx": { summary: 1 },
   "error-boundary.tsx": { button: 4 },

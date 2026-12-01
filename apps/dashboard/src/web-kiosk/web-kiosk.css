@@ -124,6 +124,24 @@ html.wk-document #root { height: 100%; }
 .wk-root .wk-result-name { color: var(--ink); font-weight: 800; font-size: clamp(1.3rem, 4.2vmin, 2.2rem); }
 .wk-root .wk-meeting { color: var(--secondary); font-weight: 800; font-size: 1.05em; }
 
+/* A module's notice on Welcome or Goodbye, or a module's refusal (module SDK 1.13.0), as on the Pi kiosk: no ring, a
+   wide box with a bold title and up to two white lines (amber for a check-out reminder or refusal), and a bar under it
+   with the time left. A tap anywhere closes it. */
+.wk-result-module { gap: clamp(.35rem, 1.4vmin, .7rem); width: 100%; }
+.wk-root .wk-result-module .wk-title { font-size: clamp(1.6rem, 7vmin, 2.125rem); }
+.wk-root .wk-result-module .wk-result-name { font-size: clamp(1.15rem, 5vmin, 1.5rem); }
+.wk-notice { display: grid; gap: .25em; width: min(42.5rem, 100%); padding: clamp(.5rem, 1.6vmin, .75rem) clamp(.8rem, 2.6vmin, 1.25rem); border: 3px solid var(--secondary); border-radius: .75rem; text-align: left; overflow-wrap: anywhere; background: color-mix(in srgb, var(--surface), #000 18%); }
+.wk-notice-warn { border-color: var(--ui-warning); }
+.wk-notice-title { color: var(--ink); font-weight: 900; font-size: clamp(1.3rem, 6.25vmin, 1.875rem); line-height: 1.15; }
+.wk-notice-line { color: var(--ink); font-weight: 600; font-size: clamp(1.05rem, 4.4vmin, 1.3125rem); line-height: 1.3; }
+.wk-notice-plain { font-weight: 500; font-size: clamp(1.05rem, 4.6vmin, 1.375rem); }
+.wk-timer { display: flex; align-items: center; gap: .75rem; width: min(42.5rem, 100%); color: var(--muted); font-size: .8em; }
+.wk-timer i { flex: 1; height: .5rem; border-radius: .25rem; overflow: hidden; background: color-mix(in srgb, var(--surface), #fff 14%); }
+.wk-timer b { display: block; height: 100%; width: 100%; background: var(--secondary); animation: wk-timer var(--wk-time-ms, 10s) linear forwards; }
+.wk-timer-warn b { background: var(--ui-warning); }
+@keyframes wk-timer { from { width: 100%; } to { width: 0; } }
+@media (prefers-reduced-motion: reduce) { .wk-timer b { animation: none; } }
+
 /* Pairing: the code and its keyboard. */
 .wk-pairing { display: grid; justify-items: center; gap: clamp(.5rem, 1.8vmin, 1rem); width: 100%; max-width: 46rem; }
 

@@ -39,7 +39,33 @@ export function purgedNoticeCleanup(db: D1Database, meetingId: string): D1Statem
 }
 
 const count = (table: string, alias: string, extra = "") => `(SELECT COUNT(*) FROM ${table} x WHERE x.installation_id = 'primary' AND x.meeting_id = ${alias}.id${extra})`;
-const countsJson = (alias: string) => `json_object('scans', ${count("attendance_events", alias)}, 'corrections', ${count("attendance_corrections", alias)}, 'contests', ${count("discord_attendance_contests", alias)}, 'openContests', ${count("discord_attendance_contests", alias, " AND x.status = 'open'")}, 'notices', ${count("discord_attendance_notifications", alias)})`;
+const has = (table: string, alias: string) => `EXISTS (SELECT 1 FROM ${table} x WHERE x.installation_id = 'primary' AND x.meeting_id = ${alias}.id)`;
+// The missed-meeting email records of a meeting, keyed "missed:<meeting>:<member>" (worker/email.ts). A key range, so the
+// (installation_id, provider, delivery_key) unique index finds them; ";" is the character after ":".
+const missedEmails = (alias: string) => `FROM integration_deliveries d WHERE d.installation_id = 'primary' AND d.provider IN ('resend', 'discord')
+    AND d.delivery_key >= 'missed:' || ${alias}.id || ':' AND d.delivery_key < 'missed:' || ${alias}.id || ';'`;
+
+/**
+ * The IDs of meetings whose data was deleted. Uncorrelated, so SQLite reads the audit log once per query instead of
+ * once per meeting (audit_log has no index on its action); the restore guard in meeting-deletion.ts reads it the same
+ * way. `except` leaves out the audit rows one deletion is writing in its own batch (its actor and time, both bound).
+ */
+export const dataDeletedIds = (except = false) => `(SELECT target_id FROM audit_log WHERE installation_id = 'primary' AND action = '${meetingDataDeletedAction}' AND target_id IS NOT NULL${except ? " AND NOT (actor_user_id = ? AND created_at = ?)" : ""})`;
+
+/**
+ * SQL for "meeting `alias` was deleted, its data was not deleted yet, and it still has some of the data a deletion
+ * removes". A meeting whose data was deleted is left out even while its absence notice waits for the notice job: that
+ * notice is already on its way out.
+ */
+export const deletedWithData = (alias: string) => `${alias}.deleted_at IS NOT NULL
+    AND ${alias}.id NOT IN ${dataDeletedIds()}
+    AND (${["attendance_events", "attendance_corrections", "discord_attendance_contests", "discord_attendance_notifications", "discord_anomaly_reports"].map((table) => has(table, alias)).join(" OR ")} OR EXISTS (SELECT 1 ${missedEmails(alias)}))`;
+
+/** The records a deletion removes that the counts do not show: the anomaly report and the missed-meeting email records. */
+export const otherRecords = (alias: string) => `(${count("discord_anomaly_reports", alias)} + (SELECT COUNT(*) ${missedEmails(alias)}))`;
+
+/** The counts of one meeting, as a JSON object in SQL (the shape of MeetingDataSummary). */
+export const countsJson = (alias: string) => `json_object('scans', ${count("attendance_events", alias)}, 'corrections', ${count("attendance_corrections", alias)}, 'contests', ${count("discord_attendance_contests", alias)}, 'openContests', ${count("discord_attendance_contests", alias, " AND x.status = 'open'")}, 'notices', ${count("discord_attendance_notifications", alias)})`;
 
 export type MeetingDataSummary = { scans: number; corrections: number; contests: number; openContests: number; notices: number };
 
@@ -59,7 +85,8 @@ export async function meetingDataSummary(db: D1Database, target: MeetingTarget):
  */
 export function meetingDataDeletionStatements(db: D1Database, actorUserId: string, target: MeetingTarget, now: string, noticeChannelId: string | null): D1Statement[] {
   const audit = db.prepare(`INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at)
-    SELECT lower(hex(randomblob(16))), 'primary', ?, '${meetingDataDeletedAction}', 'meeting', m.id, ${countsJson("m")}, ? FROM meetings m WHERE m.installation_id = 'primary' AND m.id IN (${target.sql})`).bind(actorUserId, now, ...target.values);
+    SELECT lower(hex(randomblob(16))), 'primary', ?, '${meetingDataDeletedAction}', 'meeting', m.id, ${countsJson("m")}, ? FROM meetings m WHERE m.installation_id = 'primary' AND m.id IN (${target.sql})
+    RETURNING metadata_json AS counts`).bind(actorUserId, now, ...target.values);
   // The record that a member was emailed about missing this meeting is keyed "missed:<meeting>:<member>" (worker/email.ts).
   const missedEmails = db.prepare(`DELETE FROM integration_deliveries WHERE installation_id = 'primary' AND EXISTS (SELECT 1 FROM meetings m WHERE m.installation_id = 'primary' AND m.id IN (${target.sql})
     AND substr(integration_deliveries.delivery_key, 1, length(m.id) + 8) = 'missed:' || m.id || ':')`).bind(...target.values);

@@ -210,3 +210,22 @@ test("a check-out hook that fails or warns never stops the check-out, and the lo
   // A warning wakes the module's jobs too.
   assert.deepEqual(await takePokes(), [bundledModuleRegistry.modules.find((module) => module.id === "attendance")!.jobs.map((job) => job.id)]);
 });
+
+test("a check-out hook gets its module's Notion reader (SDK 1.14.0); a check-in hook and a call without one get none", async () => {
+  const asked: { moduleId: string; db: unknown; bindingId?: string; pageId?: string }[] = [];
+  const notion = (moduleId: string, db: D1Database) => ({ page: async (bindingId: string, pageId: string) => { asked.push({ moduleId, db, bindingId, pageId }); return { id: pageId }; } });
+  const contexts: KioskScanContext[] = [];
+  const module = hooks("alpha", {
+    checkIn: async (context) => { contexts.push(context); return undefined; },
+    checkOut: async (context) => { contexts.push(context); await context.notion!.page("log", "page-a"); return { outcome: "allow" }; },
+  });
+  assert.deepEqual(await kioskCheckOutDecision(unusedDatabase, [module], input, { ...options({ alpha: 2 }), notion }), { notices: [], woken: [] });
+  assert.deepEqual(asked, [{ moduleId: "alpha", db: { moduleId: "alpha", generation: 2 }, bindingId: "log", pageId: "page-a" }]);
+  // Only `page`, frozen: nothing else of the module's Notion service reaches the hook.
+  assert.deepEqual(Object.keys(contexts[0]!.notion!), ["page"]);
+  assert.ok(Object.isFrozen(contexts[0]!.notion));
+  await kioskCheckInNotices(unusedDatabase, [module], input, { ...options({ alpha: 2 }), notion });
+  assert.equal(contexts[1]!.notion, undefined);
+  await kioskCheckOutDecision(unusedDatabase, [hooks("alpha", { checkOut: async (context) => { contexts.push(context); return { outcome: "allow" }; } })], input, options({ alpha: 2 }));
+  assert.equal(contexts[2]!.notion, undefined);
+});

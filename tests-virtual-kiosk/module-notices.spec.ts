@@ -47,7 +47,7 @@ async function expectFits(page: Page) {
   expect(problems).toEqual([]);
 }
 
-test("a module's check-in notice shows on Welcome for about five seconds, as text, with the reader mark shrunk", async ({ page, request }) => {
+test("a module's check-in notice shows on Welcome for ten seconds, as text, with no reader mark and a timer bar", async ({ page, request }) => {
   await useAuthenticationMethod(request, "member_id");
   // Markup in a module's title is shown as the characters it is, never as markup.
   const hostile = `<b>Hi</b> <img src=x onerror="window.__moduleMarkup=1">`;
@@ -65,12 +65,14 @@ test("a module's check-in notice shows on Welcome for about five seconds, as tex
   // A check-in notice keeps the team's accent; only a check-out reminder is amber.
   await expect(notice).not.toHaveClass(/notice-warn/);
   await expect(page.locator("#display")).toHaveClass(/with-module-notice/);
-  expect(await page.locator(".reader-mark").evaluate((element) => element.getBoundingClientRect().width)).toBeLessThanOrEqual(72);
+  await expect(page.locator(".reader-mark")).toBeHidden();
+  await expect(page.locator("#display-timer")).toBeVisible();
+  await expect(page.locator("#display-timer")).toHaveText("Tap to close");
   await expectFits(page);
   // The live scan asked for module checks.
   expect((await linkScans(request)).filter((scan) => scan.scan === "1017")).toEqual([{ scan: "1017", moduleChecks: true, status: 202, forwarded: true }]);
-  // Up for about five seconds instead of Welcome's usual 2.4.
-  await page.waitForTimeout(Math.max(0, shownAt + 3_500 - Date.now()));
+  // Up for ten seconds instead of Welcome's usual 2.4.
+  await page.waitForTimeout(Math.max(0, shownAt + 8_000 - Date.now()));
   await expect(page.locator("#display-message")).toHaveText("Welcome");
   await expect(page.locator("#display-message")).not.toHaveText("Welcome", { timeout: 8_000 });
   await expect(page.locator("#display")).not.toHaveClass(/with-module-notice/);
@@ -100,8 +102,14 @@ test("a check-out a module refuses keeps the member checked in and says why, in 
   await expect(page.locator("#display-message")).toHaveText("Finish your chore first", { timeout: 20_000 });
   const shownAt = Date.now();
   await expect(page.locator("#display-name")).toHaveText("Test Student R");
-  // Each line on its own row.
-  expect(await page.locator("#display-detail").evaluate((element) => element.textContent)).toBe(longLines.join("\n"));
+  // The first line is the notice box's heading and the second the line under it; the plain second line gives way.
+  const notice = page.locator("#display-notice");
+  await expect(notice).toHaveClass(/notice-refusal/);
+  await expect(notice).toHaveClass(/notice-warn/);
+  await expect(notice.locator(".notice-title")).toHaveText(longLines[0]!);
+  await expect(notice.locator(".notice-line")).toHaveText([longLines[1]!]);
+  await expect(page.locator("#display-detail")).toBeHidden();
+  await expect(page.locator("#display-timer")).toBeVisible();
   // A notice, not a failure: amber, never the red flash.
   await expect(page.locator(".kiosk-shell")).toHaveClass(/kiosk-shell-scan_notice/);
   await expect(page.locator(".kiosk-shell")).not.toHaveClass(/kiosk-shell-rejected/);
@@ -111,7 +119,14 @@ test("a check-out a module refuses keeps the member checked in and says why, in 
   await expect.poll(async () => (await kiosk(request)).pendingScans, { timeout: 20_000 }).toBe(0);
   expect((await attendance()).checkedOutAt ?? null).toBeNull();
   expect((await attendance()).checkedInAt).toBeTruthy();
-  await page.waitForTimeout(Math.max(0, shownAt + 3_500 - Date.now()));
+  // Up for twenty seconds, but a tap anywhere closes it sooner. A tap on the brand header (hold for maintenance) does not.
+  await page.waitForTimeout(Math.max(0, shownAt + 8_000 - Date.now()));
   await expect(page.locator("#display-message")).toHaveText("Finish your chore first");
-  await expect(page.locator("#display-message")).not.toHaveText("Finish your chore first", { timeout: 8_000 });
+  await page.locator("#brand").click();
+  await page.waitForTimeout(1_000);
+  await expect(page.locator("#display-message")).toHaveText("Finish your chore first");
+  await page.mouse.click(400, 300);
+  await expect(page.locator("#display-message")).not.toHaveText("Finish your chore first", { timeout: 3_000 });
+  await expect(page.locator("#display")).not.toHaveClass(/with-module-notice/);
+  expect(await page.locator("#display-detail").evaluate((element) => (element as HTMLElement).hidden)).toBe(false);
 });

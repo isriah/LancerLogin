@@ -5,7 +5,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { deliverScan, type AttendanceScan, type DiscordCodeScan, type SendOutcome } from "../apps/dashboard/src/web-kiosk/kiosk-api.ts";
-import { displayForAttendanceError, displayForCodeScan, displayForScanFate, flowReducer, type Flow } from "../apps/dashboard/src/web-kiosk/kiosk-flow.ts";
+import { displayForAttendance, displayForAttendanceError, displayForCodeScan, displayForScanFate, flowReducer, moduleNoticeBox, type Flow } from "../apps/dashboard/src/web-kiosk/kiosk-flow.ts";
+import { closesOnTap, kioskState } from "../apps/kiosk/src/kiosk-presentation.mjs";
 import { createMemoryQueue } from "../apps/dashboard/src/web-kiosk/kiosk-store.ts";
 import { createMemoryRefusedStore, createScanSync } from "../apps/dashboard/src/web-kiosk/kiosk-sync.ts";
 
@@ -77,4 +78,50 @@ test("the result screen draws a notice with the warning ring, not the error one"
   const parts = await readFile(new URL("../apps/dashboard/src/web-kiosk/kiosk-parts.tsx", import.meta.url), "utf8");
   assert.match(parts, /data-tone=\{display\.tone\} data-state=\{display\.id\}/);
   assert.match(parts, /wk-ring-\$\{display\.tone\}/);
+});
+
+// A module's notice (module SDK 1.13.0) on the web kiosk, as on the Pi: Welcome or Goodbye with the notice box for ten
+// seconds, a module's refusal with its first line as the box's heading for twenty, and a tap anywhere closes either.
+test("the web kiosk shows a module's notice for ten seconds and a module's refusal in the notice box for twenty", async () => {
+  const welcome = displayForAttendance({ action: "check_in", member: { id: "r1", displayName: "Test Student A" }, notices: [{ moduleId: "chores", title: "Your chore today: Sweep the shop floor", lines: ["Area: Machine shop"] }] });
+  assert.deepEqual([welcome.id, welcome.name, welcome.noticeTitle, welcome.noticeLines, welcome.noticeTone, welcome.durationMs], ["welcome", "Test Student A", "Your chore today: Sweep the shop floor", ["Area: Machine shop"], undefined, 10000]);
+  assert.deepEqual(moduleNoticeBox(welcome), { heading: "Your chore today: Sweep the shop floor", lines: ["Area: Machine shop"], warn: false, refusal: false });
+  const goodbye = displayForAttendance({ action: "check_out", notices: [{ title: "Your chore isn't marked Done", lines: [] }] });
+  assert.deepEqual([goodbye.id, goodbye.noticeTone, goodbye.durationMs, moduleNoticeBox(goodbye)?.warn], ["goodbye", "warn", 10000, true]);
+  // Without notices, as older Workers answer, the screens stay as they were.
+  const plain = displayForAttendance({ action: "check_in" });
+  assert.deepEqual([plain.durationMs, plain.noticeTitle, moduleNoticeBox(plain)], [2400, undefined, undefined]);
+  assert.equal(closesOnTap(plain), false);
+
+  const refused = await answer({ error: "Finish your chore first", code: "module_check_out_refused", reason: "module_refused", moduleId: "chores", title: "Finish your chore first", lines: ["Sweep the shop floor", "Tick it Done in Notion, or ask a coach to release you."], member: { displayName: "Test Student A" } });
+  const display = displayForScanFate(refused, member);
+  assert.deepEqual([display.id, display.message, display.name, display.durationMs, closesOnTap(display)], ["scan_notice", "Finish your chore first", "Test Student A", 20000, true]);
+  assert.deepEqual(moduleNoticeBox(display), { heading: "Sweep the shop floor", lines: ["Tick it Done in Notion, or ask a coach to release you."], warn: true, refusal: true });
+  // Any other refusal is not a module's, and keeps its plain screen.
+  assert.equal(moduleNoticeBox(displayForScanFate(await answer(refusals[2]![0]), member)), undefined);
+  // A tap closes the result: the page sends "done", which returns to the start.
+  const result = flowReducer({ step: "sending", member }, { type: "sent", display });
+  assert.deepEqual(flowReducer(result, { type: "done" }), { step: "entry", text: "" } satisfies Flow);
+});
+
+test("the web kiosk's notice box is text only, even for hostile module text, and the tap spares the brand row", async () => {
+  const hostile = displayForAttendance({ action: "check_in", notices: [{ title: `<img src=x onerror="alert(1)">`, lines: ["<b>bold</b>", "<script>x</script>"] }] });
+  assert.deepEqual(moduleNoticeBox(hostile), { heading: `<img src=x onerror="alert(1)">`, lines: ["<b>bold</b>", "<script>x</script>"], warn: false, refusal: false });
+  const parts = await readFile(new URL("../apps/dashboard/src/web-kiosk/kiosk-parts.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(parts, /dangerouslySetInnerHTML|innerHTML/);
+  assert.match(parts, /<strong className="wk-notice-title">\{box\.heading\}<\/strong>/);
+  assert.match(parts, /<span>Tap to close<\/span>/);
+  const screen = await readFile(new URL("../apps/dashboard/src/web-kiosk/attendance-screen.tsx", import.meta.url), "utf8");
+  assert.match(screen, /flow\.step === "result" && closesOnTap\(flow\.display\)/);
+  assert.match(screen, /closest\("\.wk-brand-hold, button, input"\)\)\) dispatch\(\{ type: "done" \}\)/);
+  const css = await readFile(new URL("../apps/dashboard/src/web-kiosk/web-kiosk.css", import.meta.url), "utf8");
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{ \.wk-timer b \{ animation: none; \} \}/);
+  assert.match(css, /\.wk-notice \{[^}]*width: min\(42\.5rem, 100%\);[^}]*border: 3px solid/);
+});
+
+test("typing during a module's notice starts the next member's entry; other result screens still ignore it", () => {
+  const notice = { step: "result", display: kioskState("goodbye", { noticeTitle: "Your chore isn't marked Done", noticeLines: ["Test chore"], durationMs: 10_000 }) } as Flow;
+  assert.deepEqual(flowReducer(notice, { type: "key", key: "4" }), { step: "entry", text: "4" } satisfies Flow);
+  const plain = { step: "result", display: kioskState("goodbye") } as Flow;
+  assert.equal(flowReducer(plain, { type: "key", key: "4" }), plain);
 });

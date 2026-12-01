@@ -8,19 +8,19 @@ import { type D1Database, type D1Statement } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
 import { recordScanMatch } from "../fingerprint-match.ts";
 import { acceptedScanStatements, findImpossibleScan, recordPossibleWrongMatch } from "../scan-integrity.ts";
-import { type Env, type WorkerContext, parseJson, requireDatabase, requireRole, response, validTimestamp, writeAudit } from "./core.ts";
+import { type Env, type WorkerContext, moduleScopedEnvironment, parseJson, requireDatabase, requireRole, response, validTimestamp, writeAudit } from "./core.ts";
 import { kioskFor } from "./kiosks.ts";
 import { meetingAudienceIds } from "./meeting-audience.ts";
 import { scanAllowances } from "./meetings.ts";
-import { apiModules } from "./module-runtime.ts";
+import { apiModules, coreModuleServices } from "./module-runtime.ts";
 import { pokeScheduler } from "./delivery.ts";
 import { moduleSchedulerJobIds } from "./scheduler.ts";
-import { kioskBlockApplies, kioskCheckInNotices, kioskCheckOutDecision, type KioskModuleNotice, type KioskScanInput } from "../module-kiosk-hooks.ts";
+import { kioskBlockApplies, kioskCheckInNotices, kioskCheckOutDecision, type KioskHookOptions, type KioskModuleNotice, type KioskScanInput } from "../module-kiosk-hooks.ts";
 
 // discordCode: the scan named its member with a Discord code, which is used up only by the batch that records the scan.
 // moduleChecks: the kiosk sent a live scan and can show a module's refusal (module-kiosk-hooks.ts). wake: wakes the jobs
-// of modules whose check-out hook warned or blocked.
-type KioskScanOrigin = { kioskId: string; refuseWrongMatches: boolean; matchScore?: unknown; discordCode?: Omit<DiscordCodeLookup, "memberId">; moduleChecks?: boolean; wake?: (moduleIds: readonly string[]) => void };
+// of modules whose check-out hook warned or blocked. notion: each module's Notion reader for its check-out hook.
+type KioskScanOrigin = { kioskId: string; refuseWrongMatches: boolean; matchScore?: unknown; discordCode?: Omit<DiscordCodeLookup, "memberId">; moduleChecks?: boolean; wake?: (moduleIds: readonly string[]) => void; notion?: KioskHookOptions["notion"] };
 async function recordAttendance(db: D1Database, input: { eventId?: string; memberId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction }, source: "kiosk" | "manual", actorId?: string, origin?: KioskScanOrigin): Promise<Response> {
   if (!input.eventId?.trim() || input.eventId.length > 100 || !input.memberId || !validTimestamp(input.occurredAt)) throw new HttpError(400, "eventId, memberId, and a valid occurredAt timestamp are required", undefined, "invalid_scan");
   const existing = await db.prepare("SELECT action FROM attendance_events WHERE installation_id = 'primary' AND kiosk_event_id = ?").bind(input.eventId.trim()).first<{ action: AttendanceAction }>();
@@ -68,7 +68,7 @@ async function recordAttendance(db: D1Database, input: { eventId?: string; membe
   const hookInput: KioskScanInput | undefined = source === "kiosk" && origin ? { installationId: "primary", memberId: member.id, meeting: { id: meeting.id, title: meeting.title, startsAt: meeting.startsAt, endsAt: meeting.endsAt, required: Boolean(meeting.required) }, occurredAt, localDate: policyLocalDate(meeting.startsAt, settings.timeZone), timeZone: settings.timeZone } : undefined;
   let notices: KioskModuleNotice[] = [];
   if (hookInput && transition.action === "check_out") {
-    const decision = await kioskCheckOutDecision(db, apiModules.all, hookInput);
+    const decision = await kioskCheckOutDecision(db, apiModules.all, hookInput, origin?.notion ? { notion: origin.notion } : {});
     // A module that warned or blocked gets its jobs run within seconds, refused or not, so it can refresh what it decided
     // from (Chores re-reads Done from Notion). The scan's own status does not matter.
     if (decision.woken.length) origin?.wake?.(decision.woken);
@@ -119,7 +119,7 @@ export async function kioskAttendance(request: Request, env: Env, context?: Work
   // Only kiosks that can ask for a rescan are refused a possible wrong match. Older kiosks retry an unknown refusal
   // forever, holding up every scan queued behind it, so their scans are recorded as before.
   // Only kiosks that send moduleChecks (on live scans, never on queued ones) can have a check-out refused by a module.
-  return recordAttendance(db, input, "kiosk", undefined, { kioskId: kiosk.id, refuseWrongMatches: input.rescanSupported === true, matchScore: input.matchScore, moduleChecks: input.moduleChecks === true, wake: (moduleIds) => pokeScheduler(env, context, moduleIds.flatMap(moduleSchedulerJobIds)), ...(discordCode ? { discordCode } : {}) });
+  return recordAttendance(db, input, "kiosk", undefined, { kioskId: kiosk.id, refuseWrongMatches: input.rescanSupported === true, matchScore: input.matchScore, moduleChecks: input.moduleChecks === true, wake: (moduleIds) => pokeScheduler(env, context, moduleIds.flatMap(moduleSchedulerJobIds)), notion: (moduleId, moduleDb) => coreModuleServices(moduleScopedEnvironment(env, moduleDb), moduleId).notion, ...(discordCode ? { discordCode } : {}) });
 }
 export async function attendance(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const url = new URL(request.url);

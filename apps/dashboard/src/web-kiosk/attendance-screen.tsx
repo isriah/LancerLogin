@@ -3,8 +3,8 @@
 // In the background it refreshes its config and roster, sends heartbeats, syncs its offline queue
 // and the wrong PIN tries made offline, and runs commands from the Kiosks page. The last config and roster are kept on
 // the device, so the kiosk also starts without a network.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
-import { kioskState } from "../../../kiosk/src/kiosk-presentation.mjs";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import { closesOnTap, kioskState } from "../../../kiosk/src/kiosk-presentation.mjs";
 import { KioskApiError, KioskNetworkError, type KioskApi, type KioskConfig, type RosterMember } from "./kiosk-api.ts";
 import { createKioskClock, usableClockOffset, type KioskClock } from "./kiosk-clock.ts";
 import {
@@ -551,7 +551,11 @@ export function AttendanceScreen({ api, store, pairing, releaseVersion, onPairin
     body = lookup === "search" ? <SearchView text={flow.text} roster={roster} dispatch={dispatch} {...backup} /> : <EntryView text={flow.text} roster={roster} dispatch={dispatch} {...backup} />;
   }
 
-  return <div className="wk-root" style={style} data-step={maintenance ? "maintenance" : flow.step}>
+  // A tap anywhere closes a module's notice or refusal early (the brand row keeps its hold for maintenance).
+  const closeOnTap = !maintenance && flow.step === "result" && closesOnTap(flow.display)
+    ? (event: MouseEvent<HTMLDivElement>) => { if (!(event.target instanceof Element && event.target.closest(".wk-brand-hold, button, input"))) dispatch({ type: "done" }); }
+    : undefined;
+  return <div className="wk-root" style={style} data-step={maintenance ? "maintenance" : flow.step} onClick={closeOnTap}>
     <KioskFrame brand={brand} onHold={maintenance ? undefined : openMaintenance} footerName={config?.kiosk.name ?? pairing.name} footerStatus={status} online={online}>{body}</KioskFrame>
   </div>;
 }

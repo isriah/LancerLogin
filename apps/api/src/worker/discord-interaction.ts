@@ -6,7 +6,7 @@ import { dispatchModuleDiscordCommand } from "../module-discord.ts";
 import { type Env, requireDatabase, response, sha256, writeAudit } from "./core.ts";
 import { attendanceDiscordDatabase, discordAttendanceReport, discordEphemeral, verifyDiscordInteraction } from "./discord-contests.ts";
 import { discordInteractionConfiguration } from "./discord-core.ts";
-import { discordLabelAdmin, discordManageableRole, discordSnowflake } from "./discord-label-roles.ts";
+import { discordLabelAdmin, discordManageableRole, discordRoleColor, discordSnowflake } from "./discord-label-roles.ts";
 import { linkedAbsentMembers } from "./discord-notifications.ts";
 import { markIntegrationVerified } from "./integration-support.ts";
 
@@ -69,7 +69,7 @@ export async function discordInteraction(request: Request, env: Env): Promise<Re
       if (conflict) return discordEphemeral("That label or role is already associated. Review it in Settings.");
       const now = new Date().toISOString(); const claimed = await db.prepare("UPDATE discord_label_role_challenges SET used_at = ? WHERE installation_id = 'primary' AND id_hash = ? AND used_at IS NULL AND expires_at > ?").bind(now, hash, now).run();
       if ((claimed.meta?.changes ?? 0) !== 1) return discordEphemeral("This confirmation was already used. Run /label again.");
-      try { await db.prepare("INSERT INTO discord_label_role_mappings (installation_id, label_id, guild_id, role_id, role_name, created_by, created_at) VALUES ('primary', ?, ?, ?, ?, ?, ?)").bind(label.id, config.guildId, role.id, role.name, admin.userId, now).run(); }
+      try { await db.prepare("INSERT INTO discord_label_role_mappings (installation_id, label_id, guild_id, role_id, role_name, role_color, created_by, created_at) VALUES ('primary', ?, ?, ?, ?, ?, ?, ?)").bind(label.id, config.guildId, role.id, role.name, discordRoleColor(role), admin.userId, now).run(); }
       catch (error) { if (/unique|constraint/i.test(String(error))) return discordEphemeral("That label or role was associated by another Admin. Review it in Settings."); throw error; }
       await writeAudit(db, admin, "discord.label_role_associated", "member_label", label.id, { guildId: config.guildId, roleId: role.id });
       return discordEphemeral(`Associated **${label.name}** with **${role.name}**. Review and run Sync to Discord in Settings when ready.`);

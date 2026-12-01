@@ -10,6 +10,7 @@ import { encryptIntegration } from "../apps/api/src/integration-crypto.ts";
 import type { D1Database } from "../apps/api/src/d1-usage.ts";
 import { TestD1Database } from "./fixtures/d1-database.ts";
 import { legacyPassword, localSignIn, passwordCredential, randomKey, storedPassword } from "./fixtures/passwords.ts";
+import { localRecoverySql } from "../scripts/local-recovery-sql.mjs";
 
 class Database extends TestD1Database {
   constructor(installation = true) {
@@ -460,4 +461,166 @@ test("every password setter stores scrypt-c and refuses a plain password", async
   assert.equal(badSetup.status, 400);
   assert.equal((await call(setupEnv, "/setup/bootstrap", { body: { ...base, localPasswordKey: await passwordCredential("correct horse battery staple") } })).status, 201);
   assert.match(fresh.value<{ hash: string }>("SELECT password_hash AS hash FROM users WHERE local_username = 'director'")!.hash, /^scrypt-c\$/);
+});
+
+// N18: Google as the only sign-in method locks every Admin out once sessions expire if Google stops working, so turning
+// Google off must leave password sign-in on and someone able to use it.
+async function googleOnlyInstallation(admins: string) {
+  const db = new Database(); const env = environment(db);
+  db.sqlite.exec(`UPDATE installations SET auth_mode = 'google', google_enabled = 1 WHERE id = 'primary';
+    UPDATE users SET local_username = NULL, email = 'test.admin@example.test' WHERE id = 'admin';
+    ${admins}`);
+  const disable = async () => call(env, "/admin/integrations/google", { method: "PATCH", body: { enabled: false }, cookie: await sessionFor("admin", "admin") });
+  const state = () => db.value<{ authMode: string; googleEnabled: number }>("SELECT auth_mode AS authMode, google_enabled AS googleEnabled FROM installations WHERE id = 'primary'");
+  return { db, env, disable, state };
+}
+
+test("turning Google sign-in off is refused unless an active Admin could still sign in with a username and password", async () => {
+  const cases: [string, string][] = [
+    ["only Google Admins", ""],
+    ["a password Admin who is inactive", `INSERT INTO users(id,installation_id,local_username,password_hash,role,active,created_at) VALUES('backup','primary','test-backup-admin','${await storedPassword("synthetic password 0001")}','admin',0,'2026-10-18');`],
+    ["a password with no username to sign in with", `INSERT INTO users(id,installation_id,email,password_hash,role,created_at) VALUES('backup','primary','test.backup@example.test','${await storedPassword("synthetic password 0001")}','admin','2026-10-18');`],
+    ["a password Operator but no password Admin", `UPDATE users SET password_hash = '${await storedPassword("synthetic password 0001")}' WHERE id = 'operator';`],
+  ];
+  for (const [name, admins] of cases) {
+    const { disable, state } = await googleOnlyInstallation(admins);
+    const refused = await disable();
+    assert.equal(refused.status, 409, name);
+    assert.match((await refused.json() as { error: string }).error, /no active Admin has a username and password/, name);
+    assert.deepEqual({ ...state() }, { authMode: "google", googleEnabled: 1 }, `${name}: nothing changed`);
+  }
+});
+
+test("turning Google off in a Google-only installation turns password sign-in on for the Admin who has one", async () => {
+  const password = "synthetic password 0002";
+  const { env, disable, state } = await googleOnlyInstallation(`INSERT INTO users(id,installation_id,local_username,password_hash,role,created_at) VALUES('backup','primary','test-backup-admin','${await storedPassword(password)}','admin','2026-10-18');`);
+  assert.equal((await disable()).status, 200);
+  // Leaving auth_mode 'google' with Google off hid the password form and made Google answer 503: nobody could sign in.
+  assert.deepEqual({ ...state() }, { authMode: "local", googleEnabled: 0 });
+  assert.equal((await signIn(env, "test-backup-admin", password)).status, 200);
+});
+
+test("the reset-password recovery gives a Google-only Admin a password and turns password sign-in back on", async () => {
+  const password = "synthetic password 0003";
+  const { db, env, state } = await googleOnlyInstallation("");
+  // Run as `wrangler d1 execute --command` runs it: the statements in order, on the installation's database.
+  db.sqlite.exec(localRecoverySql({ username: "test-recovered-admin", email: "test.admin@example.test", hash: await storedPassword(password) }));
+  assert.deepEqual({ ...state() }, { authMode: "both", googleEnabled: 1 });
+  assert.equal((await signIn(env, "test-recovered-admin", password)).status, 200);
+
+  // A username another account already has is never moved or reused for the Google Admin, and nothing else changes.
+  const taken = await googleOnlyInstallation("");
+  taken.db.sqlite.exec(localRecoverySql({ username: "operator", email: "test.admin@example.test", hash: await storedPassword(password) }));
+  assert.deepEqual({ ...taken.state() }, { authMode: "google", googleEnabled: 1 });
+  assert.equal(taken.db.value<{ n: number }>("SELECT count(*) AS n FROM users WHERE password_hash IS NOT NULL")?.n, 0);
+
+  // Without --email it resets an existing local account as before; an Operator's password does not turn password sign-in on.
+  const operator = await googleOnlyInstallation("");
+  operator.db.sqlite.exec(localRecoverySql({ username: "operator", hash: await storedPassword(password) }));
+  assert.deepEqual({ ...operator.state() }, { authMode: "google", googleEnabled: 1 });
+  assert.equal((await signIn(operator.env, "operator", password)).status, 200);
+});
+
+// N18: while password sign-in is on, the last active Admin with a username and password cannot be deactivated or demoted.
+async function passwordAdmins(authMode: "local" | "both" | "google", extra = "") {
+  const db = new Database(); const env = environment(db);
+  db.sqlite.exec(`UPDATE installations SET auth_mode = '${authMode}' WHERE id = 'primary';
+    UPDATE users SET password_hash = '${await storedPassword("synthetic password 0004")}' WHERE id = 'admin';
+    INSERT INTO users(id,installation_id,email,role,created_at) VALUES('google-admin','primary','test.google.admin@example.test','admin','2026-10-18');
+    ${extra}`);
+  const patch = async (body: unknown) => call(env, "/admin/users/admin", { method: "PATCH", body, cookie: await sessionFor("google-admin", "admin") });
+  const admin = () => ({ ...db.value<{ role: string; active: number }>("SELECT role, active FROM users WHERE id = 'admin'") });
+  const audits = () => db.value<{ n: number }>("SELECT count(*) AS n FROM audit_log WHERE action = 'user.updated'")?.n;
+  return { patch, admin, audits };
+}
+
+test("the last active Admin with a username and password cannot be deactivated or demoted while password sign-in is on", async () => {
+  for (const mode of ["local", "both"] as const) {
+    const { patch, admin, audits } = await passwordAdmins(mode);
+    for (const body of [{ active: false }, { role: "operator" }]) {
+      const refused = await patch(body);
+      assert.equal(refused.status, 409, `${mode} ${JSON.stringify(body)}`);
+      assert.match((await refused.json() as { error: string }).error, /last active Admin with a username and password/);
+    }
+    assert.deepEqual(admin(), { role: "admin", active: 1 });
+    assert.equal(audits(), 0);
+  }
+});
+
+test("an Admin with a password can be deactivated when another can still sign in with one, or password sign-in is off", async () => {
+  const another = await passwordAdmins("local", `INSERT INTO users(id,installation_id,local_username,password_hash,role,created_at) VALUES('backup','primary','test-backup-admin','${await storedPassword("synthetic password 0005")}','admin','2026-10-18');`);
+  assert.equal((await another.patch({ active: false })).status, 200);
+  assert.deepEqual(another.admin(), { role: "admin", active: 0 });
+  const googleOnly = await passwordAdmins("google");
+  assert.equal((await googleOnly.patch({ role: "operator" })).status, 200);
+  assert.deepEqual(googleOnly.admin(), { role: "operator", active: 1 });
+});
+
+// N18: in a Google-only installation, new Google credentials replace the saved ones only once Google accepts them.
+async function savedGoogleCredentials(authMode: "google" | "both") {
+  const db = new Database(); const env = environment(db);
+  const saved = await encryptIntegration({ clientId: "old-client.apps.googleusercontent.com", clientSecret: "old-secret" }, secret);
+  db.sqlite.exec(`UPDATE installations SET auth_mode = '${authMode}', google_enabled = 1 WHERE id = 'primary';`);
+  db.sqlite.prepare("INSERT INTO encrypted_integrations(id,installation_id,provider,ciphertext,iv,verified_at,updated_at) VALUES('google-1','primary','google',?,?,'2026-10-18','2026-10-18')").run(saved.ciphertext, saved.iv);
+  const save = async () => call(env, "/admin/integrations/google", { method: "PUT", body: { clientId: "new-client.apps.googleusercontent.com", clientSecret: "new-secret" }, cookie: await sessionFor("admin", "admin") });
+  const stored = () => db.value<{ ciphertext: string }>("SELECT ciphertext FROM encrypted_integrations WHERE provider = 'google'")?.ciphertext;
+  return { save, stored, original: saved.ciphertext };
+}
+const googleAnswers = (context: TestContext, status: number, error: string) => {
+  const requests: string[] = [];
+  context.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => { assert.equal(String(input), "https://oauth2.googleapis.com/token"); requests.push(String(init?.body)); return Response.json({ error }, { status }); });
+  return requests;
+};
+
+test("Google-only installations keep their Google credentials when Google rejects the new ones", async (context) => {
+  for (const [status, error] of [[401, "invalid_client"], [400, "redirect_uri_mismatch"], [500, "internal_failure"]] as const) {
+    const requests = googleAnswers(context, status, error);
+    const { save, stored, original } = await savedGoogleCredentials("google");
+    const refused = await save();
+    assert.ok([400, 409, 502].includes(refused.status), `${error}: ${refused.status}`);
+    assert.match((await refused.json() as { error: string }).error, /saved Google credentials were kept/, error);
+    assert.equal(stored(), original, `${error}: credentials unchanged`);
+    assert.equal(requests.length, 1); assert.match(requests[0]!, /client_id=new-client/);
+    context.mock.restoreAll();
+  }
+});
+
+test("Google-only installations save new Google credentials that Google accepts, and other modes do not ask Google", async (context) => {
+  const requests = googleAnswers(context, 400, "invalid_grant");
+  const googleOnly = await savedGoogleCredentials("google");
+  assert.equal((await googleOnly.save()).status, 200);
+  assert.notEqual(googleOnly.stored(), googleOnly.original);
+  assert.equal(requests.length, 1);
+  const both = await savedGoogleCredentials("both");
+  assert.equal((await both.save()).status, 200);
+  assert.equal(requests.length, 1, "a password sign-in remains, so nothing is asked of Google");
+});
+
+test("turning Google off and removing the last password Admin cannot interleave into a lockout", async () => {
+  for (const method of ["PATCH", "DELETE"] as const) {
+    const db = new Database(); const env = environment(db);
+    db.sqlite.exec(`UPDATE installations SET auth_mode = 'both', google_enabled = 1 WHERE id = 'primary';
+      UPDATE users SET password_hash = '${await storedPassword("synthetic password 0006")}' WHERE id = 'admin';
+      INSERT INTO users(id,installation_id,email,role,created_at) VALUES('google-admin','primary','test.google.admin@example.test','admin','2026-10-18');`);
+    // Another Admin deactivates the only password Admin after this request's early check and before its write.
+    const batch = db.batch.bind(db); let interleaved = false;
+    db.batch = async (statements) => { if (!interleaved && statements.some((statement) => (statement as { sql?: string }).sql?.includes("UPDATE installations"))) { interleaved = true; db.sqlite.exec("UPDATE users SET active = 0 WHERE id = 'admin'"); } return batch(statements); };
+    const result = await call(env, "/admin/integrations/google", { method, body: method === "PATCH" ? { enabled: false } : {}, cookie: await sessionFor("google-admin", "admin") });
+    assert.equal(result.status, 409, method);
+    assert.deepEqual({ ...db.value("SELECT auth_mode AS authMode, google_enabled AS googleEnabled FROM installations") }, { authMode: "both", googleEnabled: 1 }, method);
+  }
+});
+
+test("the reset-password recovery turns password sign-in on only for the Admin it reset, and ends that account's sessions", async () => {
+  const backup = `INSERT INTO users(id,installation_id,local_username,password_hash,role,created_at) VALUES('backup','primary','test-backup-admin','${await storedPassword("synthetic password 0007")}','admin','2026-10-18');`;
+  const hash = await storedPassword("synthetic password 0008");
+  // A mistyped email or an Operator target resets nobody's Admin password, so sign-in methods stay as they were.
+  for (const input of [{ username: "test-recovered-admin", email: "test.mistyped@example.test" }, { username: "operator" }]) {
+    const { db, state } = await googleOnlyInstallation(backup);
+    db.sqlite.exec(localRecoverySql({ ...input, hash }));
+    assert.deepEqual({ ...state() }, { authMode: "google", googleEnabled: 1 }, JSON.stringify(input));
+  }
+  const { db } = await googleOnlyInstallation("");
+  db.sqlite.exec(localRecoverySql({ username: "test-recovered-admin", email: "test.admin@example.test", hash }));
+  assert.equal(db.value<{ epoch: number }>("SELECT session_epoch AS epoch FROM users WHERE id = 'admin'")?.epoch, 1);
 });

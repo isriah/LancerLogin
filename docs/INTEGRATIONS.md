@@ -106,7 +106,7 @@ Set it up under **People matching** on the Notion card:
    - **Suggested account** (person)
    - **Active** (checkbox)
 
-   Other columns are allowed and are never written. A view filtered to rows where **Active** is ticked and **Notion account** is empty is useful for the people who still need to fill theirs in.
+   Optionally add a sixth: **LancerLogin labels** (multi-select), for each member's labels. Leave it out and labels are never sent to Notion. Other columns are allowed and are never written. A view filtered to rows where **Active** is ticked and **Notion account** is empty is useful for the people who still need to fill theirs in.
 2. Add the integration to the database in Notion (**Connections**), then paste the database's link under **People database** and choose **Read columns**. Match each column in the table, as for any Notion database a module uses: LancerLogin suggests one by its name, and can create a column that is missing. Choose **Save**. Renaming a column in Notion afterwards changes nothing.
 3. Optionally paste a **Task database**: any database with a person property. LancerLogin only reads it, to suggest accounts.
 4. LancerLogin verifies the databases by itself once every People column is matched, and again whenever a database or a match changes. **Verify databases** checks them on request. Nothing is saved if a column is missing.
@@ -118,9 +118,10 @@ What the sync does, once a day at **Daily sync time** and whenever you choose **
 - Adds a row for each active member who has none, with Name, LancerLogin member ID and Active ticked.
 - Corrects a name that changed on the roster, and ticks Active again for a returning member.
 - Unticks Active for a member who is no longer active.
+- With **LancerLogin labels** matched, keeps that column equal to each active member's labels in effect today, leaving out archived labels. LancerLogin owns the column: a change made to it in Notion is put back at the next sync, as for Name and Active. Notion does not allow commas in option names, so each comma becomes a middle dot: **Build, Mechanical** appears as **Build · Mechanical**. Only rows whose labels changed are written. Matching the column for the first time sets every member's labels at the next sync, one row per step, so on a large roster that sync takes a few minutes. When a member is no longer active, their row's labels are cleared as Active is unticked.
 - With a task database chosen, fills in **Suggested account** on a row whose Notion account is empty when exactly one person on the tasks has the same name and nobody else has that account. A suggestion is only a hint for the person to confirm: it is never treated as a match.
 
-What it never does: delete a row, or write **Notion account**. Every write is checked against the four columns it may write (Name, LancerLogin member ID, Active, Suggested account) before it is sent. The integration needs **Read content**, **Insert content** and **Update content**.
+What it never does: delete a row, or write **Notion account**. Every write is checked against the columns it may write (Name, LancerLogin member ID, Active, Suggested account and, when matched, LancerLogin labels) before it is sent. The integration needs **Read content**, **Insert content** and **Update content**.
 
 A member is **matched** when exactly one row carries their member ID, Active is ticked and Notion account holds exactly one person. The section counts active members by match:
 
@@ -134,7 +135,7 @@ It never shows names. Paste the link of your "needs a Notion account" view into 
 
 The section shows where a sync is: **Sync queued**, then **Syncing now** with what it is doing, then when the last sync finished and what it did. A sync works in small steps in the background, so a large roster takes a few minutes; the first sync of a new database adds one row per step. If a sync stops, the reason stays on the section until a later sync finishes, with the time of the next try: it waits 5 minutes after a first failure and longer after each one in a row, up to an hour. **Sync people now** tries at once. After Notion asks LancerLogin to slow down, the sync keeps its place and continues when Notion allows. A sync that was interrupted part-way through its writes for more than 15 minutes, switched off, or held by a stopped scheduler reads the People database again before it writes anything more, so it never works from an old copy. When Notion rejects a change to one row, for example a row deleted while the sync ran, the sync skips that row, says how many it skipped and carries on; after 5 such rejections in one sync it stops and shows the reason.
 
-Choosing a different People database, or changing the task database, needs **Verify databases** again before the next sync. So does a restore: backups carry whether people matching is on, the sync time and the view link, but LancerLogin checks the databases again and rebuilds its copy of the rows from Notion. A restore always comes back in **Dry-run**, whatever the backup held, so the first sync afterwards only counts; clear **Dry-run** again when the counts look right. Members whose ID is longer than 200 characters get no row, and with 500 or more active members no row is unticked; the sync result says so.
+Choosing a different People database, changing the task database, or matching or unmatching **LancerLogin labels** needs **Verify databases** again before the next sync. So does a restore: backups carry whether people matching is on, the sync time and the view link, but LancerLogin checks the databases again and rebuilds its copy of the rows from Notion. A restore always comes back in **Dry-run**, whatever the backup held, so the first sync afterwards only counts; clear **Dry-run** again when the counts look right. Members whose ID is longer than 200 characters get no row, and with 500 or more active members no row is unticked; the sync result says so.
 
 ## Discord
 

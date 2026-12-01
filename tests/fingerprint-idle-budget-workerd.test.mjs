@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { build } from "esbuild";
 import { createMiniflareD1 } from "./fixtures/miniflare-d1.mjs";
-import { generateFingerprintIdentity, fingerprintPublicIdentity, fingerprintIdentityId } from "../apps/kiosk/src/fingerprint-envelope.mjs";
 
 test("real D1 idle cost stays within a bounded two-kiosk daily budget with a full reader catalog", async () => {
   const bundled = await build({ stdin: { contents: `import worker from './apps/api/src/index.ts'; import {preserveDatabaseIdentity} from './apps/api/src/d1-usage.ts';
@@ -59,9 +58,10 @@ test("real D1 idle cost stays within a bounded two-kiosk daily budget with a ful
     }
     for (const device of ["one", "two"]) {
       const start = costs.length;
-      const identity = fingerprintPublicIdentity(await generateFingerprintIdentity());
-      await (await price("/kiosk/fingerprint-sync/identity", { device, method: "PUT", body: { publicIdentity: identity, fingerprint: fingerprintIdentityId(identity) } }, 1)).text();
-      await (await price("/kiosk/fingerprint-sync/identity", { device, method: "PUT", body: { publicIdentity: identity, fingerprint: fingerprintIdentityId(identity) } }, 287)).text();
+      // Older kiosks still re-register with the retired peer relay; the Worker refuses it with 410.
+      const identity = { synthetic: "retired-peer-identity" };
+      await (await price("/kiosk/fingerprint-sync/identity", { device, method: "PUT", body: { publicIdentity: identity, fingerprint: "f".repeat(64) } }, 1)).text();
+      await (await price("/kiosk/fingerprint-sync/identity", { device, method: "PUT", body: { publicIdentity: identity, fingerprint: "f".repeat(64) } }, 287)).text();
       const first = await price("/kiosk/roster", { device }, 1); const etag = first.headers.get("etag"); await first.text(); assert.ok(etag);
       await (await price("/kiosk/roster", { device, etag }, 5759)).text();
       await (await price("/kiosk/fingerprint-sync", { device }, 1)).text();

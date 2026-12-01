@@ -32,15 +32,13 @@ import { createFingerprintRosterReader } from "./fingerprint-roster.mjs";
 import { decodePairingKey } from "./pairing-key.mjs";
 import { createReaderHealth, r503MaximumCapacity } from "./r503.mjs";
 import { createR503TemplateTransfer } from "./r503-template-transfer.mjs";
-import { createFingerprintCloudClient } from "./fingerprint-cloud-client.mjs";
-import { createFingerprintSync } from "./fingerprint-sync.mjs";
 import { createFingerprintVaultClient } from "./fingerprint-vault-client.mjs";
 import { createFingerprintVault } from "./fingerprint-vault.mjs";
 import { eraseUnlinkedTemplates } from "./reader-cleanup.mjs";
 import { createFingerprintResetClient } from "./fingerprint-reset-client.mjs";
 import { createFingerprintReset } from "./fingerprint-reset.mjs";
 import { kioskState, kioskStates } from "./kiosk-states.mjs";
-import { attendanceNoticeFrom, kioskDisplayForQueuedScan, kioskDisplayForRefusal, refusalOverrides } from "./kiosk-presentation.mjs";
+import { attendanceNoticeFrom, closesOnTap, kioskDisplayForQueuedScan, kioskDisplayForRefusal, refusalOverrides } from "./kiosk-presentation.mjs";
 import { createIdentityScanner } from "./scanner.mjs";
 import { createLiveScans } from "./live-scans.mjs";
 import { createNetworkPinStore } from "./network-pin.mjs";
@@ -62,6 +60,7 @@ export function localReleaseVersion(value) {
 const port = Number(process.env.LANCERLOGIN_KIOSK_PORT ?? 8788);
 const configPath = process.env.LANCERLOGIN_CONFIG ?? "/var/lib/lancerlogin/pairing.json";
 const fingerprintVaultPath = process.env.LANCERLOGIN_FINGERPRINT_VAULT ?? `${dirname(configPath)}/fingerprint-vault`;
+// Retired peer sharing left receipt journals here; reader cleanup still reads them.
 const fingerprintSyncPath = process.env.LANCERLOGIN_FINGERPRINT_SYNC ?? `${dirname(configPath)}/fingerprint-sync`;
 let shuttingDown = false;
 const presenceRestart = createPresenceRestartStore(`${configPath}.presence-restart.json`);
@@ -205,7 +204,7 @@ function flushAttendance(config, options) {
   return attendanceFlush;
 }
 async function useSensor(operation) { const current = sensorOperation.then(operation, operation); sensorOperation = current.then(() => undefined, () => undefined); return current; }
-let fingerprintSync, fingerprintVault, fingerprintReset, fingerprintPairing, fingerprintResetEpoch = null, fingerprintPolling, fingerprintRoster;
+let fingerprintVault, fingerprintReset, fingerprintPairing, fingerprintResetEpoch = null, fingerprintPolling, fingerprintRoster;
 function fetchFingerprintRoster(config) {
   if (!fingerprintRoster || ["apiUrl", "kioskId", "pairingId", "kioskToken"].some(key => fingerprintRoster.config[key] !== config[key])) {
     fingerprintRoster = { config: { ...config }, reader: createFingerprintRosterReader(config) };
@@ -235,22 +234,14 @@ async function resetController() {
     directory: process.env.LANCERLOGIN_FINGERPRINT_RESET ?? `${dirname(configPath)}/fingerprint-reset`,
     legacyDirectory: process.env.LANCERLOGIN_FINGERPRINT_REVIEW ?? `${dirname(configPath)}/fingerprint-review`, config,
     client: createFingerprintResetClient(config), mappings, withSensor: useSensor,
-    stopTransfers: async localResetEpoch => {
-      // Initialize local peer-state recovery too, even when sharing is off or
-      // the reader is disconnected. Disabling local keys needs no reader I/O.
-      if (!fingerprintSync) fingerprintSync = createFingerprintSync({
-        directory: `${fingerprintSyncPath}${localResetEpoch ? `/after-reset-${localResetEpoch}` : ""}`,
-        config, client: createFingerprintCloudClient(config), sensor, mappings, withSensor: useSensor,
-      });
-      await fingerprintSync.stopForReset(); await fingerprintVault?.stopForReset();
-    },
+    stopTransfers: async () => { await fingerprintVault?.stopForReset(); },
   });
   return fingerprintReset;
 }
 async function synchronizeResetEpoch(epoch) {
   if (epoch !== fingerprintResetEpoch) {
-    await fingerprintSync?.stopForReset(); await fingerprintVault?.stopForReset();
-    fingerprintResetEpoch = epoch; fingerprintSync = undefined; fingerprintVault = undefined;
+    await fingerprintVault?.stopForReset();
+    fingerprintResetEpoch = epoch; fingerprintVault = undefined;
   }
 }
 async function restoreResetBoundary() {
@@ -388,7 +379,7 @@ async function pollCloud(options) {
         fingerprints: metadata => installationActivities.run(() => pollFingerprintSyncNow(metadata)),
         fingerprintBusy: () => Boolean(fingerprintPolling),
         legacy: { commands: () => installationActivities.run(() => pollCommandsNow(undefined, config)), enrollment: () => installationActivities.run(async () => dashboardEnrollment.update(await fetchKioskEnrollment(config, { fetchImpl: boundedCloudFetch }), config)), configuration: () => installationActivities.run(async () => applyRemoteConfiguration(config, await fetchKioskConfiguration(config, { fetchImpl: boundedCloudFetch }))), fingerprints: () => installationActivities.run(() => pollFingerprintSyncNow()) },
-        onError: (error, section) => { if (section === "transport" || section === "enrollment") void dashboardEnrollment.unavailable(); if (section === "transport" || section === "fingerprints") { fingerprintSync?.invalidateAuthority(); fingerprintVault?.invalidateAuthority(); recordFingerprintFailure("reset", error, "network_unavailable"); } },
+        onError: (error, section) => { if (section === "transport" || section === "enrollment") void dashboardEnrollment.unavailable(); if (section === "transport" || section === "fingerprints") { fingerprintVault?.invalidateAuthority(); recordFingerprintFailure("reset", error, "network_unavailable"); } },
       });
       cloudPolling = { config: { ...config }, client, scheduler };
     }
@@ -438,7 +429,11 @@ async function pollCommandsNow(suppliedCommand, expectedConfig) {
   } catch { /* The heartbeat reports cloud connectivity separately. */ }
   finally { commandPolling = false; }
 }
-async function showDisplay(id, overrides = {}) { if (displayTimer) clearTimeout(displayTimer); display = kioskState(id, overrides); const duration = overrides.durationMs ?? kioskStates[id]?.durationMs; if (duration) displayTimer = setTimeout(() => { display = state.readerOnline ? readyDisplay() : unavailableDisplay(); void setFeedback(display.id); }, duration); }
+function returnToStart() { clearTimeout(displayTimer); displayTimer = undefined; display = state.readerOnline ? readyDisplay() : unavailableDisplay(); void setFeedback(display.id); }
+async function showDisplay(id, overrides = {}) { if (displayTimer) clearTimeout(displayTimer); display = kioskState(id, overrides); const duration = overrides.durationMs ?? kioskStates[id]?.durationMs; if (duration) displayTimer = setTimeout(returnToStart, duration); }
+// A tap on the screen closes a module's notice or refusal early (POST /display/dismiss): only the screen the tap was for,
+// named by its updatedAt, so a tap that crosses a newer scan never closes that scan's screen.
+function dismissDisplay(updatedAt) { if (!closesOnTap(display) || typeof updatedAt !== "string" || updatedAt !== display.updatedAt) return false; returnToStart(); return true; }
 // A refused scan: the reason when the Worker gave one the kiosk knows (kioskDisplayForRefusal), otherwise the generic screen.
 async function showRejectedScan(result) {
   const notice = kioskDisplayForRefusal(result.refusal);
@@ -823,6 +818,10 @@ async function handleRequest(request, response) {
     // The new pairing replaces the old installation: delete archived state now.
     void unpairingStore.purgeArchives({ all: true }).catch(() => undefined);
     response.statusCode = 201; response.end(JSON.stringify({ paired: true, kioskName: config.kioskName })); void pollCloud().then(() => cloudPolling?.scheduler.configurationSettled()).then(heartbeat); } catch (error) { response.statusCode = 400; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Pairing failed" })); } return; }
+  if (pathname === "/display/dismiss" && request.method === "POST") {
+    const input = await body(request, 1024).catch(() => undefined);
+    response.end(JSON.stringify({ dismissed: dismissDisplay(input && typeof input === "object" ? input.updatedAt : undefined) })); return;
+  }
   if (pathname === "/identity" && request.method === "POST") {
     const inputGeneration = attendanceInputGeneration;
     try {

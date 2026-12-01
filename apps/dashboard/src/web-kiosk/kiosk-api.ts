@@ -21,7 +21,7 @@ export type MemberPinHash = { hash: string; salt: string; iterations: number };
 export type RosterMember = { rosterId?: string; memberId: string; firstName: string; lastName: string; email?: string; pin?: MemberPinHash | null; pinLockedUntil?: string | null };
 export type PairingResult = { kioskId: string; kioskToken: string; pairingId: string; name: string; kind?: "pi" | "web" };
 export type KioskCommand = { id: string; type: string; createdAt?: string };
-export type AttendanceResult = { accepted?: boolean; duplicate?: boolean; eventId?: string; action?: "check_in" | "check_out"; meeting?: { id: string; title: string }; member?: { id: string; externalId?: string; displayName?: string } };
+export type AttendanceResult = { accepted?: boolean; duplicate?: boolean; eventId?: string; action?: "check_in" | "check_out"; meeting?: { id: string; title: string }; member?: { id: string; externalId?: string; displayName?: string }; notices?: unknown };
 /** `pin` goes only with a scan sent straight away; a scan queued after the cached hash matched says `pinCheck: "offline"`. */
 export type AttendanceScan = { eventId: string; memberId: string; occurredAt: string; pairingId: string; rescanSupported: true; pin?: string; pinCheck?: "offline" };
 /** A Discord code in place of a member ID. Sent straight away only: it is never queued, and the server finds the member. */

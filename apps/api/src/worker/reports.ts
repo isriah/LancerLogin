@@ -11,6 +11,7 @@ import { type ModuleReportFilterOption } from "../module-contributions.ts";
 import { type Env, type Principal, isObject, parseJson, requireDatabase, requireRole, response, writeAudit } from "./core.ts";
 import { activeModuleFilterSources, apiModules, attendanceReportProjection, moduleReportDatabase, moduleReportDispatcher, projectModuleReport } from "./module-runtime.ts";
 import { csvCell, labelPolicySummaries, policyReport, reportFilters } from "./policy-data.ts";
+import { labelColorSql } from "./discord-label-roles.ts";
 
 /**
  * `detail=summary` leaves each member's per-meeting rows out of the answer. The rows are most of a report (about 30 KB a
@@ -69,9 +70,9 @@ function reportBaselines(attendance: string | null, moduleBaselines: unknown): R
   try { const parsed = typeof moduleBaselines === "string" ? JSON.parse(moduleBaselines) as unknown : undefined; if (isObject(parsed)) stored = parsed; } catch { /* No module rows. */ }
   return Object.fromEntries(reportBaselineModuleIds.map((id) => [id, id === "attendance" ? attendance : typeof stored[id] === "string" ? stored[id] as string : null]));
 }
-async function reportMetadata(db: D1Database): Promise<{ labels: PolicyLabel[]; moduleFilterOptions: Record<string, readonly ModuleReportFilterOption[]>; baseline: string | null; baselines: ReportBaselines; timeZone: string; recentDays: number }> {
+async function reportMetadata(db: D1Database): Promise<{ labels: (PolicyLabel & { color?: string | null })[]; moduleFilterOptions: Record<string, readonly ModuleReportFilterOption[]>; baseline: string | null; baselines: ReportBaselines; timeZone: string; recentDays: number }> {
   const [labels, moduleFilterOptions, settings] = await Promise.all([
-    db.prepare("SELECT id, name, active, formula_enabled AS formulaEnabled FROM member_labels WHERE installation_id = 'primary' ORDER BY name COLLATE NOCASE").all<PolicyLabel>(),
+    db.prepare(`SELECT l.id, l.name, l.active, l.formula_enabled AS formulaEnabled, ${labelColorSql} AS color FROM member_labels l WHERE l.installation_id = 'primary' ORDER BY l.name COLLATE NOCASE`).all<PolicyLabel & { color: string | null }>(),
     moduleReportFilterOptions(db),
     // One query for every baseline and the current-standing window keeps report runs within the Free plan's per-request query budget.
     db.prepare("SELECT attendance_reporting_starts_on AS baseline, time_zone AS timeZone, (SELECT json_group_object(module_id, starts_on) FROM module_report_baselines WHERE installation_id = 'primary') AS moduleBaselines, attendance_recent_days AS recentDays FROM organization_settings WHERE installation_id = 'primary'").first<{ baseline: string | null; timeZone: string; moduleBaselines?: string | null; recentDays?: number | null }>(),

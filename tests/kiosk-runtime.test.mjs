@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, sign as signBytes } from "node:crypto";
 import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -19,16 +18,9 @@ import { createR503Transaction } from "../apps/kiosk/src/r503-transaction.mjs";
 import { createR503TemplateTransfer, r503TemplateBytes } from "../apps/kiosk/src/r503-template-transfer.mjs";
 // Tests that script the exact sequence of reader answers fix the capacity, as a reader that already reported it would.
 const scriptedR503 = (exchange) => createR503(exchange, { capacity: 200 });
-import { generateFingerprintIdentity, fingerprintPublicIdentity, fingerprintIdentityId, sealFingerprintTemplate, openFingerprintTemplate, fingerprintEnvelopeDigest } from "../apps/kiosk/src/fingerprint-envelope.mjs";
-import { createFingerprintIdentityStore } from "../apps/kiosk/src/fingerprint-identity-store.mjs";
-import { acquireFingerprintStateLock } from "../apps/kiosk/src/fingerprint-state-lock.mjs";
 import { createFingerprintJournal } from "../apps/kiosk/src/fingerprint-journal.mjs";
-import { createFingerprintReceiver } from "../apps/kiosk/src/fingerprint-receiver.mjs";
-import { createFingerprintOutbox } from "../apps/kiosk/src/fingerprint-outbox.mjs";
+import { createFingerprintImporter } from "../apps/kiosk/src/fingerprint-importer.mjs";
 import { enrollFingerprint } from "../apps/kiosk/src/fingerprint-enrollment.mjs";
-import { createFingerprintSender } from "../apps/kiosk/src/fingerprint-sender.mjs";
-import { createFingerprintCloudClient } from "../apps/kiosk/src/fingerprint-cloud-client.mjs";
-import { createFingerprintSync } from "../apps/kiosk/src/fingerprint-sync.mjs";
 import { kioskApp, kioskHtml, kioskIdentityStyles, kioskReaderStatus, kioskStatusStyles, kioskStyles } from "../apps/kiosk/src/ui.mjs";
 import { decodePairingKey } from "../apps/kiosk/src/pairing-key.mjs";
 import { createIdentityScanner, createScanner } from "../apps/kiosk/src/scanner.mjs";
@@ -285,94 +277,19 @@ test("R503 template transfer reports failed storage and mismatched readback with
   }
 });
 
-let envelopeIdentities;
-async function syntheticFingerprintEnvelope() {
-  envelopeIdentities ??= Promise.all([generateFingerprintIdentity(), generateFingerprintIdentity(), generateFingerprintIdentity()]);
-  const [sender, recipient, stranger] = await envelopeIdentities;
-  const source = fingerprintPublicIdentity(sender), target = fingerprintPublicIdentity(recipient);
+// Delivery metadata as the cloud vault hands it to the importer. Synthetic only.
+function syntheticFingerprintDelivery() {
   const now = 1700000000000;
   const context = {
     installationId: "synthetic-installation", senderId: "kiosk-a", recipientId: "kiosk-b",
     senderPairingId: "pairing-a", recipientPairingId: "pairing-b", memberId: "synthetic-member",
     enrollmentId: "synthetic-enrollment", transferId: "synthetic-transfer",
-    senderKeyId: fingerprintIdentityId(source), recipientKeyId: fingerprintIdentityId(target),
+    senderKeyId: "a".repeat(64), recipientKeyId: "b".repeat(64),
     revision: 1, issuedAt: now, expiresAt: now + 86400000,
   };
   const template = Uint8Array.from({ length: r503TemplateBytes }, (_, index) => (index * 7) % 251);
-  const envelope = sealFingerprintTemplate(template, { sender, recipient: target, context, now });
-  return { sender, recipient, stranger, source, target, now, context, template, envelope };
+  return { now, context, template, digest: "d".repeat(64) };
 }
-
-test("fingerprint outbox persists exact encrypted retries and cannot revive terminal deliveries", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const directory = await mkdtemp(join(tmpdir(), "fingerprint-outbox-"));
-  const path = join(directory, "outbox.json"); let now = data.now;
-  const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const create = () => createFingerprintOutbox(path, binding, { publicIdentity: data.source, now: () => now });
-  try {
-    const digest = fingerprintEnvelopeDigest(data.envelope, { sender: data.source, expected: data.context, now });
-    assert.equal(digest, createHash("sha256").update(Buffer.from(data.envelope.signature, "base64")).digest("hex"));
-    await create().enqueue(data.envelope);
-    assert.deepEqual((await create().pending())[0].envelope, data.envelope);
-    assert.equal((await create().pending())[0].digest, digest);
-    await create().enqueue(data.envelope);
-    assert.equal((await create().pending()).length, 1);
-    const stored = await readFile(path, "utf8");
-    assert.equal(stored.includes(Buffer.from(data.template).toString("base64")), false);
-    assert.equal(stored.includes("PRIVATE KEY"), false);
-    const other = sealFingerprintTemplate(data.template, { sender: data.sender, recipient: data.target, context: data.context, now });
-    await assert.rejects(create().enqueue(other), /local review/);
-    await assert.rejects(create().finish(data.context.transferId, "0".repeat(64), "complete"), /local review/);
-    await create().finish(data.context.transferId, digest, "complete");
-    await create().finish(data.context.transferId, digest, "complete");
-    assert.equal((await create().pending()).length, 0);
-    assert.equal((await readFile(path, "utf8")).includes(data.envelope.ciphertext), false);
-    assert.deepEqual(await create().enqueue(data.envelope), { transferId: data.context.transferId, status: "complete" });
-    await assert.rejects(create().finish(data.context.transferId, digest, "rejected"), /local review/);
-    const expiring = sealFingerprintTemplate(data.template, { sender: data.sender, recipient: data.target, context: { ...data.context, transferId: "expiring" }, now });
-    await create().enqueue(expiring); now = data.context.expiresAt;
-    assert.equal((await create().pending()).length, 0);
-    assert.equal((await create().status()).find(record => record.transferId === "expiring").status, "expired");
-    assert.equal((await readFile(path, "utf8")).includes(expiring.ciphertext), false);
-    await assert.rejects(create().enqueue(expiring), /authenticated/);
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint outbox rejects tampering, pairing substitution, corrupt storage and stale locks", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const directory = await mkdtemp(join(tmpdir(), "fingerprint-outbox-invalid-"));
-  const path = join(directory, "outbox.json");
-  const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const create = (bound = binding) => createFingerprintOutbox(path, bound, { publicIdentity: data.source, now: () => data.now });
-  try {
-    await assert.rejects(create().enqueue({ ...data.envelope, privateKey: "forbidden" }), /authenticated/);
-    await assert.rejects(create().enqueue({ ...data.envelope, signature: Buffer.alloc(64).toString("base64") }), /authenticated/);
-    await create().enqueue(data.envelope);
-    await assert.rejects(create({ ...binding, pairingId: "new-pairing" }).pending(), /local review/);
-    if (process.platform === "linux") await rm(`${path}.lock`, { recursive: true });
-    await writeFile(`${path}.lock`, "", { mode: 0o600 });
-    await assert.rejects(create().pending(), error => error.reasonCode === "local_state_review");
-    await rm(`${path}.lock`);
-    const stored = JSON.parse(await readFile(path, "utf8"));
-    stored.records[0].envelope.context.memberId = "substituted";
-    await writeFile(path, JSON.stringify(stored), { mode: 0o600 });
-    await assert.rejects(create().pending(), /local review/);
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint outbox enforces owner-only files and rejects symlinks", { skip: process.platform === "win32" }, async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const directory = await mkdtemp(join(tmpdir(), "fingerprint-outbox-mode-"));
-  const path = join(directory, "outbox.json"), alias = join(directory, "alias.json");
-  const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const create = target => createFingerprintOutbox(target, binding, { publicIdentity: data.source, now: () => data.now });
-  try {
-    await create(path).enqueue(data.envelope);
-    assert.equal((await stat(path)).mode & 0o777, 0o600);
-    await symlink(path, alias); await assert.rejects(create(alias).pending(), /local review/);
-    await chmod(path, 0o644); await assert.rejects(create(path).pending(), /local review/);
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
 
 test("fingerprint enrollment reads mappings under the sensor lock and preserves concurrent additions", async () => {
   const directory = await mkdtemp(join(tmpdir(), "fingerprint-enrollment-"));
@@ -393,390 +310,20 @@ test("fingerprint enrollment reads mappings under the sensor lock and preserves 
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test("fingerprint sync supports roster IDs with spaces and Unicode but rejects control characters", async () => {
-  const data = await syntheticFingerprintEnvelope();
+test("fingerprint journal supports roster IDs with spaces and Unicode", async () => {
+  const data = syntheticFingerprintDelivery();
   const directory = await mkdtemp(join(tmpdir(), "fingerprint-member-id-"));
   try {
     const context = { ...data.context, memberId: "Équipe / 007" };
-    const envelope = sealFingerprintTemplate(data.template, { sender: data.sender, recipient: data.target, context, now: data.now });
-    const clear = openFingerprintTemplate(envelope, { recipient: data.recipient, sender: data.source, expected: context, now: data.now });
-    clear.fill(0);
     const journal = createFingerprintJournal(join(directory, "journal.json"), { installationId: context.installationId, kioskId: context.recipientId, pairingId: context.recipientPairingId });
     assert.equal((await journal.reserve(context, "a".repeat(64), { capacity: 200, occupiedSlots: [], mappedSlots: [] })).memberId, context.memberId);
-    for (const memberId of ["bad\nmember", " padded", "", "a".repeat(101)]) assert.throws(() => sealFingerprintTemplate(data.template, { sender: data.sender, recipient: data.target, context: { ...context, memberId }, now: data.now }), /authenticated/);
   } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint sender exports new enrollments once and retries exact ciphertext through restart", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const directory = await mkdtemp(join(tmpdir(), "fingerprint-sender-"));
-  const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const peer = { installationId: binding.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId, fingerprint: data.context.recipientKeyId, publicIdentity: data.target };
-  const mappings = createMappingStore(join(directory, "mappings.json"));
-  const outbox = createFingerprintOutbox(join(directory, "outbox.json"), binding, { publicIdentity: data.source, now: () => data.now });
-  let exports = 0, outcome = "offline", enabled = true, sent = [], exported;
-  const identities = { status: async () => ({ enabled, binding, fingerprint: data.context.senderKeyId, peers: [peer] }), withApprovedPeer: async (id, pairing, operation) => {
-    assert.equal(enabled, true); assert.equal(id, peer.kioskId); assert.equal(pairing, peer.pairingId); return operation({ identity: data.sender, peer, binding });
-  } };
-  const create = () => createFingerprintSender({ identities, mappings, outbox, now: () => data.now, withSensor: operation => operation(), isMemberActive: async () => true,
-    templates: { exportTemplate: async slot => { assert.equal(slot, 3); exports++; exported = Buffer.from(data.template); return exported; } },
-    send: async envelope => { sent.push(structuredClone(envelope)); if (outcome === "offline") throw new Error("Synthetic network loss"); return { transferId: envelope.context.transferId, status: outcome }; } });
-  try {
-    await mappings.assignIfUnmapped(1, "legacy-member", "right index");
-    await mappings.assignIfUnmapped(2, "received-member");
-    await mappings.assignIfUnmapped(3, "synthetic-member", "left index", { id: "11111111-1111-4111-8111-111111111111", occurredAt: data.now }, "stable-member");
-    const sender = create();
-    const [first, concurrent] = await Promise.all([sender.tick(), sender.tick()]);
-    assert.deepEqual(first, concurrent); assert.equal(first.captured, 1); assert.equal(first.errors, 1);
-    assert.equal(exports, 1); assert.equal(exported.every(byte => byte === 0), true);
-    outcome = "pending"; await create().tick(); assert.equal(exports, 1);
-    assert.deepEqual(sent[1], sent[0]);
-    const clear = openFingerprintTemplate(sent[0], { recipient: data.recipient, sender: data.source, expected: sent[0].context, now: data.now });
-    assert.deepEqual([...clear], [...data.template]); clear.fill(0);
-    outcome = "complete"; assert.equal((await create().tick()).completed, 1);
-    await create().tick(); assert.equal(exports, 1); assert.equal(sent.length, 3);
-    assert.equal((await outbox.pending()).length, 0);
-    enabled = false; assert.equal((await create().tick()).enabled, false); assert.equal(sent.length, 3);
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint sender refuses a changed slot and cancels queued data after peer revocation", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const directory = await mkdtemp(join(tmpdir(), "fingerprint-sender-revoke-"));
-  const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const peer = { kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId, fingerprint: data.context.recipientKeyId, publicIdentity: data.target };
-  const mappings = createMappingStore(join(directory, "mappings.json"));
-  const outbox = createFingerprintOutbox(join(directory, "outbox.json"), binding, { publicIdentity: data.source, now: () => data.now });
-  let trusted = true, changed = true, exports = 0, sends = 0;
-  const identities = { status: async () => ({ enabled: true, binding, fingerprint: data.context.senderKeyId, peers: trusted ? [peer] : [] }), withApprovedPeer: async (id, pairing, operation) => {
-    if (!trusted) throw new Error("Not approved"); return operation({ identity: data.sender, peer, binding });
-  } };
-  const sender = createFingerprintSender({ identities, mappings, outbox, now: () => data.now, isMemberActive: async () => true,
-    withSensor: async operation => { if (changed) await mappings.replace({ 3: { memberId: "different-member", finger: "other" } }); return operation(); },
-    templates: { exportTemplate: async () => { exports++; return Buffer.from(data.template); } },
-    send: async () => { sends++; throw new Error("Synthetic offline"); } });
-  try {
-    const enrollment = { id: "11111111-1111-4111-8111-111111111111", occurredAt: data.now };
-    await mappings.assignIfUnmapped(3, "synthetic-member", "left index", enrollment, "stable-member");
-    assert.equal((await sender.tick()).errors, 1); assert.equal(exports, 0); assert.equal(sends, 0);
-    changed = false; await mappings.replace({ 3: { memberId: "synthetic-member", rosterId: "stable-member", finger: "left index", enrollment } });
-    await sender.tick(); assert.equal(exports, 1); assert.equal(sends, 1);
-    trusted = false; await sender.tick();
-    assert.equal(exports, 1); assert.equal(sends, 1); assert.equal((await outbox.status())[0].status, "revoked");
-    assert.equal((await outbox.pending()).length, 0);
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint sender requires fresh immutable enrollment and revokes a queued retired association without reader access", async () => {
-  const data = await syntheticFingerprintEnvelope(), directory = await mkdtemp(join(tmpdir(), "fingerprint-fresh-source-"));
-  const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const peer = { kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId, fingerprint: data.context.recipientKeyId, publicIdentity: data.target };
-  const mappings = createMappingStore(join(directory, "mappings.json"));
-  const outbox = createFingerprintOutbox(join(directory, "outbox.json"), binding, { publicIdentity: data.source, now: () => data.now });
-  let reads = 0, sends = 0, rosterId = "stable-member";
-  const identities = { status: async () => ({ enabled: true, binding, fingerprint: data.context.senderKeyId, peers: [peer] }), withApprovedPeer: async (_id, _pairing, operation) => operation({ identity: data.sender, peer, binding }) };
-  const factory = () => createFingerprintSender({ identities, mappings, outbox, now: () => data.now, withSensor: operation => operation(),
-    isMemberActive: async (_memberId, identity) => identity === rosterId,
-    templates: { exportTemplate: async () => { reads++; return Buffer.from(data.template); } }, send: async () => { sends++; throw new Error("Synthetic offline"); } });
-  const enrollment = { id: "11111111-1111-4111-8111-111111111111", occurredAt: data.now };
-  try {
-    await mappings.replace({ 3: { memberId: "synthetic-member", finger: "legacy", enrollment } });
-    assert.equal((await factory().tick()).captured, 0); assert.equal(reads, 0);
-    await mappings.replace({ 3: { memberId: "synthetic-member", rosterId: "stable-member", finger: "index", enrollment } });
-    rosterId = "recycled-row"; assert.equal((await factory().tick()).captured, 0); assert.equal(reads, 0);
-    rosterId = "stable-member"; assert.equal((await factory().tick()).captured, 1); assert.equal(reads, 1); assert.equal(sends, 1);
-    const review = { manifestId: "a".repeat(64), revision: 1, vaultId: null, reviewGrantId: "retired-grant", mappingDigest: "b".repeat(64), slotProof: "c".repeat(64), originalMemberId: "old", approvedMemberId: "synthetic-member", rosterId: "stable-member", sourceSlot: 3 };
-    await mappings.replace({ 3: { memberId: "synthetic-member", rosterId: "stable-member", finger: "index", enrollment, review } });
-    assert.equal((await factory().tick()).captured, 0); assert.equal(reads, 1); assert.equal(sends, 1); assert.equal((await outbox.status())[0].status, "revoked");
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint cloud client bounds replies, forbids redirects and redacts failures", async () => {
-  const config = { apiUrl: "https://example.test", kioskToken: "synthetic-token" };
-  let response = Response.json({ enabled: false }), calls = [];
-  const client = createFingerprintCloudClient(config, { fetchImpl: async (url, options) => { calls.push({ url, options }); return response; } });
-  assert.deepEqual(await client.configuration(), { enabled: false });
-  assert.equal(calls[0].url, "https://example.test/kiosk/fingerprint-sync");
-  assert.equal(calls[0].options.redirect, "error"); assert.ok(calls[0].options.signal instanceof AbortSignal);
-  response = Response.json({ transferId: "delivery", status: "complete" });
-  await client.acknowledge("delivery", { status: "complete", digest: "a".repeat(64), slot: 5, ignored: "must not transmit" });
-  assert.deepEqual(JSON.parse(calls[1].options.body), { status: "complete", digest: "a".repeat(64) });
-  assert.throws(() => client.status("../identity"), /Invalid/);
-  assert.throws(() => client.pending("../identity"), /Invalid/);
-  response = Response.json({ deliveries: [] }); await client.pending("delivery:008");
-  assert.equal(calls.at(-1).url, "https://example.test/kiosk/fingerprint-sync/deliveries?after=delivery%3A008");
-  response = new Response("private provider detail", { status: 409 });
-  await assert.rejects(client.configuration(), error => error.status === 409 && !error.message.includes("private provider"));
-  response = new Response("x".repeat(65537)); await assert.rejects(client.configuration(), /saved deliveries will retry/);
-  response = new Response("not JSON"); await assert.rejects(client.configuration(), /saved deliveries will retry/);
-});
-
-test("fingerprint controllers sync one enrollment only after mutual approval and preserve occupied destination slots", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "fingerprint-controller-"));
-  const now = 1700000000000, registrations = new Map(), deliveries = new Map();
-  let installationEnabled = true, rosterAvailable = true, exports = 0;
-  const syncId = "a".repeat(64), original = Buffer.alloc(1536, 7), enrolled = Buffer.alloc(1536, 42);
-  function device(id, slots) {
-    const mappings = createMappingStore(join(directory, id, "mappings.json"));
-    const config = { kioskId: id, pairingId: `pair-${id}` };
-    const client = {
-      configuration: async () => ({ enabled: installationEnabled, syncId }),
-      register: async identity => { registrations.set(id, { ...identity, kioskId: id, pairingId: config.pairingId, installationId: syncId, name: id }); return { registered: true, fingerprint: identity.fingerprint }; },
-      revoke: async () => { registrations.delete(id); return { revoked: true }; },
-      peers: async () => ({ peers: [...registrations.values()].filter(peer => peer.kioskId !== id) }),
-      send: async envelope => {
-        const previous = deliveries.get(envelope.context.transferId);
-        if (!previous) deliveries.set(envelope.context.transferId, { envelope: structuredClone(envelope), status: "pending" });
-        return { transferId: envelope.context.transferId, status: deliveries.get(envelope.context.transferId).status };
-      },
-      pending: async after => ({ deliveries: [...deliveries.values()].filter(delivery => delivery.status === "pending" && delivery.envelope.context.recipientId === id && delivery.envelope.context.transferId > (after ?? "")).map(delivery => structuredClone(delivery.envelope)).sort((a, b) => a.context.transferId < b.context.transferId ? -1 : 1).slice(0, 8) }),
-      acknowledge: async (transferId, result) => {
-        const delivery = deliveries.get(transferId);
-        assert.equal(delivery.envelope.context.recipientId, id);
-        assert.equal(result.digest, createHash("sha256").update(Buffer.from(delivery.envelope.signature, "base64")).digest("hex"));
-        delivery.status = "complete"; delivery.envelope = null;
-        return { transferId, status: "complete" };
-      },
-    };
-    const controller = createFingerprintSync({ directory: join(directory, id, "sync"), config, client, mappings, now: () => now,
-      withSensor: operation => operation(), sensor: { occupiedSlots: async () => [...slots.keys()] },
-      templates: { exportTemplate: async slot => { exports++; if (!slots.has(slot)) throw new Error("Missing slot"); return Buffer.from(slots.get(slot)); },
-        importTemplate: async (slot, bytes) => { assert.equal(slots.has(slot), false); slots.set(slot, Buffer.from(bytes)); return { slot, verified: true }; } },
-      fetchRoster: async () => { if (!rosterAvailable) throw new Error("Synthetic offline"); return { members: [{ memberId: "member / 1", rosterId: "stable-member" }] }; },
-    });
-    return { controller, mappings };
-  }
-  try {
-    const source = device("source", new Map([[5, enrolled]]));
-    const destinationSlots = new Map([[0, original]]), destination = device("destination", destinationSlots);
-    await source.mappings.assignIfUnmapped(5, "member / 1", "right index", { id: "11111111-1111-4111-8111-111111111111", occurredAt: now }, "stable-member");
-    assert.equal((await source.controller.tick()).status, "disabled"); assert.equal(exports, 0);
-    await source.controller.setEnabled(true); await destination.controller.setEnabled(true);
-    await source.controller.tick(); assert.equal(exports, 0);
-    const sourceState = await source.controller.status(), destinationState = await destination.controller.status();
-    await assert.rejects(source.controller.approvePeer("destination", "0".repeat(64)), /compare fingerprints/);
-    await source.controller.approvePeer("destination", destinationState.fingerprint);
-    await destination.controller.approvePeer("source", sourceState.fingerprint);
-    rosterAvailable = false; assert.equal((await source.controller.tick()).status, "unavailable"); assert.equal(exports, 0);
-    rosterAvailable = true;
-    assert.equal((await source.controller.tick()).captured, 1);
-    const valid = [...deliveries.values()][0].envelope;
-    for (let index = 0; index < 8; index++) {
-      const transferId = `-blocked-${index}`;
-      deliveries.set(transferId, { status: "pending", envelope: { ...valid, context: { ...valid.context, transferId, senderId: "unapproved-source" } } });
-    }
-    const blockedPage = await destination.controller.tick();
-    assert.equal(blockedPage.errors, 8); assert.equal(blockedPage.received, 0);
-    assert.equal(destinationSlots.size, 1);
-    assert.equal((await destination.controller.tick()).received, 1);
-    assert.deepEqual(destinationSlots.get(0), original); assert.deepEqual(destinationSlots.get(1), enrolled);
-    assert.equal(await destination.mappings.memberForSlot(1), "member / 1");
-    assert.equal((await destination.mappings.read())[1].enrollment, undefined);
-    assert.equal((await source.controller.tick()).completed, 1);
-    assert.equal(deliveries.size, 9); assert.equal([...deliveries.values()][0].envelope, null);
-    assert.equal((await destination.controller.tick()).errors, 8);
-    assert.equal([...deliveries.values()].filter(delivery => delivery.status === "pending").length, 8);
-    const count = exports; installationEnabled = false;
-    assert.equal((await source.controller.tick()).status, "installation_disabled"); assert.equal(exports, count);
-    await source.controller.setEnabled(false); assert.equal((await source.controller.diagnostics()).status, "installation_disabled");
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint sender rotates capture attempts past unavailable reader slots", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const peer = { kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId, fingerprint: data.context.recipientKeyId, publicIdentity: data.target };
-  const entries = Object.fromEntries(Array.from({ length: 9 }, (_, slot) => [slot, { memberId: "synthetic-member", rosterId: "stable-member", enrollment: { id: `11111111-1111-4111-8111-${String(slot).padStart(12, "0")}`, occurredAt: data.now } }]));
-  const attempted = [], saved = [];
-  const sender = createFingerprintSender({
-    identities: { status: async () => ({ enabled: true, binding, fingerprint: data.context.senderKeyId, peers: [peer] }), withApprovedPeer: async (_id, _pairing, operation) => operation({ identity: data.sender, peer, binding }) },
-    mappings: { read: async () => entries }, outbox: { status: async () => saved.map(envelope => ({ transferId: envelope.context.transferId })), enqueue: async envelope => saved.push(envelope), pending: async () => [] },
-    templates: { exportTemplate: async slot => { attempted.push(slot); if (slot < 8) throw new Error("Synthetic unavailable slot"); return Buffer.from(data.template); } },
-    withSensor: operation => operation(), isMemberActive: async () => true, send: async () => assert.fail("No pending fixture deliveries"), now: () => data.now,
-  });
-  assert.equal((await sender.tick()).errors, 8); assert.deepEqual(attempted, [0, 1, 2, 3, 4, 5, 6, 7]);
-  assert.equal((await sender.tick()).captured, 1); assert.equal(attempted[8], 8); assert.equal(saved.length, 1);
-  await sender.tick(); assert.equal(attempted.filter(slot => slot === 8).length, 1);
-});
-
-test("fingerprint sync can be disabled after an offline restart without accepting another pairing", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const directory = await mkdtemp(join(tmpdir(), "fingerprint-offline-disable-"));
-  const config = { kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-  const binding = { installationId: data.context.installationId, ...config };
-  const identities = createFingerprintIdentityStore(join(directory, "identity.json"), binding);
-  const peer = { installationId: binding.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId, fingerprint: data.context.recipientKeyId, publicIdentity: data.target };
-  const client = { configuration: async () => { throw new Error("Offline"); }, revoke: async () => { throw new Error("Offline"); } };
-  const create = (pairing = config) => createFingerprintSync({ directory, config: pairing, client, mappings: {}, sensor: {}, templates: {}, withSensor: () => assert.fail("No reader operation during offline disable"), fetchRoster: () => assert.fail("No roster fetch during offline disable"), now: () => data.now });
-  try {
-    const identity = await identities.setEnabled(true); await identities.approvePeer(peer, peer.fingerprint);
-    const outbox = createFingerprintOutbox(join(directory, "outbox.json"), binding, { publicIdentity: identity.publicIdentity, now: () => data.now });
-    const envelope = await identities.withApprovedPeer(peer.kioskId, peer.pairingId, ({ identity: sender }) => sealFingerprintTemplate(data.template, { sender, recipient: data.target, context: { ...data.context, senderKeyId: identity.fingerprint }, now: data.now }));
-    await outbox.enqueue(envelope);
-    const restarted = create(), status = await restarted.status();
-    assert.equal(status.offline, true); assert.equal(status.enabled, true); assert.equal(status.installationEnabled, false);
-    await restarted.revokePeer(peer.kioskId);
-    assert.equal((await identities.status()).peers.length, 0);
-    await assert.rejects(create({ ...config, pairingId: "unrelated-pairing" }).setEnabled(false), /local review/);
-    assert.equal((await identities.status()).enabled, true);
-    assert.equal((await restarted.setEnabled(false)).enabled, false);
-    assert.equal((await identities.status()).enabled, false);
-    assert.equal((await outbox.pending()).length, 0);
-    assert.equal((await outbox.status())[0].status, "revoked");
-    assert.equal((await create().status()).enabled, false);
-  } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("fingerprint envelope round trips only for approved identities without exposing plaintext", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const opened = openFingerprintTemplate(data.envelope, { recipient: data.recipient, sender: data.source, expected: data.context, now: data.now });
-  assert.deepEqual([...opened], [...data.template]); opened.fill(0);
-  const second = sealFingerprintTemplate(data.template, { sender: data.sender, recipient: data.target, context: data.context, now: data.now });
-  assert.notEqual(data.envelope.ciphertext, second.ciphertext);
-  assert.notEqual(data.envelope.wrappedKey, second.wrappedKey);
-  assert.equal(JSON.stringify(data.envelope).includes(Buffer.from(data.template).toString("base64")), false);
-  assert.deepEqual(Object.keys(data.source).sort(), ["encryption", "signing"]);
-});
-
-test("fingerprint envelope rejects tampering, key substitution and mismatched trusted context", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const options = { recipient: data.recipient, sender: data.source, expected: data.context, now: data.now };
-  for (const field of ["ciphertext", "wrappedKey", "nonce", "tag", "signature"]) {
-    const bytes = Buffer.from(data.envelope[field], "base64"); bytes[0] ^= 1;
-    assert.throws(() => openFingerprintTemplate({ ...data.envelope, [field]: bytes.toString("base64") }, options), /could not be authenticated/);
-  }
-  for (const field of Object.keys(data.context)) {
-    const altered = { ...data.context, [field]: typeof data.context[field] === "number" ? data.context[field] + 1 : `${data.context[field]}x` };
-    assert.throws(() => openFingerprintTemplate({ ...data.envelope, context: altered }, options), /could not be authenticated/);
-    assert.throws(() => openFingerprintTemplate(data.envelope, { ...options, expected: altered }), /could not be authenticated/);
-  }
-  assert.throws(() => openFingerprintTemplate(data.envelope, { ...options, recipient: data.stranger }), /could not be authenticated/);
-  assert.throws(() => openFingerprintTemplate(data.envelope, { ...options, sender: fingerprintPublicIdentity(data.stranger) }), /could not be authenticated/);
-  assert.throws(() => sealFingerprintTemplate(data.template, { sender: data.sender, recipient: fingerprintPublicIdentity(data.stranger), context: data.context, now: data.now }), /could not be authenticated/);
-});
-
-test("fingerprint envelope rejects expiry, unbounded input, unknown fields and ambiguous encoding", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const options = { recipient: data.recipient, sender: data.source, expected: data.context, now: data.now };
-  assert.throws(() => openFingerprintTemplate(data.envelope, { ...options, now: data.context.expiresAt }), /could not be authenticated/);
-  assert.throws(() => openFingerprintTemplate(data.envelope, { ...options, now: data.now - 300001 }), /could not be authenticated/);
-  for (const altered of [
-    { ...data.envelope, version: 2 }, { ...data.envelope, extra: true },
-    { ...data.envelope, ciphertext: "a".repeat(100000) },
-    { ...data.envelope, nonce: data.envelope.nonce + "\n" },
-    { ...data.envelope, context: { ...data.context, memberId: "unsafe\nmember" } },
-  ]) assert.throws(() => openFingerprintTemplate(altered, options), /could not be authenticated/);
-  for (const context of [
-    { ...data.context, revision: 0 }, { ...data.context, expiresAt: data.now + 8 * 86400000 },
-    { ...data.context, issuedAt: NaN }, { ...data.context, recipientId: data.context.senderId },
-  ]) assert.throws(() => sealFingerprintTemplate(data.template, { sender: data.sender, recipient: data.target, context, now: data.now }), /could not be authenticated/);
-});
-
-test("fingerprint envelope does not release plaintext when a signed message has an invalid GCM tag", async () => {
-  const data = await syntheticFingerprintEnvelope();
-  const tag = Buffer.from(data.envelope.tag, "base64"); tag[0] ^= 1;
-  const envelope = { ...data.envelope, tag: tag.toString("base64") };
-  const fields = ["installationId", "senderId", "recipientId", "senderPairingId", "recipientPairingId", "memberId", "enrollmentId", "transferId", "senderKeyId", "recipientKeyId", "revision", "issuedAt", "expiresAt"];
-  const aad = Buffer.from(JSON.stringify(["LancerLogin fingerprint sync v1", "r503-model-1536", ...fields.map((field) => data.context[field])]));
-  envelope.signature = signBytes(null, Buffer.from(JSON.stringify([aad.toString("base64"), envelope.wrappedKey, envelope.nonce, envelope.ciphertext, envelope.tag])), data.sender.signing.privateKey).toString("base64");
-  assert.throws(() => openFingerprintTemplate(envelope, { recipient: data.recipient, sender: data.source, expected: data.context, now: data.now }), { message: "Fingerprint transfer could not be authenticated" });
-});
-
-test("fingerprint identity store defaults off, persists keys privately and binds to one pairing", async () => {
-  const root = await mkdtemp(join(tmpdir(), "kiosk-sync-identity-"));
-  try {
-    const path = join(root, "identity.json");
-    const binding = { installationId: "synthetic-installation", kioskId: "kiosk-a", pairingId: "pairing-a" };
-    const store = createFingerprintIdentityStore(path, binding);
-    assert.deepEqual(await store.status(), { enabled: false, binding, publicIdentity: null, fingerprint: null, peers: [] });
-    await assert.rejects(readFile(path), { code: "ENOENT" });
-    const enabled = await store.setEnabled(true);
-    assert.equal(enabled.enabled, true);
-    assert.doesNotMatch(JSON.stringify(enabled), /PRIVATE KEY|"keys"/);
-    assert.deepEqual(await createFingerprintIdentityStore(path, binding).status(), enabled);
-    const disabled = await store.setEnabled(false);
-    assert.equal(disabled.enabled, false); assert.equal(disabled.fingerprint, enabled.fingerprint);
-    await assert.rejects(createFingerprintIdentityStore(path, { ...binding, pairingId: "replacement" }).setEnabled(true), /local review/);
-    assert.equal((await store.status()).fingerprint, enabled.fingerprint);
-    const raw = await readFile(path, "utf8");
-    assert.match(raw, /PRIVATE KEY/);
-    await writeFile(path, "corrupt", { mode: 0o600 });
-    await assert.rejects(store.setEnabled(true), /local review/);
-    assert.equal(await readFile(path, "utf8"), "corrupt");
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
-
-test("fingerprint identity trust requires explicit confirmation and cannot silently replace a peer", async () => {
-  const root = await mkdtemp(join(tmpdir(), "kiosk-sync-trust-"));
-  try {
-    const data = await syntheticFingerprintEnvelope();
-    const binding = { installationId: data.context.installationId, kioskId: data.context.senderId, pairingId: data.context.senderPairingId };
-    const path = join(root, "identity.json");
-    const store = createFingerprintIdentityStore(path, binding);
-    const candidate = { installationId: binding.installationId, kioskId: "kiosk-b", pairingId: "pairing-b", publicIdentity: data.target, fingerprint: fingerprintIdentityId(data.target) };
-    await assert.rejects(store.approvePeer(candidate, candidate.fingerprint), /local review/);
-    await store.setEnabled(true);
-    await assert.rejects(store.approvePeer(candidate, "unconfirmed"), /local review/);
-    await assert.rejects(store.approvePeer({ ...candidate, installationId: "other-installation" }, candidate.fingerprint), /local review/);
-    await store.approvePeer(candidate, candidate.fingerprint);
-    const restarted = createFingerprintIdentityStore(path, binding);
-    assert.equal((await restarted.status()).peers.length, 1);
-    assert.equal(await restarted.withApprovedPeer("kiosk-b", "pairing-b", ({ peer }) => peer.fingerprint), candidate.fingerprint);
-    await assert.rejects(restarted.withApprovedPeer("kiosk-b", "replacement", () => assert.fail("Must not use unapproved pairing")), /local review/);
-    const changedIdentity = fingerprintPublicIdentity(data.stranger);
-    const replacement = { ...candidate, publicIdentity: changedIdentity, fingerprint: fingerprintIdentityId(changedIdentity) };
-    await assert.rejects(restarted.approvePeer(replacement, replacement.fingerprint), /local review/);
-    await restarted.setEnabled(false);
-    await assert.rejects(restarted.withApprovedPeer("kiosk-b", "pairing-b", () => assert.fail("Must not use disabled sync")), /local review/);
-    await restarted.setEnabled(true);
-    await restarted.revokePeer("kiosk-b");
-    await assert.rejects(restarted.withApprovedPeer("kiosk-b", "pairing-b", () => assert.fail("Must not use revoked peer")), /local review/);
-    await restarted.approvePeer(replacement, replacement.fingerprint);
-    assert.equal((await restarted.status()).peers[0].fingerprint, replacement.fingerprint);
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
-
-test("fingerprint identity store preserves state when another writer holds its lock", async () => {
-  const root = await mkdtemp(join(tmpdir(), "kiosk-sync-lock-"));
-  try {
-    const path = join(root, "identity.json");
-    const store = createFingerprintIdentityStore(path, { installationId: "synthetic-installation", kioskId: "kiosk-a", pairingId: "pairing-a" });
-    const original = await store.setEnabled(true);
-    const lock = await acquireFingerprintStateLock(`${path}.lock`);
-    try {
-      const lockInode = (await stat(`${path}.lock`)).ino;
-      await assert.rejects(store.setEnabled(false), /local review/);
-      assert.deepEqual(await store.status(), original);
-      assert.equal((await stat(`${path}.lock`)).ino, lockInode);
-    } finally { await lock.close(); }
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
-
-test("fingerprint identity storage enforces Linux ownership permissions and refuses symlinks", { skip: process.platform === "win32" }, async () => {
-  const root = await mkdtemp(join(tmpdir(), "kiosk-sync-permissions-"));
-  try {
-    const path = join(root, "identity.json");
-    const binding = { installationId: "synthetic-installation", kioskId: "kiosk-a", pairingId: "pairing-a" };
-    const store = createFingerprintIdentityStore(path, binding);
-    await store.setEnabled(true);
-    assert.equal((await stat(path)).mode & 0o777, 0o600);
-    await chmod(path, 0o644);
-    await assert.rejects(store.status(), /local review/);
-    await chmod(path, 0o600);
-    const linkPath = join(root, "linked.json");
-    await symlink(path, linkPath);
-    await assert.rejects(createFingerprintIdentityStore(linkPath, binding).setEnabled(true), /local review/);
-    await chmod(root, 0o755);
-    await assert.rejects(store.status(), /local review/);
-    await chmod(root, 0o700);
-    assert.equal((await store.status()).enabled, true);
-  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("fingerprint journal reserves around real occupancy and resumes one slot across restarts", async () => {
   const root = await mkdtemp(join(tmpdir(), "kiosk-sync-journal-"));
   try {
-    const data = await syntheticFingerprintEnvelope();
+    const data = syntheticFingerprintDelivery();
     const binding = { installationId: data.context.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId };
     const path = join(root, "journal.json");
     let journal = createFingerprintJournal(path, binding);
@@ -801,7 +348,7 @@ test("fingerprint journal reserves around real occupancy and resumes one slot ac
 test("fingerprint journal rejects replay variants, stale revisions and re-paired destinations", async () => {
   const root = await mkdtemp(join(tmpdir(), "kiosk-sync-replay-"));
   try {
-    const data = await syntheticFingerprintEnvelope();
+    const data = syntheticFingerprintDelivery();
     const binding = { installationId: data.context.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId };
     const path = join(root, "journal.json"); const journal = createFingerprintJournal(path, binding);
     const slots = { capacity: 200, occupiedSlots: [], mappedSlots: [] };
@@ -821,7 +368,7 @@ test("fingerprint journal rejects replay variants, stale revisions and re-paired
 test("fingerprint journal fails closed on full readers, unreadable occupancy and corrupt history", async () => {
   const root = await mkdtemp(join(tmpdir(), "kiosk-sync-journal-failure-"));
   try {
-    const data = await syntheticFingerprintEnvelope();
+    const data = syntheticFingerprintDelivery();
     const binding = { installationId: data.context.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId };
     const path = join(root, "journal.json"); const journal = createFingerprintJournal(path, binding);
     await assert.rejects(journal.reserve(data.context, "a".repeat(64), { capacity: 2, occupiedSlots: [0, 1], mappedSlots: [] }), /no available slot/);
@@ -838,7 +385,7 @@ test("fingerprint journal fails closed on full readers, unreadable occupancy and
 test("fingerprint journal serializes concurrent reservations without reusing a slot", async () => {
   const root = await mkdtemp(join(tmpdir(), "kiosk-sync-journal-concurrent-"));
   try {
-    const data = await syntheticFingerprintEnvelope();
+    const data = syntheticFingerprintDelivery();
     const binding = { installationId: data.context.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId };
     const path = join(root, "journal.json"); const journal = createFingerprintJournal(path, binding);
     const requests = Array.from({ length: 4 }, (_, index) => journal.reserve({ ...data.context, transferId: `transfer-${index}`, enrollmentId: `enrollment-${index}` }, "a".repeat(64), { capacity: 8, occupiedSlots: [0], mappedSlots: [1] }));
@@ -850,7 +397,7 @@ test("fingerprint journal serializes concurrent reservations without reusing a s
 test("fingerprint journal enforces Linux file and directory permissions", { skip: process.platform === "win32" }, async () => {
   const root = await mkdtemp(join(tmpdir(), "kiosk-sync-journal-mode-"));
   try {
-    const data = await syntheticFingerprintEnvelope();
+    const data = syntheticFingerprintDelivery();
     const binding = { installationId: data.context.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId };
     const path = join(root, "journal.json"); const journal = createFingerprintJournal(path, binding);
     await journal.reserve(data.context, "a".repeat(64), { capacity: 200, occupiedSlots: [], mappedSlots: [] });
@@ -862,22 +409,21 @@ test("fingerprint journal enforces Linux file and directory permissions", { skip
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("fingerprint receiver resumes safely after interruption at each durable boundary", async () => {
+test("fingerprint importer resumes safely after interruption at each durable boundary", async () => {
   for (const crashAt of ["before-import", "after-import", "stored", "after-mapping", "mapped", "complete"]) {
     const root = await mkdtemp(join(tmpdir(), "kiosk-sync-receive-"));
     try {
-      const data = await syntheticFingerprintEnvelope();
+      const data = syntheticFingerprintDelivery();
       const binding = { installationId: data.context.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId };
       const slots = new Map([[0, Uint8Array.from({ length: r503TemplateBytes }, () => 42)]]);
       const mappingPath = join(root, "mappings.json"), journalPath = join(root, "journal.json");
       await createMappingStore(mappingPath).replace({ 99: { memberId: "preserved-member", finger: "right index" } });
       let crashed = false, imports = 0, sensorLocked = false;
       const trip = (point) => { if (!crashed && point === crashAt) { crashed = true; throw new Error("Synthetic interruption"); } };
-      function receiver() {
+      function importer() {
         const journal = createFingerprintJournal(journalPath, binding), mappings = createMappingStore(mappingPath);
-        return createFingerprintReceiver({
-          identities: { withApprovedPeer: async (_id, _pairing, operation) => operation({ identity: data.recipient, binding, peer: { kioskId: data.context.senderId, pairingId: data.context.senderPairingId, fingerprint: data.context.senderKeyId, publicIdentity: data.source } }) },
-          journal: { reserve: (...args) => journal.reserve(...args), advance: async (...args) => { const result = await journal.advance(...args); trip(args[2]); return result; } },
+        return createFingerprintImporter({
+          journal: { list: () => journal.list(), reserve: (...args) => journal.reserve(...args), advance: async (...args) => { const result = await journal.advance(...args); trip(args[2]); return result; } },
           mappings: { ...mappings, assignIfUnmapped: async (...args) => { const result = await mappings.assignIfUnmapped(...args); trip("after-mapping"); return result; } },
           sensor: { occupiedSlots: async () => { assert.equal(sensorLocked, true); return [...slots.keys()]; } },
           templates: {
@@ -889,13 +435,14 @@ test("fingerprint receiver resumes safely after interruption at each durable bou
           },
           isMemberActive: async (memberId) => memberId === data.context.memberId,
           withSensor: async (operation) => { assert.equal(sensorLocked, false); sensorLocked = true; try { return await operation(); } finally { sensorLocked = false; } },
-          now: () => data.now,
+          capacity: 200, reuseExisting: true,
         });
       }
-      await assert.rejects(receiver().receive(data.envelope), /Synthetic interruption/);
-      const completed = await receiver().receive(data.envelope);
-      assert.deepEqual(completed, { transferId: data.context.transferId, slot: 1, status: "complete", digest: createHash("sha256").update(Buffer.from(data.envelope.signature, "base64")).digest("hex") });
-      assert.deepEqual(await receiver().receive(data.envelope), completed);
+      const receive = () => importer().receive(data.context, data.template.slice(), data.digest);
+      await assert.rejects(receive(), /Synthetic interruption/);
+      const completed = await receive();
+      assert.deepEqual(completed, { transferId: data.context.transferId, slot: 1, status: "complete", digest: data.digest });
+      assert.deepEqual(await receive(), completed);
       assert.equal(imports, 1);
       assert.deepEqual([...slots.get(1)], [...data.template]);
       assert.ok(slots.get(0).every((byte) => byte === 42));
@@ -921,31 +468,26 @@ test("slot mapping assignment preserves unrelated entries and fails closed on co
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("fingerprint receiver refuses tampering, inactive members and ambiguous stored slots", async () => {
-  for (const mode of ["tampered", "inactive", "unapproved", "collision", "missing", "other-member"]) {
+test("fingerprint importer refuses inactive members and ambiguous stored slots", async () => {
+  for (const mode of ["inactive", "collision", "missing", "other-member"]) {
     const root = await mkdtemp(join(tmpdir(), "kiosk-sync-receive-refusal-"));
     try {
-      const data = await syntheticFingerprintEnvelope();
+      const data = syntheticFingerprintDelivery();
       const binding = { installationId: data.context.installationId, kioskId: data.context.recipientId, pairingId: data.context.recipientPairingId };
       const journal = createFingerprintJournal(join(root, "journal.json"), binding), mappings = createMappingStore(join(root, "mappings.json"));
-      if (["collision", "missing", "other-member"].includes(mode)) {
-        await journal.reserve(data.context, createHash("sha256").update(Buffer.from(data.envelope.signature, "base64")).digest("hex"), { capacity: 200, occupiedSlots: [], mappedSlots: [] });
+      if (mode !== "inactive") {
+        await journal.reserve(data.context, data.digest, { capacity: 200, occupiedSlots: [], mappedSlots: [] });
         if (mode === "missing") await journal.advance(data.context.transferId, "reserved", "stored");
         if (mode === "other-member") await mappings.assignIfUnmapped(0, "other-member");
       }
       let accesses = 0;
-      const receiver = createFingerprintReceiver({
-        identities: { withApprovedPeer: async (_id, _pairing, operation) => {
-          if (mode === "unapproved") throw new Error("Peer not approved");
-          return operation({ identity: data.recipient, binding, peer: { kioskId: data.context.senderId, pairingId: data.context.senderPairingId, fingerprint: data.context.senderKeyId, publicIdentity: data.source } });
-        } }, journal, mappings,
+      const importer = createFingerprintImporter({ journal, mappings,
         sensor: { occupiedSlots: async () => { accesses += 1; return mode === "missing" ? [] : [0]; } },
         templates: { exportTemplate: async () => new Uint8Array(r503TemplateBytes), importTemplate: async () => assert.fail("Refused delivery must not write a template") },
-        isMemberActive: async () => mode !== "inactive", withSensor: async (operation) => operation(), now: () => data.now,
+        isMemberActive: async () => mode !== "inactive", withSensor: async (operation) => operation(), capacity: 200, reuseExisting: true,
       });
-      const envelope = mode === "tampered" ? { ...data.envelope, tag: Buffer.alloc(16).toString("base64") } : data.envelope;
-      await assert.rejects(receiver.receive(envelope), /authenticated|not active|not approved|local slot review/);
-      if (["tampered", "inactive", "unapproved"].includes(mode)) { assert.equal(accesses, 0); assert.equal((await journal.list()).length, 0); }
+      await assert.rejects(importer.receive(data.context, data.template.slice(), data.digest), /not active|local slot review/);
+      if (mode === "inactive") { assert.equal(accesses, 0); assert.equal((await journal.list()).length, 0); }
       else assert.equal((await journal.list())[0].phase, "needs_review");
       if (mode === "other-member") assert.equal(await mappings.memberForSlot(0), "other-member");
     } finally { await rm(root, { recursive: true, force: true }); }

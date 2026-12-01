@@ -55,7 +55,7 @@ async function scanOut(t, { answerAfterMs = 0, settleAfterMs = 0 } = {}) {
   while (attendanceFlush) await attendanceFlush;
   return { screen, screens: displays.map((display) => display.state), sends, recorded, pending: (await fileQueue.pending()).length };
 }
-const refusalScreen = { state: "scan_notice", message: "Finish your chore first", detail: "Your check-out was not recorded", name: "Test Student A", moduleNotice: true, durationMs: 5000 };
+const refusalScreen = { state: "scan_notice", message: "Finish your chore first", detail: "Your check-out was not recorded", name: "Test Student A", moduleNotice: true, durationMs: 20000 };
 // The kiosk guesses the direction of a scan it could not confirm from its own queue, so only "Saved for sync" is fixed.
 const savedForSync = /^Saved for sync \| /;
 

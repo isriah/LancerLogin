@@ -5,6 +5,10 @@ export function kioskState(id: KioskStateId, overrides?: Partial<KioskDisplay>):
 export function kioskDisplayForAttendance(result?: { action?: "check_in" | "check_out"; duplicate?: boolean }): KioskDisplay;
 export type ScanRefusal = { reason: "too_early" | "meeting_ended"; meetingTitle: string; time: string } | { reason: "no_meeting_today" | "already_done" } | { reason: "not_started_yet"; date: string } | { reason: "module_refused"; title: string; lines: string[]; moduleId?: string; name?: string };
 export const moduleNoticeDurationMs: number;
+export const moduleRefusalDurationMs: number;
+export function closesOnTap(display?: Partial<KioskDisplay>): boolean;
+export function moduleRefusalRows(display?: Partial<KioskDisplay>): { heading: string; lines: string[] };
+export function displayTimeLeft(display: Partial<KioskDisplay> | undefined, now: number): number;
 export function refusalOverrides(notice: KioskDisplay): Partial<KioskDisplay>;
 export type AttendanceNotice = { noticeTitle?: string; noticeLines?: string[]; noticeTone?: "warn"; durationMs?: number };
 export function attendanceNoticeFrom(result?: { action?: "check_in" | "check_out"; duplicate?: boolean; notices?: unknown }): AttendanceNotice;

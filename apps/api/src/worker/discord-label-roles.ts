@@ -4,9 +4,26 @@ import { HttpError } from "../http-error.ts";
 import { isTwoWayPaused, twoWayPausedMessage } from "../discord-label-two-way.ts";
 import { DiscordPermissionError, type Principal, type Role, sha256 } from "./core.ts";
 import { discordRequest } from "./discord-core.ts";
+import { maintenanceSql } from "../web-updates.ts";
 
 export type DiscordLabelMapping = { labelId: string; labelName: string; active: number; guildId: string; roleId: string; roleName: string; createdAt: string; syncDirection?: "to_discord" | "two_way"; twoWayEnabledAt?: string | null; twoWayCheckedAt?: string | null; twoWayError?: string | null; twoWayPaused?: boolean };
-export type DiscordGuildRole = { id: string; name: string; position: number; permissions: string; managed?: boolean };
+export type DiscordGuildRole = { id: string; name: string; position: number; permissions: string; managed?: boolean; color?: number };
+/** A role's color as Discord's 24-bit RGB integer; 0 is Discord's "no color", and anything else Discord sends counts as 0. */
+export const discordRoleColor = (role: DiscordGuildRole): number => Number.isInteger(role.color) && (role.color as number) >= 0 && (role.color as number) <= 0xffffff ? role.color as number : 0;
+/**
+ * Copies each linked role's color from one read of the server's roles. One statement that writes only the links whose
+ * color changed. A linked role missing from Discord's answer (deleted) gets 0, no color. It writes nothing while an
+ * installation update has suspended writes, because the GETs that run it are not suspended and the update compares data.
+ */
+export function discordRoleColorStatement(db: D1Database, access: DiscordRoleAccess, guildId: string) {
+  const colors = JSON.stringify(Object.fromEntries(access.roles.map((role) => [role.id, discordRoleColor(role)])));
+  const color = "COALESCE((SELECT j.value FROM json_each(?) j WHERE j.key = role_id), 0)";
+  return db.prepare(`UPDATE discord_label_role_mappings SET role_color = ${color} WHERE installation_id = 'primary' AND guild_id = ? AND role_color IS NOT ${color} AND NOT EXISTS (${maintenanceSql})`).bind(colors, guildId, colors);
+}
+/** `#rrggbb` for a color other than 0, else null. */
+export const hexColor = (color: number): string | null => color > 0 ? `#${color.toString(16).padStart(6, "0")}` : null;
+/** The SQL for a label's role color as `#rrggbb`, or NULL when the label has no linked role or the role has no color. `l` is member_labels. */
+export const labelColorSql = "(SELECT printf('#%06x', x.role_color) FROM discord_label_role_mappings x WHERE x.installation_id = l.installation_id AND x.label_id = l.id AND x.role_color > 0)";
 type DiscordGuildMember = { user?: { id?: string; username?: string }; nick?: string | null; roles?: string[] };
 type DiscordRoleChange = { discordUserId: string; displayName: string; memberId?: string };
 export type DiscordRoleSnapshot = { mapping: DiscordLabelMapping; sourceFingerprint: string; fingerprint: string; additions: DiscordRoleChange[]; removals: DiscordRoleChange[]; unpaired: { memberId: string; name: string }[]; absent: { memberId: string; name: string; discordUserId: string }[]; inactive: { memberId: string; name: string; discordUserId?: string }[]; roleName: string; memberCount: number };

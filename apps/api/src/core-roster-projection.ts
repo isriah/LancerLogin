@@ -11,16 +11,20 @@ export async function activeRosterIdentity(db: D1Database, installationId: strin
   return db.prepare("SELECT id,external_id AS externalId,first_name AS firstName,last_name AS lastName,email FROM members WHERE installation_id=? AND id=? AND active=1").bind(installationId, memberId).first<{ id: string; externalId: string; firstName: string; lastName: string; email: string | null }>();
 }
 
-/** One roster label (SDK 1.11.0). `active` is false for a label an Admin archived: it keeps its history but is not offered. */
-export type RosterLabel = { id: string; name: string; active: boolean };
+/**
+ * One roster label (SDK 1.11.0). `active` is false for a label an Admin archived: it keeps its history but is not offered.
+ * `color` (SDK 1.14.0) is the linked Discord role's color as `#rrggbb`, or null when the label has no linked role or the
+ * role has no color. Show it with `LabelChip` from `@lancerlogin/module-sdk/dashboard`, never as text color.
+ */
+export type RosterLabel = { id: string; name: string; active: boolean; color: string | null };
 
 /**
  * Every roster label of the installation, including labels no member holds yet, ordered by name (at most 500). For a
  * module setting that refers to labels: store the ID, which survives a rename. One D1 query.
  */
 export async function listLabels(db: D1Database, installationId: string): Promise<RosterLabel[]> {
-  const rows = await db.prepare("SELECT id,name,active FROM member_labels WHERE installation_id=? ORDER BY name COLLATE NOCASE,id LIMIT 500").bind(installationId).all<{ id: string; name: string; active: number }>();
-  return (rows.results ?? []).map((row) => ({ id: row.id, name: row.name, active: Number(row.active) === 1 }));
+  const rows = await db.prepare("SELECT l.id,l.name,l.active,(SELECT printf('#%06x',x.role_color) FROM discord_label_role_mappings x WHERE x.installation_id=l.installation_id AND x.label_id=l.id AND x.role_color>0) AS color FROM member_labels l WHERE l.installation_id=? ORDER BY l.name COLLATE NOCASE,l.id LIMIT 500").bind(installationId).all<{ id: string; name: string; active: number; color: string | null }>();
+  return (rows.results ?? []).map((row) => ({ id: row.id, name: row.name, active: Number(row.active) === 1, color: row.color ?? null }));
 }
 
 /** One dated label change with the label's name, in the order changes take effect (effective date, then creation, then id). */

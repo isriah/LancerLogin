@@ -86,15 +86,42 @@ for (const viewport of dashboardConformanceReferences.viewports) {
     await expect(blockRecontests).toBeChecked();
     await expect(card.getByText("Discord channel manager settings saved.")).toBeVisible();
     const anomalyReports = card.locator(".discord-anomaly-reports");
-    await expect(anomalyReports.getByRole("switch", { name: /^Private anomaly reports are/ })).toBeChecked();
+    await expect(anomalyReports.getByRole("switch", { name: /^Private attendance reports are/ })).toBeChecked();
     await expect(anomalyReports.getByLabel("Private report channel ID")).toHaveValue("323456789012345678");
     await anomalyReports.getByLabel("Private report channel ID").fill("423456789012345678");
-    await anomalyReports.getByRole("button", { name: "Save anomaly reports" }).click();
-    await expect(card.getByText("Private anomaly report settings saved.")).toBeVisible();
+    await anomalyReports.getByRole("button", { name: "Save attendance reports" }).click();
+    await expect(card.getByText("Private attendance report settings saved.")).toBeVisible();
     expect(anomalySettings).toEqual({ enabled: true, channelId: "423456789012345678" });
     await expectResponsiveFit(page, responsiveFit);
   });
 }
+
+test("the attendance report's label picker applies to the form without saving it", async ({ page }) => {
+  await useSettingsContext(page);
+    await page.route("**/admin/integrations", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ integrations: [{ provider: "google", enabled: false, saved: false, configured: false, state: "disabled" }, { provider: "google_calendar", enabled: false, saved: false, authorized: false, configured: false, state: "disabled" }, { provider: "resend", enabled: false, saved: false, configured: false, state: "disabled" }, { provider: "discord", enabled: true, saved: true, configured: true, state: "configured" }] }) }));
+    await page.route("**/admin/integrations/discord/channel-manager", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: route.request().method() === "PATCH" ? route.request().postData() ?? "{}" : JSON.stringify({ enabled: true, contestWindowHours: 36 }) }));
+  const patches: Record<string, unknown>[] = [];
+  await page.route("**/admin/integrations/discord/anomaly-reports", async (route) => {
+    if (route.request().method() === "PATCH") patches.push(route.request().postDataJSON() as Record<string, unknown>);
+    await route.fulfill({ status: 200, contentType: "application/json", body: route.request().method() === "PATCH" ? route.request().postData() ?? "{}" : JSON.stringify({ enabled: true, channelId: "323456789012345678", options: { present: false, absent: false, excused: false, anomalies: true, groupByLabels: false, groupLabelIds: [], showTimes: true, markDiscord: true } }) });
+  });
+  await page.route("**/labels", (route) => route.fulfill({ json: { labels: [{ id: "build", name: "Test Build Team", active: true }, { id: "code", name: "Test Programming Team", active: true }] } }));
+  await page.goto("/settings/integrations");
+  const card = page.locator(".integration-card").filter({ hasText: "Discord bot" });
+  await card.getByText("Manage configuration", { exact: true }).click();
+  const reports = card.locator(".discord-anomaly-reports");
+  await reports.getByRole("checkbox", { name: "Group by label" }).check();
+  await reports.getByRole("button", { name: "Add labels…" }).click();
+  const picker = page.getByRole("dialog", { name: "Labels to group by" });
+  await picker.getByRole("checkbox", { name: "Test Build Team" }).check();
+  await picker.getByRole("button", { name: "Apply" }).click();
+  await expect(picker).toBeHidden();
+  await expect(reports.getByRole("list", { name: "Labels to group by" })).toContainText("Test Build Team");
+  expect(patches, "Apply changes the form only").toEqual([]);
+  await reports.getByRole("button", { name: "Save attendance reports" }).click();
+  await expect(card.getByText("Private attendance report settings saved.")).toBeVisible();
+  expect(patches).toMatchObject([{ options: { groupByLabels: true, groupLabelIds: ["build"] } }]);
+});
 
 test("unsaved Discord settings survive the reloads that run while a Discord verification waits", async ({ page }) => {
   await useSettingsContext(page);

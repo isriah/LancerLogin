@@ -58,7 +58,7 @@
 // stay. Every write of a pass checks the run id and cursor it read, so a pass that started before a restore changes
 // nothing after it and cannot mark the new run complete. The audit entry travels in entire-installation backups.
 import { evaluateAttendance, localDate, participationStartDate, type AttendanceRule, type LabelChange, type Observation, type PolicyLabel, type PolicyMeeting, type PolicyMember } from "./attendance-policy.ts";
-import { attendanceClosesAt, attendanceDisposition } from "./attendance-lifecycle.ts";
+import { attendanceClosesAt, attendanceDisposition, requireCheckOutSql } from "./attendance-lifecycle.ts";
 import type { D1Database, D1Statement } from "./d1-usage.ts";
 
 /** Members with a stored date equal to their created_at date that one pass examines. */
@@ -159,7 +159,7 @@ async function candidatePolicies(db: D1Database, timeZone: string, candidates: {
       FROM meetings mt WHERE mt.installation_id = ? AND mt.deleted_at IS NULL AND ${inWindow} ORDER BY mt.starts_at DESC`).bind(installation, window.from, window.to)),
     ...perCandidate.flatMap(({ item, window }) => [
       db.prepare("SELECT member_id AS memberId, label_id AS labelId, action, effective_date AS effectiveDate, created_at AS createdAt FROM member_label_changes WHERE installation_id = ? AND member_id = ? ORDER BY effective_date, created_at, id").bind(installation, item.row.id),
-      db.prepare(`SELECT e.meeting_id AS meetingId, e.action, e.occurred_at AS occurredAt FROM attendance_events e JOIN meetings mt ON mt.id = e.meeting_id AND mt.installation_id = e.installation_id
+      db.prepare(`SELECT e.meeting_id AS meetingId, e.action, e.occurred_at AS occurredAt, ${requireCheckOutSql("mt")} AS requireCheckOut FROM attendance_events e JOIN meetings mt ON mt.id = e.meeting_id AND mt.installation_id = e.installation_id
         WHERE e.installation_id = ? AND e.member_id = ? AND mt.deleted_at IS NULL AND ${inWindow} ORDER BY e.occurred_at, e.id`).bind(installation, item.row.id, window.from, window.to),
       db.prepare(`SELECT c.meeting_id AS meetingId, c.disposition, c.reason FROM attendance_corrections c JOIN meetings mt ON mt.id = c.meeting_id AND mt.installation_id = c.installation_id
         WHERE c.installation_id = ? AND c.member_id = ? AND mt.deleted_at IS NULL AND ${inWindow} ORDER BY c.created_at, c.id`).bind(installation, item.row.id, window.from, window.to),
@@ -173,13 +173,13 @@ async function candidatePolicies(db: D1Database, timeZone: string, candidates: {
   const policies = new Map<string, StartCorrectionPolicy>();
   perCandidate.forEach(({ item, window }, index) => {
     const base = 3 + windowList.length + index * 3; const memberId = item.row.id;
-    type Event = { meetingId: string; action: "check_in" | "check_out"; occurredAt: string };
+    type Event = { meetingId: string; action: "check_in" | "check_out"; occurredAt: string; requireCheckOut: number };
     const events = new Map<string, Event[]>(); for (const event of rows<Event>(base + 1)) events.set(event.meetingId, [...(events.get(event.meetingId) ?? []), event]);
     // The newest correction of a meeting decides, as loadPolicyData reads them.
     const corrections = new Map<string, { disposition: "present" | "absent" | "excused"; reason: string }>(); for (const correction of rows<{ meetingId: string; disposition: "present" | "absent" | "excused"; reason: string }>(base + 2)) corrections.set(correction.meetingId, correction);
     const observations: Observation[] = [...new Set([...events.keys(), ...corrections.keys()])].map((meetingId) => {
       const own = events.get(meetingId) ?? []; const correction = corrections.get(meetingId);
-      return { meetingId, memberId, disposition: attendanceDisposition(own, correction?.disposition), checkedInAt: own.find((event) => event.action === "check_in")?.occurredAt, checkedOutAt: own.find((event) => event.action === "check_out")?.occurredAt, reason: correction?.reason };
+      return { meetingId, memberId, disposition: attendanceDisposition(own, correction?.disposition, own[0]?.requireCheckOut ?? 1), checkedInAt: own.find((event) => event.action === "check_in")?.occurredAt, checkedOutAt: own.find((event) => event.action === "check_out")?.occurredAt, reason: correction?.reason };
     });
     policies.set(memberId, { labels, rules, changes: rows<LabelChange>(base), meetings: meetingsByWindow.get(window.from + window.to) ?? [], observations, timeZone, recentDays: settings?.recentDays ?? 30, policyActivatedOn: settings?.policyActivatedOn ?? null, ...(now ? { now } : {}) });
   });

@@ -134,6 +134,9 @@ test("a restore writes rows in multi-row statements within D1's 100 bound parame
     INSERT INTO attendance_events(id,installation_id,member_id,meeting_id,source,occurred_at,action) SELECT 'test-out-'||m.id,'primary',m.id,'test-meeting','manual','2026-03-02T20:00:00.000Z','check_out' FROM members m WHERE m.id LIKE 'test-member-%';`);
   const tables = ["members", "meetings", "attendance_events", "users", "organization_settings"];
   const snapshot = () => Object.fromEntries(tables.map((table) => [table, f.db.rows(`SELECT * FROM ${table} ORDER BY ${table === "organization_settings" ? "installation_id" : "id"}`).map((row) => ({ ...row, session_epoch: undefined }))]));
+  // A meetings backup writes the default onto finished meetings that use it (Require check-out), so the meetings here
+  // choose their own and both scopes reproduce them exactly.
+  f.db.sqlite.exec("UPDATE meetings SET require_check_out = 1");
   const before = snapshot();
   const batches: { sql: string; values: unknown[] }[][] = []; const batch = f.db.batch.bind(f.db);
   (f.db as { batch: typeof f.db.batch }).batch = async (statements) => { batches.push((statements as unknown as { sql: string; values: unknown[] }[]).map(({ sql, values }) => ({ sql, values }))); return batch(statements); };
@@ -145,8 +148,8 @@ test("a restore writes rows in multi-row statements within D1's 100 bound parame
     const statements = batches.find((entry) => entry.some(({ sql }) => /^INSERT INTO attendance_events /.test(sql)))!;
     assert.ok(statements.every(({ values }) => values.length <= 100), "no statement binds more than 100 parameters");
     const events = statements.filter(({ sql }) => /^INSERT INTO attendance_events /.test(sql));
-    // 120 events of 9 columns: 11 rows fill a statement (99 parameters), so 10 full statements and one of 10 rows.
-    assert.deepEqual(events.map(({ values }) => values.length / 9), [...Array.from({ length: 10 }, () => 11), 10], scope);
+    // 120 events of 10 columns: 10 rows fill a statement (100 parameters), so 12 full statements.
+    assert.deepEqual(events.map(({ values }) => values.length / 10), Array.from({ length: 12 }, () => 10), scope);
     assert.deepEqual(snapshot(), before, `${scope} restore reproduces every row`);
   }
 });

@@ -38,6 +38,31 @@ export function omitContestResubmissionFields(backup: any) {
   const extracted = extractedModuleOwnership(backup.scope, backup.schemaVersion);
   if (backup.ownership?.modules) for (const module of extracted) if (!backup.ownership.modules.some((item: { id: string }) => item.id === module.id)) backup.ownership.modules.push(module);
   if (backup.tables) for (const table of extractedModuleTables(backup.scope, backup.schemaVersion)) backup.tables[table] ??= [];
+  // The attendance report's options travel in entire-installation backups from schema 58 (migration 0116).
+  if (backup.schemaVersion < 58) {
+    for (const row of backup.tables?.organization_settings ?? []) delete row.discord_report_options;
+    for (const module of backup.ownership?.modules ?? []) for (const field of module.sharedFields ?? []) {
+      if (field.table === "organization_settings") field.columns = field.columns.filter((column: string) => column !== "discord_report_options");
+    }
+  }
+  // Discord check-in travels from schema 57 (migration 0115): the organization default, each meeting's own choice and
+  // whether an event came through Discord.
+  if (backup.schemaVersion < 57) {
+    for (const row of backup.tables?.organization_settings ?? []) delete row.discord_check_in;
+    for (const row of backup.tables?.meetings ?? []) delete row.discord_check_in;
+    for (const row of backup.tables?.attendance_events ?? []) delete row.via;
+    for (const module of backup.ownership?.modules ?? []) for (const field of module.sharedFields ?? []) {
+      if (field.table === "organization_settings") field.columns = field.columns.filter((column: string) => column !== "discord_check_in");
+    }
+  }
+  // Require check-out travels from schema 56 (migration 0114): the organization default and each meeting's own choice.
+  if (backup.schemaVersion < 56) {
+    for (const row of backup.tables?.organization_settings ?? []) delete row.require_check_out;
+    for (const row of backup.tables?.meetings ?? []) delete row.require_check_out;
+    for (const module of backup.ownership?.modules ?? []) for (const field of module.sharedFields ?? []) {
+      if (field.table === "organization_settings") field.columns = field.columns.filter((column: string) => column !== "require_check_out");
+    }
+  }
   // People matching's settings travel in entire-installation backups from schema 55 (migration 0110), with Core's own
   // Notion databases, which older backups never held.
   if (backup.schemaVersion < 55) {

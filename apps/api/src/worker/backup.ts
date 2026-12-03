@@ -21,7 +21,7 @@ export const tableColumns = {
   platform_module_assignment_revisions: ["installation_id", "user_id", "revision"],
   platform_module_assignments: ["installation_id", "user_id", "module_id", "capabilities_json"],
   platform_module_setup_progress: ["installation_id", "module_id", "step_id", "setup_version", "outcome", "completed_at", "completed_by"],
-  organization_settings: ["installation_id", "organization_name", "subtitle", "logo_data", "primary_color", "secondary_color", "appearance", "time_zone", "late_scan_minutes", "logo_backdrop", "discord_contest_window_hours", "discord_channel_manager_enabled", "attendance_reporting_starts_on", "anomaly_late_threshold_minutes", "anomaly_early_threshold_minutes", "discord_anomaly_reports_enabled", "discord_anomaly_report_channel_id", "discord_anomaly_reports_enabled_at", "attendance_recent_days", "attendance_policy_activated_on", "kiosk_authentication_method", "discord_block_recontests_after_rejection", "pin_lockout_enabled", "pin_lockout_attempts", "pin_lockout_minutes", "early_scan_minutes"],
+  organization_settings: ["installation_id", "organization_name", "subtitle", "logo_data", "primary_color", "secondary_color", "appearance", "time_zone", "late_scan_minutes", "logo_backdrop", "discord_contest_window_hours", "discord_channel_manager_enabled", "attendance_reporting_starts_on", "anomaly_late_threshold_minutes", "anomaly_early_threshold_minutes", "discord_anomaly_reports_enabled", "discord_anomaly_report_channel_id", "discord_anomaly_reports_enabled_at", "attendance_recent_days", "attendance_policy_activated_on", "kiosk_authentication_method", "discord_block_recontests_after_rejection", "pin_lockout_enabled", "pin_lockout_attempts", "pin_lockout_minutes", "early_scan_minutes", "require_check_out", "discord_check_in", "discord_report_options"],
   module_report_baselines: ["installation_id", "module_id", "starts_on", "revision", "updated_at"],
   user_walkthroughs: ["installation_id", "user_id", "page_id", "content_version", "status", "step_id", "updated_at"],
   users: ["id", "installation_id", "email", "local_username", "password_hash", "failed_login_count", "locked_until", "role", "active", "created_at", "member_id", "debug_mode"],
@@ -35,10 +35,10 @@ export const tableColumns = {
   saved_report_views: ["id", "installation_id", "owner_user_id", "scope", "name", "definition_json", "revision", "created_by", "updated_by", "created_at", "updated_at"],
   saved_report_tabs: ["installation_id", "user_id", "report_view_id", "position", "pinned_at"],
   meeting_weight_categories: ["id", "installation_id", "name", "weight", "minimum_duration_minutes", "position", "active", "created_by", "created_at", "updated_at"],
-  meetings: ["id", "installation_id", "title", "starts_at", "ends_at", "required", "notes", "created_by", "created_at", "is_test", "series_id", "recurrence_frequency", "recurrence_until", "recurrence_sequence", "deleted_at", "weight_category_id", "weight_category_name", "attendance_weight", "audience_mode"],
+  meetings: ["id", "installation_id", "title", "starts_at", "ends_at", "required", "notes", "created_by", "created_at", "is_test", "series_id", "recurrence_frequency", "recurrence_until", "recurrence_sequence", "deleted_at", "weight_category_id", "weight_category_name", "attendance_weight", "audience_mode", "require_check_out", "discord_check_in"],
   meeting_audience_labels: ["installation_id", "meeting_id", "label_id"],
   meeting_templates: ["id", "installation_id", "name", "title", "start_time", "duration_minutes", "required", "notes", "recurrence_frequency", "recurrence_duration_days", "created_by", "created_at", "updated_at"],
-  attendance_events: ["id", "installation_id", "member_id", "meeting_id", "source", "occurred_at", "kiosk_event_id", "created_by", "action"],
+  attendance_events: ["id", "installation_id", "member_id", "meeting_id", "source", "occurred_at", "kiosk_event_id", "created_by", "action", "via"],
   attendance_corrections: ["id", "installation_id", "member_id", "meeting_id", "disposition", "reason", "created_by", "created_at"],
   setup_progress: ["installation_id", "step", "completed_at", "completed_by"],
   pairing_codes: ["id", "installation_id", "code_hash", "expires_at", "redeemed_at", "created_by", "created_at", "purpose", "kiosk_kind", "kiosk_name"],
@@ -122,12 +122,33 @@ export const safeBackupValue = (value: unknown) => value === null || typeof valu
 // place never travel: after a restore an Admin verifies the databases again and the next sync rebuilds the copy.
 // A restore always brings people matching back in dry-run, whatever the backup held (restore.ts).
 // Older backups restore with people matching off, in dry-run and with no databases chosen for it.
-export const backupSchemaVersion = 55;
+// Schema 56: Require check-out (migration 0114): the organization default (organization_settings.require_check_out) in
+// entire-installation backups, and each meeting's own choice (meetings.require_check_out, NULL for the default) wherever
+// meetings travel. Older backups restore with the default on and every meeting on the default, as the upgrade gives
+// existing installations.
+// Schema 57: Discord check-in (migration 0115): the organization default (organization_settings.discord_check_in) in
+// entire-installation backups, each meeting's own choice (meetings.discord_check_in, NULL for the default) and whether
+// each attendance event came through Discord (attendance_events.via) wherever they travel. Older backups restore with the
+// default off, every meeting on it and no event marked as Discord. Check-in codes and wrong-code counts are short-lived
+// and never travel.
+// Schema 58: the private attendance report's options (organization_settings.discord_report_options, migration 0116) in
+// entire-installation backups. Older backups restore with '{}', the report as it was: anomalies only.
+export const backupSchemaVersion = 58;
 /** Exported values computed from other columns: a label paused after a restore is still two-way in a backup. */
 const backupColumnExpressions: Partial<Record<BackupTable, Record<string, string>>> = {
   discord_label_role_mappings: { sync_direction: `CASE WHEN sync_direction = 'to_discord' AND two_way_error = '${twoWayRestorePaused}' THEN 'two_way' ELSE sync_direction END` },
 };
-const backupSelectColumns = (table: BackupTable) => tableColumns[table].map((column) => { const expression = backupColumnExpressions[table]?.[column]; return expression ? `${expression} AS ${column}` : column; }).join(", ");
+/**
+ * Expressions for meetings-scope backups only, which carry no organization settings. A meeting on the default whose
+ * attendance has closed carries the default it was finished under, so the backup restored where the default differs keeps
+ * its results (as changing the default does, organization.ts). Entire-installation backups carry the default itself, so
+ * their meetings stay exactly as stored.
+ */
+const meetingsScopeColumnExpressions: Partial<Record<BackupTable, Record<string, string>>> = {
+  meetings: { require_check_out: `CASE WHEN require_check_out IS NULL AND julianday(ends_at) + COALESCE((SELECT s.late_scan_minutes FROM organization_settings s WHERE s.installation_id = meetings.installation_id), 30) / 1440.0 <= julianday('now') THEN (SELECT s.require_check_out FROM organization_settings s WHERE s.installation_id = meetings.installation_id) ELSE require_check_out END` },
+};
+const columnExpressions = (scope: BackupScope, table: BackupTable) => scope === "meetings" ? { ...backupColumnExpressions[table], ...meetingsScopeColumnExpressions[table] } : backupColumnExpressions[table];
+const backupSelectColumns = (scope: BackupScope, table: BackupTable) => tableColumns[table].map((column) => { const expression = columnExpressions(scope, table)?.[column]; return expression ? `${expression} AS ${column}` : column; }).join(", ");
 export const backupEnvelopeFormat = "lancerlogin-community-modular";
 export const backupEnvelopeVersion = 1;
 /** Installed plugin modules. Their portable rows travel in the `externalModules` section, outside the first-party Core envelope. */
@@ -142,7 +163,7 @@ export function backupOwnership(scope: BackupScope, schemaVersion = backupSchema
     contractVersion: module.contractVersion,
     backupVersion: module.backup.version,
     tables: scoped.filter((table) => backupTableOwner(table) === module.id),
-    sharedFields: module.persistence.sharedFields.filter((field) => scoped.includes(field.table as BackupTable)).map(field => ({ ...field, columns: field.columns.filter(column => (schemaVersion >= 41 || column !== "discord_block_recontests_after_rejection") && (schemaVersion >= 51 || column !== "early_scan_minutes")) })),
+    sharedFields: module.persistence.sharedFields.filter((field) => scoped.includes(field.table as BackupTable)).map(field => ({ ...field, columns: field.columns.filter(column => (schemaVersion >= 41 || column !== "discord_block_recontests_after_rejection") && (schemaVersion >= 51 || column !== "early_scan_minutes") && (schemaVersion >= 56 || column !== "require_check_out") && (schemaVersion >= 57 || column !== "discord_check_in") && (schemaVersion >= 58 || column !== "discord_report_options")) })),
     transientAuthority: module.persistence.transientAuthority.filter((field) => scoped.includes(field.table as BackupTable)),
   }));
   // Backups made before a module moved into a plugin recorded it as first-party; their ownership metadata still matches exactly.
@@ -159,7 +180,7 @@ export async function backupData(request: Request, env: Env): Promise<Response> 
   const tables = tablesForScope(scope).filter((table) => backupTableAt(table, backupSchemaVersion));
   const external = scope === "installation" ? externalModuleExport(db, installedExternalBackupModules) : undefined;
   const results = await db.batch([
-    ...tables.map((table) => db.prepare(`SELECT ${backupSelectColumns(table)} FROM ${table} WHERE ${table === "installations" ? "id = 'primary'" : "installation_id = 'primary'"}`)),
+    ...tables.map((table) => db.prepare(`SELECT ${backupSelectColumns(scope, table)} FROM ${table} WHERE ${table === "installations" ? "id = 'primary'" : "installation_id = 'primary'"}`)),
     ...(external?.statements ?? []),
     ...(scope === "roster" ? [db.prepare("SELECT attendance_recent_days AS recentDays, attendance_policy_activated_on AS policyActivatedOn FROM organization_settings WHERE installation_id = 'primary'")] : []),
   ]);
@@ -210,7 +231,7 @@ export async function backupSessions(request: Request, env: Env, pathname: strin
     const external = scope === "installation" ? installedExternalBackupModules : [];
     const externalTables = external.flatMap(({ definition, adapter }) => Object.entries(adapter?.tables ?? {}).map(([table, columns]) => ({ module: definition.id, table, columns })));
     const sources: (BackupSource & { module?: string })[] = [
-      ...tables.map((table) => ({ table, columns: tableColumns[table], expressions: backupColumnExpressions[table], where: `${table === "installations" ? "id = 'primary'" : "installation_id = 'primary'"}${(moduleKeyedTables as readonly string[]).includes(table) ? ` AND module_id IN (${table === "notion_bindings" ? `${bundled ? `${bundled}, ` : ""}'${coreNotionModuleId}'` : bundled})` : ""}` })),
+      ...tables.map((table) => ({ table, columns: tableColumns[table], expressions: columnExpressions(scope, table), where: `${table === "installations" ? "id = 'primary'" : "installation_id = 'primary'"}${(moduleKeyedTables as readonly string[]).includes(table) ? ` AND module_id IN (${table === "notion_bindings" ? `${bundled ? `${bundled}, ` : ""}'${coreNotionModuleId}'` : bundled})` : ""}` })),
       ...externalTables.map(({ module, table, columns }) => ({ module, table, columns, where: "installation_id = 'primary'" })),
     ];
     const session = await createBackupSession(db, {

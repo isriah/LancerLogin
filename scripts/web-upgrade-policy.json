@@ -565,6 +565,21 @@
       "name": "0113_notion_people_labels.sql",
       "sha256": "98042c597d23ec2ee7f6460ee7389b8eb216f784dcd7e6cb92248d139bc0fc31",
       "forwardCompatible": true
+    },
+    {
+      "name": "0114_require_check_out.sql",
+      "sha256": "308e7eefd1333461c3cacf68d60511cba4f96a7c9d771d817bb55cff13bf00e6",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0115_discord_check_in.sql",
+      "sha256": "a30ef496c71910abf072826cb0a622ecfe0de3cbdf5fb50e210035f09ead193b",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0116_discord_report_options.sql",
+      "sha256": "bb026472b0440c4185910c844f44f1447d659289d4ddce63b59cb18596834b0e",
+      "forwardCompatible": true
     }
   ]
 }

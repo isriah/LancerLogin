@@ -33,9 +33,9 @@ export type Role = "admin" | "operator";
 export type Principal = { userId: string; role: Role; expiresAt: number; authenticatedAt?: number; epoch?: number };
 export type AuthMode = "google" | "local" | "both";
 export type BootstrapInput = { setupCode?: string; organizationName?: string; timeZone?: string; authMode?: AuthMode; adminEmail?: string; localUsername?: string; localPasswordKey?: unknown; localPassword?: unknown; googleClientId?: string; googleClientSecret?: string; telemetryAccepted?: boolean };
-export type BrandingInput = { organizationName?: string; subtitle?: string | null; logoData?: string | null; primaryColor?: string; secondaryColor?: string; appearance?: "system" | "themed" | "light" | "dark"; logoBackdrop?: "auto" | "light" | "dark" | "none"; lateScanMinutes?: number; earlyScanMinutes?: number; discordContestWindowHours?: number; attendanceReportingStartsOn?: string | null; anomalyLateThresholdMinutes?: number; anomalyEarlyThresholdMinutes?: number };
+export type BrandingInput = { organizationName?: string; subtitle?: string | null; logoData?: string | null; primaryColor?: string; secondaryColor?: string; appearance?: "system" | "themed" | "light" | "dark"; logoBackdrop?: "auto" | "light" | "dark" | "none"; lateScanMinutes?: number; earlyScanMinutes?: number; discordContestWindowHours?: number; attendanceReportingStartsOn?: string | null; anomalyLateThresholdMinutes?: number; anomalyEarlyThresholdMinutes?: number; requireCheckOut?: boolean; discordCheckIn?: "off" | "on" | "code" };
 export type DiscordChannelManagerInput = { enabled?: boolean; contestWindowHours?: number; blockRecontestsAfterRejection?: boolean };
-export type DiscordAnomalyReportsInput = { enabled?: boolean; channelId?: string | null };
+export type DiscordAnomalyReportsInput = { enabled?: boolean; channelId?: string | null; options?: unknown };
 /**
  * `refreshTokenExpiresAt` is when the refresh token stops working, from the refresh_token_expires_in Google returns
  * with a time-limited grant (for example an OAuth app still in Testing, whose tokens last seven days). Absent when
@@ -54,7 +54,7 @@ export function googleCalendarReauthorizationRequired(record: { authorizedAt?: s
 }
 export type MemberInput = { memberId?: string; firstName?: string; lastName?: string; email?: string | null; discordUserId?: string | null };
 export type RecurrenceFrequency = "daily" | "weekly" | "biweekly" | "monthly";
-export type MeetingInput = { meetingId?: string; title?: string; startsAt?: string; endsAt?: string | null; required?: boolean; notes?: string | null; weightCategoryId?: string | null; audienceMode?: "all" | "labels"; audienceLabelIds?: string[]; impactToken?: string; recurrence?: { frequency?: RecurrenceFrequency; until?: string } };
+export type MeetingInput = { meetingId?: string; title?: string; startsAt?: string; endsAt?: string | null; required?: boolean; notes?: string | null; weightCategoryId?: string | null; audienceMode?: "all" | "labels"; audienceLabelIds?: string[]; requireCheckOut?: boolean | null; discordCheckIn?: "off" | "on" | "code" | null; impactToken?: string; recurrence?: { frequency?: RecurrenceFrequency; until?: string } };
 export type MeetingWeightCategory = { id: string; name: string; weight: number; minimumDurationMinutes?: number | null; position: number; active: number | boolean };
 export type MeetingWeightCategoryInput = { name?: string; weight?: number; minimumDurationMinutes?: number | null; active?: boolean };
 export type KioskCommandType = "reload_display" | "restart_service" | "reboot" | "reset_network_pin" | "install_latest" | "erase_unlinked_fingerprints";

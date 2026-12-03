@@ -51,7 +51,7 @@ function fakeNotion(answers: (call: Call) => Answer | undefined) {
 const declaration: ModuleNotionDefinition = {
   users: ["list", "retrieve"],
   bindings: [
-    { id: "orders", label: "Ordering database", reason: "Part requests are added here", required: true, kind: "data_source", operations: ["retrieve", "query", "pages.create", "pages.retrieve", "pages.update", "pages.trash", "comments.create"] },
+    { id: "orders", label: "Ordering database", reason: "Part requests are added here", required: true, kind: "data_source", operations: ["retrieve", "query", "pages.create", "pages.retrieve", "pages.update", "pages.trash", "pages.content", "comments.create"] },
     { id: "people", label: "People database", reason: "Names are read from here", required: false, kind: "data_source", operations: ["query"] },
   ],
 };
@@ -93,6 +93,9 @@ test("the client sends one versioned request with the token only in its header a
   assert.equal(notionVersion, "2026-03-11"); assert.equal(notionTimeoutMs, 20_000);
   // Only the API families Core uses can be addressed, and nothing is sent for anything else.
   for (const path of ["/search", "/blocks/x/children", "/oauth/token", "pages", "/pages/../search"]) await rejectsWith(notionRequest(notion.fetch, token, { path }), "notion_unsupported");
+  // A page's blocks can be read, never changed or deleted.
+  for (const method of ["PATCH", "DELETE", "POST"]) await rejectsWith(notionRequest(notion.fetch, token, { path: `/blocks/${uuid("a", 1)}/children`, method }), "notion_unsupported");
+  await rejectsWith(notionRequest(notion.fetch, token, { path: `/blocks/${uuid("a", 1)}` }), "notion_unsupported");
   assert.equal(notion.calls.length, 1);
 });
 
@@ -296,6 +299,46 @@ test("a page Core returned is acted on directly; any other page costs one read, 
   assert.deepEqual(audits.map((audit) => audit.metadata), ["pages.update", "pages.trash", "comments.create", "pages.retrieve"].map((operation) => ({ moduleId: "part-requests", binding: "orders", operation, reason: "page-outside-binding" })));
   assert.ok(audits.every((audit) => audit.actor_user_id === null && audit.target_id === "notion" && !audit.metadata_json.includes(page(9))));
   await assert.rejects(service.updatePage("orders", "not-a-page", { properties: { Qty: {} } }), (error: unknown) => error instanceof HttpError && error.status === 400);
+});
+
+test("a row's body is read only with pages.content and only from the binding's database; a create can carry a body", async () => {
+  const blocks = [{ object: "block", id: uuid("b", 1), type: "to_do", has_children: false, to_do: { rich_text: [{ type: "text", plain_text: "Synthetic step", text: { content: "Synthetic step" } }], checked: true } }];
+  const fixture = setup((call) => {
+    if (call.path === `/data_sources/${ordersSource}/query`) return { status: 200, body: { results: [pageIn(page(1), ordersSource)], has_more: false } };
+    if (call.path.startsWith(`/blocks/${page(1)}/children`) || call.path.startsWith(`/blocks/${page(3)}/children`)) return { status: 200, body: { object: "list", results: blocks, has_more: true, next_cursor: "block-cursor-2" } };
+    if (call.path === `/pages/${page(3)}`) return { status: 200, body: pageIn(page(3), ordersSource) };
+    if (call.path === `/pages/${page(9)}`) return { status: 200, body: pageIn(page(9), otherSource) };
+    if (call.path === "/pages" && call.method === "POST") return { status: 200, body: pageIn(page(2), ordersSource) };
+    return undefined;
+  });
+  await fixture.connect(); fixture.bind("part-requests", "orders");
+  const service = fixture.service();
+  const sent = () => fixture.notion.calls.map((call) => `${call.method} ${call.path}`);
+  await service.query("orders");
+  let before = sent().length;
+  const read = await service.pageContent("orders", page(1), { pageSize: 50, cursor: "block-cursor-1" });
+  assert.deepEqual([read.results, read.nextCursor], [blocks, "block-cursor-2"]);
+  assert.deepEqual(sent().slice(before), [`GET /blocks/${page(1)}/children?page_size=50&start_cursor=block-cursor-1`], "a row the query returned needs no parent check");
+  before = sent().length;
+  await service.pageContent("orders", page(3));
+  assert.deepEqual(sent().slice(before), [`GET /pages/${page(3)}`, `GET /blocks/${page(3)}/children?page_size=100`], "any other row costs one read of its parent first");
+  await rejectsWith(service.pageContent("orders", page(9)), "notion_out_of_scope");
+  assert.ok(!sent().includes(`GET /blocks/${page(9)}/children?page_size=100`), "another database's body is never read");
+  await assert.rejects(service.pageContent("orders", page(1), { filter: {} } as never), (error: unknown) => error instanceof HttpError && error.status === 400);
+
+  // A create sends the body under Core's own parent; anything but a list of up to 100 blocks is refused first.
+  const children = [{ object: "block", type: "to_do", to_do: { rich_text: [{ type: "text", text: { content: "Synthetic step" } }], checked: false } }];
+  await service.createPage("orders", { properties: { Name: { title: [] } }, children });
+  assert.deepEqual(fixture.notion.calls.at(-1)!.body, { parent: { type: "data_source_id", data_source_id: ordersSource }, properties: { Name: { title: [] } }, children });
+  before = sent().length;
+  for (const bad of [{ properties: { Name: {} }, children: "x" }, { properties: { Name: {} }, children: [1] }, { properties: { Name: {} }, children: Array(101).fill({ type: "paragraph" }) }]) await assert.rejects(service.createPage("orders", bad as never), (error: unknown) => error instanceof HttpError && error.status === 400);
+  assert.equal(sent().length, before);
+
+  // A module that did not declare pages.content can't read a body.
+  const undeclared = fixture.service("part-requests", { notion: { bindings: [{ id: "orders", label: "Ordering database", reason: "Synthetic", required: true, kind: "data_source", operations: ["query"] }] } });
+  before = sent().length;
+  await rejectsWith(undeclared.pageContent("orders", page(1)), "notion_not_declared");
+  assert.equal(sent().length, before);
 });
 
 test("email addresses reach only a module that declared email", async () => {

@@ -1,5 +1,6 @@
 import { type ChangeEvent, useMemo, useRef, useState } from "react";
 import { api } from "./dashboard-api";
+import { findMemberById } from "../../../packages/shared/src/member-lookup.mjs";
 import { downloadCsvTemplate } from "./csv-import.ts";
 import { useFocusAfterRender, useModalFocus } from "./modal-focus";
 import { importedRosterMember, parseRosterText, rosterFieldHelp, rosterFieldLabels, rosterImportPreviewRow, rosterTemplateCsv, validDiscordUserId, type RosterField, type RosterRecord } from "./roster-csv";
@@ -40,7 +41,7 @@ export function RosterImportPanel({ members, onImported, open, onClose, embedded
     const parsed = parseRosterText(csv); const nextErrors = [...parsed.errors]; const nextWarnings = parsed.ignored.length ? [`Ignored columns: ${parsed.ignored.join(", ")}`] : [];
     const seen = new Set<string>(); const values = parsed.hasHeader && nextErrors.length ? [] : parsed.rows.filter(({ rowNumber, member }) => {
       if (!member.memberId || !member.firstName || !member.lastName) nextErrors.push(`Row ${rowNumber} is missing a required value.`);
-      if (seen.has(member.memberId)) nextErrors.push(`Row ${rowNumber} repeats member ID ${member.memberId}.`); seen.add(member.memberId);
+      if (seen.has(member.memberId.toLowerCase())) nextErrors.push(`Row ${rowNumber} repeats member ID ${member.memberId} (member IDs ignore case).`); seen.add(member.memberId.toLowerCase());
       if (member.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(member.email)) nextErrors.push(`Row ${rowNumber} has an invalid email address.`);
       if (member.discordUserId && !validDiscordUserId(member.discordUserId)) nextWarnings.push(`Row ${rowNumber} has an invalid Discord ID. It will be ignored.`);
       return Boolean(member.memberId || member.firstName || member.lastName);
@@ -50,8 +51,11 @@ export function RosterImportPanel({ members, onImported, open, onClose, embedded
     setErrors(nextErrors); setWarnings(nextWarnings); setRecognised(parsed.recognised);
     if (nextErrors.length) { focusAfterRender("roster-import-errors"); return; }
     // Each row shows what the import will store: Email and Discord user ID missing or blank in the file keep their current values.
-    const rows: PreviewRow[] = values.map((member) => rosterImportPreviewRow(existing.get(member.memberId), member));
-    if (mode === "replace") for (const member of members.filter((item) => item.active && !seen.has(item.memberId))) rows.push({ memberId: member.memberId, firstName: member.firstName, lastName: member.lastName, email: member.email, discordUserId: member.discordUserId, status: "Deactivate", accountLinked: Boolean(member.hasDashboardAccess) });
+    // Member IDs ignore case: a row matching a saved member only in case updates that member under its saved ID, as the Worker does.
+    const resolved = new Set<string>();
+    const rows: PreviewRow[] = values.map((member) => { const match = existing.get(member.memberId) ?? findMemberById(members.filter((item) => item.active), member.memberId) ?? findMemberById(members, member.memberId); resolved.add(match?.memberId ?? member.memberId); return rosterImportPreviewRow(match, match ? { ...member, memberId: match.memberId } : member); });
+    // Replace mode deactivates every active member whose saved ID no row resolved to, exactly as the Worker compares them.
+    if (mode === "replace") for (const member of members.filter((item) => item.active && !resolved.has(item.memberId))) rows.push({ memberId: member.memberId, firstName: member.firstName, lastName: member.lastName, email: member.email, discordUserId: member.discordUserId, status: "Deactivate", accountLinked: Boolean(member.hasDashboardAccess) });
     setIncoming(values); setPreview(rows); window.requestAnimationFrame(() => dialog.current?.focus());
   }
   async function confirm() {

@@ -13,6 +13,8 @@ const coreDiscordManagedCommands: DiscordApplicationCommand[] = [
   { name: "pair", type: 1, description: "Link your Discord account to your LancerLogin member ID", options: [{ name: "member-id", description: "Your LancerLogin member ID", type: 3, required: true }] },
   { name: "attendance-report", type: 1, description: "Privately view your current LancerLogin attendance report" },
   { name: "code", type: 1, description: "Get a one-time code to sign in at a kiosk" },
+  { name: "checkin", type: 1, description: "Check in to the meeting that is open now", options: [{ name: "code", description: "The meeting's check-in code, if the host shared one", type: 3, required: false }] },
+  { name: "checkout", type: 1, description: "Check out of the meeting you checked in to" },
   { name: "label", type: 1, description: "Associate a Discord role with a matching LancerLogin label", options: [{ name: "role", description: "Discord role to associate", type: 8, required: true }] },
 ];
 const discordManagedCommands: DiscordApplicationCommand[] = [...coreDiscordManagedCommands, ...bundledModuleRegistry.modules.flatMap((module) => module.discordCommands)];

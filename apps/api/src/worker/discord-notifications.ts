@@ -11,6 +11,7 @@ import { deliveryPausedUntil } from "./delivery.ts";
 import { discordConfiguration, discordRequest } from "./discord-core.ts";
 import { integrationRecord, requireIntegrationEnabled } from "./integration-support.ts";
 import { policyData } from "./policy-data.ts";
+import { defaultDiscordReportOptions, discordAttendanceReportParts, parseDiscordReportOptions, type DiscordReportOptions, type DiscordReportSections } from "../discord-attendance-report.ts";
 
 const discordMessageMissing = (error: unknown): error is DiscordResponseError => error instanceof DiscordResponseError && error.discordStatus === 404 && error.discordCode === 10_008;
 const discordChannelMissing = (error: unknown): error is DiscordResponseError => error instanceof DiscordResponseError && error.discordStatus === 404 && error.discordCode === 10_003;
@@ -323,47 +324,104 @@ export async function processDiscordAttendanceNotifications(env: Env, now = Date
 }
 type DiscordAnomalyRow = { memberId: string; firstName: string; lastName: string; checkedInAt?: string; checkedOutAt?: string; lateMinutes?: number; earlyMinutes?: number };
 const discordReportText = (value: string, limit: number) => value.replace(/[\r\n\t]+/g, " ").replace(/[\\`*_~|<>@]/g, "").replace(/\s+/g, " ").trim().slice(0, limit);
-const discordReportMinutes = (minutes: number) => Number(minutes.toFixed(1)).toString();
-function discordAnomalyReportContent(meeting: { title: string; startsAt: string }, rows: DiscordAnomalyRow[], timeZone: string): string {
-  const header = `**Attendance anomalies · ${discordReportText(meeting.title, 120)}**\nMeeting date: ${memberDateText(meeting.startsAt, timeZone)}`;
-  const lines = rows.map((row) => {
-    const values = [row.lateMinutes !== undefined ? `arrived ${discordReportMinutes(row.lateMinutes)} min late` : "", row.earlyMinutes !== undefined ? `left ${discordReportMinutes(row.earlyMinutes)} min early` : ""].filter(Boolean).join("; ");
-    return `• ${discordReportText(`${row.firstName} ${row.lastName}`, 120)} (${discordReportText(row.memberId, 80)}) — ${values}`;
-  });
-  const included: string[] = [];
-  for (const line of lines) {
-    if (`${header}\n${[...included, line].join("\n")}`.length > 1_900) break;
-    included.push(line);
+const clockTime = (iso: string, timeZone: string) => { try { return new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit" }).format(new Date(iso)); } catch { return new Date(iso).toISOString().slice(11, 16) + " UTC"; } };
+/** Who goes in each section of a meeting's attendance report, as the meeting stands once its attendance has closed. */
+async function discordReportSections(db: D1Database, meeting: { id: string; title: string; startsAt: string; endsAt: string }, thresholds: { late: number; early: number }, timeZone: string, options: DiscordReportOptions): Promise<{ sections: DiscordReportSections; labels: Map<string, string> }> {
+  const sections: DiscordReportSections = { present: [], absent: [], excused: [], anomalies: [] };
+  // Every section but anomalies reads the evaluated attendance; the policy reads go to D1 as one batch.
+  const data = options.present || options.absent || options.excused || options.groupByLabels ? await policyData(coalescingDatabase(db), { meetingId: meeting.id }) : undefined;
+  const meetingDate = policyLocalDate(meeting.startsAt, timeZone);
+  const labelIdsOf = new Map<string, string[]>();
+  if (data) for (const change of data.changes) {
+    if (change.effectiveDate > meetingDate) continue;
+    const held = new Set(labelIdsOf.get(change.memberId) ?? []);
+    if (change.action === "add") held.add(change.labelId); else held.delete(change.labelId);
+    labelIdsOf.set(change.memberId, [...held]);
   }
-  const omitted = lines.length - included.length;
-  return `${header}\n${included.join("\n")}${omitted ? `\n… ${omitted} more anomalous member${omitted === 1 ? "" : "s"} omitted.` : ""}`;
+  const byInternalId = new Map((data?.members ?? []).map((member) => [member.id, { id: member.id, memberId: member.memberId, firstName: member.firstName, lastName: member.lastName, labelIds: labelIdsOf.get(member.id) ?? [] }]));
+  const byExternalId = new Map([...byInternalId.values()].map((member) => [member.memberId, member]));
+  if (data) {
+    const viaDiscord = new Set(((await db.prepare("SELECT member_id AS memberId, action FROM attendance_events WHERE installation_id = 'primary' AND meeting_id = ? AND via = 'discord'").bind(meeting.id).all<{ memberId: string; action: string }>()).results ?? []).map((row) => `${row.memberId}:${row.action}`));
+    const policyMeeting = data.meetings.find((item) => item.id === meeting.id);
+    for (const observation of data.observations) {
+      if (observation.meetingId !== meeting.id) continue;
+      const member = byInternalId.get(observation.memberId); if (!member) continue;
+      const entry = { member, checkedInAt: observation.checkedInAt, checkedOutAt: observation.checkedOutAt, discord: viaDiscord.has(`${member.id}:check_in`) || viaDiscord.has(`${member.id}:check_out`) };
+      if (observation.disposition === "present") sections.present.push(entry);
+      else if (observation.disposition === "excused") sections.excused.push(entry);
+    }
+    // Absent: active members the meeting was required for, as absence notices count them once attendance has closed.
+    if (policyMeeting?.required && options.absent) {
+      const evaluated = evaluateAttendance({ ...data, meetings: [policyMeeting], now: new Date(Math.max(Date.now(), Date.parse(policyMeeting.attendanceClosesAt) + 1)).toISOString() });
+      for (const item of evaluated) {
+        if (!item.member.active || !item.rows.some((row) => row.meetingId === meeting.id && row.eligibility === "required" && (row.disposition === "absent" || row.disposition === "active"))) continue;
+        const member = byInternalId.get(item.member.id); if (member) sections.absent.push({ member });
+      }
+    }
+  }
+  if (options.anomalies) {
+    const raw = await db.prepare("SELECT m.external_id AS memberId, m.first_name AS firstName, m.last_name AS lastName, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ? AND e.action = 'check_in') AS checkedInAt, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ? AND e.action = 'check_out') AS checkedOutAt, m.attendance_required_from AS attendanceRequiredFrom, m.created_at AS rosterAddedAt, (SELECT time_zone FROM organization_settings WHERE installation_id = 'primary') AS timeZone, m.id AS id FROM members m WHERE m.installation_id = 'primary' AND (EXISTS (SELECT 1 FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ?) OR EXISTS (SELECT 1 FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ?)) ORDER BY m.last_name, m.first_name, m.external_id").bind(meeting.id, meeting.id, meeting.id, meeting.id).all<Omit<DiscordAnomalyRow, "lateMinutes" | "earlyMinutes"> & { id: string; attendanceRequiredFrom?: string | null; rosterAddedAt?: string | null; timeZone?: string | null }>();
+    // Participation starts on an organization-local date, so the meeting's local date decides (the same read carries the time zone).
+    for (const row of raw.results ?? []) {
+      const zone = row.timeZone || "UTC"; const startsOn = participationStartDate(row, zone);
+      if (startsOn && startsOn > policyLocalDate(meeting.startsAt, zone)) continue;
+      const values = attendanceAnomalyMinutes({ ...meeting, checkedInAt: row.checkedInAt, checkedOutAt: row.checkedOutAt }, thresholds.late, thresholds.early);
+      if (values.lateMinutes === undefined && values.earlyMinutes === undefined) continue;
+      const member = byExternalId.get(row.memberId) ?? { id: row.id, memberId: row.memberId, firstName: row.firstName, lastName: row.lastName, labelIds: labelIdsOf.get(row.id) ?? [] };
+      sections.anomalies.push({ member, ...values });
+    }
+  }
+  return { sections, labels: new Map((data?.labels ?? []).map((label) => [label.id, label.name])) };
 }
-async function sendDiscordAnomalyReport(env: Env, config: Record<string, string>, channelId: string, meeting: { id: string; title: string; startsAt: string; endsAt: string }, thresholds: { late: number; early: number }, timeZone: string): Promise<void> {
+/**
+ * Posts a meeting's attendance report, in as many parts as it needs (DISCORD_REPORT_MAX_PARTS at most). message_id keeps
+ * the IDs of the parts already posted, comma-separated, so a retry posts only what is missing; each part has its own
+ * nonce, the first the report's original one. A report with nothing in any chosen section is marked no_anomalies and
+ * nothing is sent.
+ */
+/** The parts a report was first built with, or undefined when none were kept (a report from before, or a restored one). */
+function storedReportParts(json: string | null | undefined): string[] | undefined {
+  if (!json) return undefined;
+  try { const parts = JSON.parse(json) as unknown; return Array.isArray(parts) && parts.length > 0 && parts.every((part) => typeof part === "string") ? parts as string[] : undefined; } catch { return undefined; }
+}
+async function sendDiscordAnomalyReport(env: Env, config: Record<string, string>, channelId: string, meeting: { id: string; title: string; startsAt: string; endsAt: string }, thresholds: { late: number; early: number }, timeZone: string, options: DiscordReportOptions = defaultDiscordReportOptions): Promise<void> {
   const db = requireDatabase(env); const now = new Date().toISOString();
-  const existing = await db.prepare("SELECT status, nonce, message_id AS messageId, attempts FROM discord_anomaly_reports WHERE installation_id = 'primary' AND meeting_id = ?").bind(meeting.id).first<{ status: string; nonce?: string; messageId?: string; attempts: number }>();
+  const existing = await db.prepare("SELECT status, nonce, message_id AS messageId, attempts, parts_json AS partsJson FROM discord_anomaly_reports WHERE installation_id = 'primary' AND meeting_id = ?").bind(meeting.id).first<{ status: string; nonce?: string; messageId?: string; attempts: number; partsJson?: string | null }>();
   if (["delivered", "no_anomalies"].includes(existing?.status ?? "")) return;
   const nonce = existing?.nonce ?? (await sha256(`discord-anomaly-report:primary:${meeting.id}`)).slice(0, 25);
   if (!existing) await db.prepare("INSERT INTO discord_anomaly_reports (installation_id, meeting_id, channel_id, status, nonce, attempts, updated_at) VALUES ('primary', ?, ?, 'pending', ?, 1, ?)").bind(meeting.id, channelId, nonce, now).run();
   else await db.prepare("UPDATE discord_anomaly_reports SET channel_id = ?, status = 'pending', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(channelId, now, meeting.id).run();
   // From here every failure is recorded on the report, so it is retried with backoff rather than left pending.
   try {
-    const raw = await db.prepare("SELECT m.external_id AS memberId, m.first_name AS firstName, m.last_name AS lastName, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ? AND e.action = 'check_in') AS checkedInAt, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ? AND e.action = 'check_out') AS checkedOutAt, m.attendance_required_from AS attendanceRequiredFrom, m.created_at AS rosterAddedAt, (SELECT time_zone FROM organization_settings WHERE installation_id = 'primary') AS timeZone FROM members m WHERE m.installation_id = 'primary' AND (EXISTS (SELECT 1 FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ?) OR EXISTS (SELECT 1 FROM attendance_events e WHERE e.installation_id = m.installation_id AND e.member_id = m.id AND e.meeting_id = ?)) ORDER BY m.last_name, m.first_name, m.external_id").bind(meeting.id, meeting.id, meeting.id, meeting.id).all<Omit<DiscordAnomalyRow, "lateMinutes" | "earlyMinutes"> & { attendanceRequiredFrom?: string | null; rosterAddedAt?: string | null; timeZone?: string | null }>();
-    // Participation starts on an organization-local date, so the meeting's local date decides (the same read carries the time zone).
-    const participating = (raw.results ?? []).filter((row) => { const timeZone = row.timeZone || "UTC"; const startsOn = participationStartDate(row, timeZone); return !startsOn || startsOn <= policyLocalDate(meeting.startsAt, timeZone); });
-    const anomalies = participating.flatMap(({ attendanceRequiredFrom: _from, rosterAddedAt: _added, timeZone: _zone, ...row }) => {
-      const values = attendanceAnomalyMinutes({ ...meeting, ...row }, thresholds.late, thresholds.early);
-      return values.lateMinutes === undefined && values.earlyMinutes === undefined ? [] : [{ ...row, ...values }];
-    });
-    if (!anomalies.length) {
-      await db.prepare("UPDATE discord_anomaly_reports SET status = 'no_anomalies', processed_at = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(now, now, meeting.id).run();
-      return;
+    const sent = (existing?.messageId ?? "").split(",").filter(Boolean);
+    // A report resumed after some parts were posted posts the rest of the parts it first built, never a rebuilt report:
+    // attendance or the options may have changed since, and new part boundaries would repeat or drop lines.
+    let parts = storedReportParts(existing?.partsJson);
+    if (!parts || !sent.length) {
+      const { sections, labels } = await discordReportSections(db, meeting, thresholds, timeZone, options);
+      const when = `Meeting date: ${memberDateText(meeting.startsAt, timeZone)} · ${clockTime(meeting.startsAt, timeZone)} – ${clockTime(meeting.endsAt, timeZone)}`;
+      parts = discordAttendanceReportParts(meeting, when, sections, options, labels, (iso) => clockTime(iso, timeZone));
+      if (!parts.length && !sent.length) {
+        await db.prepare("UPDATE discord_anomaly_reports SET status = 'no_anomalies', processed_at = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(now, now, meeting.id).run();
+        return;
+      }
+      if (!sent.length) await db.prepare("UPDATE discord_anomaly_reports SET parts_json = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(JSON.stringify(parts), meeting.id).run();
     }
-    const payload = { content: discordAnomalyReportContent(meeting, anomalies, timeZone), allowed_mentions: { parse: [] }, nonce, enforce_nonce: true };
-    const { body } = await discordRequest(config, `/channels/${encodeURIComponent(channelId)}/messages`, { method: "POST", body: JSON.stringify(payload) });
-    const messageId = String(body.id ?? "");
-    if (!messageId) throw new HttpError(502, "Discord did not return an anomaly-report message identifier");
+    for (let index = sent.length; index < parts.length; index += 1) {
+      if (index > 0 && !passFits(env, DISCORD_REPORT_PART_COST)) {
+        // Out of budget for this pass: the parts posted so far are kept, and a later pass posts the rest.
+        await db.prepare("UPDATE discord_anomaly_reports SET status = 'failed', last_error = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind("The rest of the report is posted on a later pass", new Date().toISOString(), meeting.id).run();
+        return;
+      }
+      const partNonce = index === 0 ? nonce : (await sha256(`discord-anomaly-report:primary:${meeting.id}:${index}`)).slice(0, 25);
+      const { body } = await discordRequest(config, `/channels/${encodeURIComponent(channelId)}/messages`, { method: "POST", body: JSON.stringify({ content: parts[index], allowed_mentions: { parse: [] }, nonce: partNonce, enforce_nonce: true }) });
+      const messageId = String(body.id ?? "");
+      if (!/^[^,\s]{1,64}$/.test(messageId)) throw new HttpError(502, "Discord did not return an attendance-report message identifier");
+      sent.push(messageId);
+      await db.prepare("UPDATE discord_anomaly_reports SET message_id = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(sent.join(","), new Date().toISOString(), meeting.id).run();
+    }
     const processedAt = new Date().toISOString();
-    await db.prepare("UPDATE discord_anomaly_reports SET status = 'delivered', message_id = ?, last_error = NULL, processed_at = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(messageId, processedAt, processedAt, meeting.id).run();
+    await db.prepare("UPDATE discord_anomaly_reports SET status = 'delivered', message_id = ?, last_error = NULL, processed_at = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(sent.join(","), processedAt, processedAt, meeting.id).run();
   } catch (error) {
     await db.prepare("UPDATE discord_anomaly_reports SET status = 'failed', last_error = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ?").bind(error instanceof Error ? error.message.slice(0, 300) : "Discord delivery failed", new Date().toISOString(), meeting.id).run();
     throw error;
@@ -374,11 +432,16 @@ async function sendDiscordAnomalyReport(env: Env, config: Record<string, string>
 // was stopped) is tried again only after its backoff, and no longer once it has used DISCORD_DELIVERY_MAX_ATTEMPTS, so
 // reports that keep failing can neither crowd out a new one nor keep the job asking for another slice.
 const DISCORD_ANOMALY_REPORTS_PER_PASS = 3;
-const DISCORD_ANOMALY_REPORT_COST: PassCost = { d1: 6, external: 1 };
+// A report with every section on reads the policy data as one batch and the Discord events, then posts its first part.
+// Each further part checks the pass's budget itself (DISCORD_REPORT_PART_COST) and, when it is spent, leaves the rest for
+// the next pass.
+const DISCORD_ANOMALY_REPORT_COST: PassCost = { d1: 10, external: 1 };
+// A part: the provider authority check, its post and its progress write, plus the closing write kept in reserve.
+const DISCORD_REPORT_PART_COST: PassCost = { d1: 3, external: 1 };
 export async function processDiscordAnomalyReports(env: Env, now = Date.now()): Promise<void> {
   const discord = await integrationRecord(env, "discord"); if (!discord || discord.enabled === 0 || !discord.verifiedAt) return;
   const db = requireDatabase(env);
-  const settings = await db.prepare("SELECT late_scan_minutes AS lateScanMinutes, anomaly_late_threshold_minutes AS anomalyLateThresholdMinutes, anomaly_early_threshold_minutes AS anomalyEarlyThresholdMinutes, discord_anomaly_reports_enabled AS enabled, discord_anomaly_report_channel_id AS channelId, discord_anomaly_reports_enabled_at AS enabledAt, time_zone AS timeZone FROM organization_settings WHERE installation_id = 'primary'").first<{ lateScanMinutes?: number; anomalyLateThresholdMinutes?: number; anomalyEarlyThresholdMinutes?: number; enabled?: number; channelId?: string; enabledAt?: string; timeZone?: string | null }>();
+  const settings = await db.prepare("SELECT late_scan_minutes AS lateScanMinutes, anomaly_late_threshold_minutes AS anomalyLateThresholdMinutes, anomaly_early_threshold_minutes AS anomalyEarlyThresholdMinutes, discord_anomaly_reports_enabled AS enabled, discord_anomaly_report_channel_id AS channelId, discord_anomaly_reports_enabled_at AS enabledAt, time_zone AS timeZone, discord_report_options AS options FROM organization_settings WHERE installation_id = 'primary'").first<{ lateScanMinutes?: number; anomalyLateThresholdMinutes?: number; anomalyEarlyThresholdMinutes?: number; enabled?: number; channelId?: string; enabledAt?: string; timeZone?: string | null; options?: string | null }>();
   if (!settings?.enabled || !settings.channelId || !settings.enabledAt) return;
   const lateScanMinutes = settings.lateScanMinutes ?? 30; const enabledAt = Date.parse(settings.enabledAt);
   if (!Number.isFinite(enabledAt)) return;
@@ -395,7 +458,7 @@ export async function processDiscordAnomalyReports(env: Env, now = Date.now()): 
     if (attempted >= DISCORD_ANOMALY_REPORTS_PER_PASS) { if (!meeting.reportStatus) passMore(env); break; }
     if (!(meeting.reportStatus ? passFits(env, DISCORD_ANOMALY_REPORT_COST) : passAllows(env, DISCORD_ANOMALY_REPORT_COST))) break;
     attempted += 1;
-    try { await sendDiscordAnomalyReport(env, config, settings.channelId, meeting, { late: settings.anomalyLateThresholdMinutes ?? DEFAULT_ANOMALY_THRESHOLD_MINUTES, early: settings.anomalyEarlyThresholdMinutes ?? DEFAULT_ANOMALY_THRESHOLD_MINUTES }, settings.timeZone || "UTC"); } catch (error) { if (error instanceof SchedulerBudgetError) throw error; /* One failed report must not delay other eligible meetings. */ }
+    try { await sendDiscordAnomalyReport(env, config, settings.channelId, meeting, { late: settings.anomalyLateThresholdMinutes ?? DEFAULT_ANOMALY_THRESHOLD_MINUTES, early: settings.anomalyEarlyThresholdMinutes ?? DEFAULT_ANOMALY_THRESHOLD_MINUTES }, settings.timeZone || "UTC", parseDiscordReportOptions(settings.options)); } catch (error) { if (error instanceof SchedulerBudgetError) throw error; /* One failed report must not delay other eligible meetings. */ }
   }
 }
 /** While one pass is posting a tracked message, another that finds it missing waits this long before posting too. */

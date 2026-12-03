@@ -41,7 +41,7 @@ import { completeResendVerification, discordAnomalyReportSettings, discordChanne
 import { completeKioskCommand, dashboardKioskEnrollment, kioskAuthenticationConfiguration, kioskCommandStatus, kioskConfiguration, kioskEnrollmentProgress, kioskFor, kioskHeartbeat, kioskRoster, kioskStatus, manageKiosk, pairingCodes, pendingKioskCommand, queueKioskCommand, redeemPairingCode } from "./worker/kiosks.ts";
 import { attendancePolicies, labelMembership, labelTarget, labels, updateLabel } from "./worker/labels.ts";
 import { createMeetingWeightCategory, listMeetingWeightCategories, reorderMeetingWeightCategories, updateMeetingWeightCategory } from "./worker/meeting-weights.ts";
-import { bulkDeleteMeetings, deleteMeetingData, deletedMeetingsWithData, deleteMeetings, meetingData, meetingDetail, meetingImpact, meetingImport, meetingTemplates, meetings, restoreMeetings, rosterHistory, updateMeeting, updateMeetingSeries } from "./worker/meetings.ts";
+import { bulkDeleteMeetings, deleteMeetingData, deletedMeetingsWithData, deleteMeetings, meetingData, meetingDefaults, meetingDetail, meetingDiscordCode, meetingImpact, meetingImport, meetingTemplates, meetings, restoreMeetings, rosterHistory, updateMeeting, updateMeetingSeries } from "./worker/meetings.ts";
 import { bulkMemberStatus, manageMember, memberHistory, members } from "./worker/members.ts";
 import { apiModules, moduleRouteContext, privateModuleResponse } from "./worker/module-runtime.ts";
 import { branding, privacySettings } from "./worker/organization.ts";
@@ -198,10 +198,12 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     else if (/^\/admin\/kiosks\/[^/]+\/commands$/.test(url.pathname) && request.method === "GET") result = await kioskCommandStatus(request, env, decodeURIComponent(url.pathname.split("/")[3]));
     else if (url.pathname === "/meetings" && ["GET", "POST"].includes(request.method)) result = await meetings(request, env);
     else if (url.pathname === "/meeting-templates" && request.method === "GET") result = await meetingTemplates(request, env);
+    else if (url.pathname === "/meeting-defaults" && request.method === "GET") result = await meetingDefaults(request, env);
     else if (url.pathname === "/meetings/bulk-delete" && request.method === "POST") result = await bulkDeleteMeetings(request, env);
     else if (url.pathname === "/meetings/import" && request.method === "POST") result = await meetingImport(request, env);
     else if (url.pathname === "/meetings/deleted-with-data" && request.method === "GET") result = await deletedMeetingsWithData(request, env);
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "GET") result = await meetingDetail(request, env, decodeURIComponent(url.pathname.split("/")[2]));
+    else if (/^\/meetings\/[^/]+\/discord-code$/.test(url.pathname) && (request.method === "GET" || request.method === "POST")) result = await meetingDiscordCode(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+\/impact$/.test(url.pathname) && request.method === "POST") result = await meetingImpact(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "PATCH") result = await updateMeeting(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "DELETE") result = await deleteMeetings(request, env, decodeURIComponent(url.pathname.split("/")[2]));

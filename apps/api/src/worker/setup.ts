@@ -24,11 +24,13 @@ export async function setupStatus(env: Env): Promise<Response> {
   const db = requireDatabase(env);
   // One round trip: organization_settings is keyed by installation_id, so the LEFT JOIN adds at most its one row, and a
   // missing row leaves settingsInstallationId null, which reports settings: null as the separate read did.
-  const row = await db.prepare("SELECT i.id, i.auth_mode AS authMode, s.installation_id AS settingsInstallationId, s.organization_name AS organizationName, s.subtitle, s.logo_data AS logoData, s.primary_color AS primaryColor, s.secondary_color AS secondaryColor, s.appearance, s.time_zone AS timeZone, s.logo_backdrop AS logoBackdrop, s.late_scan_minutes AS lateScanMinutes, s.early_scan_minutes AS earlyScanMinutes, s.discord_contest_window_hours AS discordContestWindowHours, s.attendance_reporting_starts_on AS attendanceReportingStartsOn, s.anomaly_late_threshold_minutes AS anomalyLateThresholdMinutes, s.anomaly_early_threshold_minutes AS anomalyEarlyThresholdMinutes FROM installations i LEFT JOIN organization_settings s ON s.installation_id = i.id WHERE i.id = ?").bind("primary").first<{ id: string; authMode: AuthMode; settingsInstallationId?: string | null } & Record<string, unknown>>();
+  const row = await db.prepare("SELECT i.id, i.auth_mode AS authMode, s.installation_id AS settingsInstallationId, s.organization_name AS organizationName, s.subtitle, s.logo_data AS logoData, s.primary_color AS primaryColor, s.secondary_color AS secondaryColor, s.appearance, s.time_zone AS timeZone, s.logo_backdrop AS logoBackdrop, s.late_scan_minutes AS lateScanMinutes, s.early_scan_minutes AS earlyScanMinutes, s.require_check_out AS requireCheckOut, s.discord_check_in AS discordCheckIn, s.discord_contest_window_hours AS discordContestWindowHours, s.attendance_reporting_starts_on AS attendanceReportingStartsOn, s.anomaly_late_threshold_minutes AS anomalyLateThresholdMinutes, s.anomaly_early_threshold_minutes AS anomalyEarlyThresholdMinutes FROM installations i LEFT JOIN organization_settings s ON s.installation_id = i.id WHERE i.id = ?").bind("primary").first<{ id: string; authMode: AuthMode; settingsInstallationId?: string | null } & Record<string, unknown>>();
   // Development Workers set DEFAULT_THEME=development so their dashboards keep a distinct starting palette.
   const defaultTheme = resolveDefaultTheme(env.DEFAULT_THEME);
   if (!row) return response({ configured: false, defaultTheme });
-  const { id, authMode, settingsInstallationId, ...settings } = row;
+  const { id, authMode, settingsInstallationId, ...stored } = row;
+  // Require check-out reads as a boolean, as GET /admin/branding gives it; the Meeting configuration page saves it back.
+  const settings = { ...stored, requireCheckOut: (stored as { requireCheckOut?: number | null }).requireCheckOut === 0 ? false : true };
   return response({ configured: true, installation: { id, authMode, telemetryAccepted: false }, settings: settingsInstallationId == null ? null : settings, defaultTheme });
 }
 function validateBootstrap(input: BootstrapInput): string[] {

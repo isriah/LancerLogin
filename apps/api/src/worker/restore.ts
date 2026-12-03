@@ -224,7 +224,7 @@ export async function restoreSessions(request: Request, env: Env, pathname: stri
     catch (error) { if (error instanceof ModuleRestoreRefusal) return response(error.body, 409); throw error; }
     // A table this backup's schema never had is not read from the file, so its parts are not uploaded either.
     const needed = parts.filter((part) => backup.source.staged.includes(part.table as BackupTable));
-    const context = { excludeModules: input.excludeModules ?? null, counts, staged: backup.source.staged, source: { schemaVersion: backup.source.schemaVersion, community22: backup.source.community22, exactColumns: backup.source.exactColumns, exportedAt: backup.exportedAt } };
+    const context = { excludeModules: input.excludeModules ?? null, counts, staged: backup.source.staged, source: { schemaVersion: backup.source.schemaVersion, community22: backup.source.community22, exactColumns: backup.source.exactColumns, exportedAt: backup.exportedAt, scope: backup.scope } };
     const session = await createRestoreSession(db, { userId: principal.userId, scope, document: input.document, parts: needed, context });
     // Rows the final batch will write, for the dashboard's warning about D1's daily allowance (restore-writes.ts).
     const records: Record<string, number> = {};
@@ -245,7 +245,7 @@ export async function restoreSessions(request: Request, env: Env, pathname: stri
     if (await transferDigest(bytes) !== part.sha256) throw new HttpError(409, "A part of the backup did not arrive as it was sent. Nothing was changed.", undefined, "restore_part_mismatch");
     let rows: unknown; try { rows = JSON.parse(new TextDecoder().decode(bytes)); } catch { throw new HttpError(400, "Request body must be valid JSON"); }
     if (!Array.isArray(rows) || rows.length !== part.rows) throw new HttpError(400, `Backup table ${part.table} does not hold the rows its part declared`);
-    const normalized = normalizeStagedPart(part.table as BackupTable, rows, part.context.source as { schemaVersion: number; community22: boolean; exactColumns: boolean; exportedAt: unknown });
+    const normalized = normalizeStagedPart(part.table as BackupTable, rows, part.context.source as { schemaVersion: number; community22: boolean; exactColumns: boolean; exportedAt: unknown; scope?: BackupScope });
     await storeRestorePart(db, id, seq, normalized.payload, normalized.paused);
     return response({ received: seq });
   }

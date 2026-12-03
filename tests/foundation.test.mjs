@@ -125,12 +125,12 @@ test("the Worker's entry point holds the route table, and handlers stay in their
 
 test("dashboard restore accepts and normalizes earlier backup schemas", async () => {
   const source = workerSource();
-  assert.match(source, /const backupSchemaVersion = 55;/);
+  assert.match(source, /const backupSchemaVersion = 58;/);
   assert.match(source, /backupTablesAddedAt: Partial<Record<BackupTable, number>> = { member_pins: 47, first_credentials: 49, module_report_baselines: 50, notion_connection: 53, notion_bindings: 53, notion_comment_names: 54, notion_people_settings: 55 }/);
   assert.match(source, /simulated_kiosk_sessions: { schema: 48, owner: "attendance" }/);
   assert.match(source, /tables\.simulated_kiosk_sessions = \[\];/);
-  assert.match(source, /legacyTableColumns:[\s\S]*organization_settings: tableColumns\.organization_settings\.slice\(0, -17\)/);
-  for (const [version, omitted] of [[8, 15], [9, 13], [10, 11], [15, 8], [31, 6], [41, 5], [47, 4], [51, 1]]) assert.match(source, new RegExp(`schemaVersion < ${version} && table === "organization_settings" \\? tableColumns\\.organization_settings\\.slice\\(0, -${omitted}\\)`));
+  assert.match(source, /legacyTableColumns:[\s\S]*organization_settings: tableColumns\.organization_settings\.slice\(0, -20\)/);
+  for (const [version, omitted] of [[8, 18], [9, 16], [10, 14], [15, 11], [31, 9], [41, 8], [47, 7], [51, 4]]) assert.match(source, new RegExp(`schemaVersion < ${version} && table === "organization_settings" \\? tableColumns\\.organization_settings\\.slice\\(0, -${omitted}\\)`));
   assert.ok(source.includes('table === "kiosks" && schemaVersion < 52 ? tableColumns.kiosks.slice(0, schemaVersion < 28 ? -8 : schemaVersion < 31 ? -7 : schemaVersion < 40 ? -6 : schemaVersion < 46 ? -5 : schemaVersion < 47 ? -3 : -2)'));
   assert.match(source, /table === "discord_attendance_contests" && schemaVersion < 41 \? tableColumns\.discord_attendance_contests\.slice\(0, schemaVersion === 1 \? -3 : -1\)/);
   assert.match(source, /discord_block_recontests_after_rejection: 0/);

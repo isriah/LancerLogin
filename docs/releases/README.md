@@ -11,6 +11,7 @@ Every release tag must have a matching `vX.Y.Z.md` or `vX.Y.Z-beta.N.md` file in
 
 ## LancerLogin 2 beta releases
 
+- [v2.1.0-beta.19](v2.1.0-beta.19.md) - Discord check-in, a check-in alone can count as present, configurable private attendance reports, member IDs that ignore capitals, and Notion row bodies for plugins
 - [v2.1.0-beta.18](v2.1.0-beta.18.md) - Easier-to-read kiosk messages, a Notion check before a module stops a check-out, label role colors, Notion People labels, deleting kept meeting data, and Google-only lockout safeguards
 - [v2.1.0-beta.17](v2.1.0-beta.17.md) - Modules on the kiosk: a check-in line and a check-out reminder or refusal; the Nightly plugin track removed; InfoTip for plugins
 - [v2.1.0-beta.16](v2.1.0-beta.16.md) - Update or add a module in one step with Update all, and Notion columns matched in one table instead of by exact name

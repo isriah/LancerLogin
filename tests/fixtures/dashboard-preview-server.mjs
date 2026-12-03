@@ -73,7 +73,7 @@ const listedKiosk = ({ seenMinutesAgo, ...kiosk }) => seenMinutesAgo === undefin
 const staleKiosk = (kiosk) => { const lastSeenAt = listedKiosk(kiosk).lastSeenAt; return !lastSeenAt || Date.now() - Date.parse(lastSeenAt) >= 10 * 60_000; };
 const randomCode = (length) => Array.from(randomBytes(length), (byte) => pairingAlphabet[byte % pairingAlphabet.length]).join("");
 // Organization settings the preview shows and Settings > Modules > Attendance > Meeting configuration saves.
-const previewSettings = { organizationName: "Nova Arts Collective", subtitle: "Make things together", logoData: logo, primaryColor: "#8b2f72", secondaryColor: "#e9b949", appearance: "dark", logoBackdrop: "auto", lateScanMinutes: 30, earlyScanMinutes: 15, discordContestWindowHours: 24, anomalyLateThresholdMinutes: 10, anomalyEarlyThresholdMinutes: 10, attendanceReportingStartsOn: null };
+const previewSettings = { organizationName: "Nova Arts Collective", subtitle: "Make things together", logoData: logo, primaryColor: "#8b2f72", secondaryColor: "#e9b949", appearance: "dark", logoBackdrop: "auto", lateScanMinutes: 30, earlyScanMinutes: 15, discordContestWindowHours: 24, anomalyLateThresholdMinutes: 10, anomalyEarlyThresholdMinutes: 10, attendanceReportingStartsOn: null, requireCheckOut: true, discordCheckIn: "off" };
 const allowanceMinutes = (value) => Number.isInteger(value) && value >= 0 && value <= 180;
 /** PATCH /admin/branding with the Worker's allowance checks; the preview has no meetings that a longer allowance could overlap. */
 async function brandingRoute(request, path) {
@@ -242,6 +242,7 @@ const server = createServer(async (request, response) => {
     : path.endsWith("/impact") && path.startsWith("/meetings/") ? { changed: false, completed: false, impact: [], previewToken: "current" }
     : path.startsWith("/meetings/") ? requestedMeeting ? { meeting: requestedMeeting } : { error: "Meeting not found" }
     : path === "/meeting-templates" ? { templates: [] }
+    : path === "/meeting-defaults" ? { requireCheckOut: previewSettings.requireCheckOut !== false, discordCheckIn: previewSettings.discordCheckIn ?? "off" }
     : path === "/discord/contests" ? { contests: [{ meetingId: "active-meeting", meetingTitle: "Build session", meetingStartsAt: meetings[2].startsAt, memberId: "member-3", externalId: "A-103", firstName: "Jordan", lastName: "Lee", status: "open", createdAt: iso(-5), lifetimeContestCount: 3, hasPartialScan: true, rawScanStatus: "partial" }] }
     : path === "/attendance" ? { finalized: false, attendanceClosesAt: iso(90), attendance: [{ memberId: "member-1", externalId: "A-101", firstName: "Avery", lastName: "Stone", disposition: "active", checkedInAt: iso(-20) }, { memberId: "member-2", externalId: "A-102", firstName: "Morgan", lastName: "Diaz", disposition: "present", checkedInAt: iso(-25), checkedOutAt: iso(-2) }, { memberId: "member-3", externalId: "A-103", firstName: "Jordan", lastName: "Lee", disposition: "absent" }] }
     : path === "/admin/members/A-101/history" ? memberDetail(members[0])

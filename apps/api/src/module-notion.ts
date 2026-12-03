@@ -102,8 +102,17 @@ export type NotionService = {
   columns(bindingId: string, options?: NotionColumnsOptions): Promise<NotionColumnsCheck>;
   /** One page of rows. Needs `query`. Rows carry every property. */
   query(bindingId: string, query?: NotionQuery): Promise<{ readonly results: readonly NotionJson[]; readonly nextCursor?: string }>;
-  /** Create a row from properties only. Needs `pages.create`. An uncertain failure may have created it: do not resend. */
-  createPage(bindingId: string, input: { readonly properties: Readonly<Record<string, unknown>> }): Promise<{ readonly id: string; readonly url: string | null; readonly page: NotionJson }>;
+  /**
+   * Create a row from properties, and from SDK 1.15.0 optionally a body: `children`, up to 100 Notion blocks, such as
+   * what `pageContent` read from another row. Needs `pages.create`. An uncertain failure may have created it: do not resend.
+   */
+  createPage(bindingId: string, input: { readonly properties: Readonly<Record<string, unknown>>; readonly children?: readonly unknown[] }): Promise<{ readonly id: string; readonly url: string | null; readonly page: NotionJson }>;
+  /**
+   * One page of the top-level blocks in a row's body (SDK 1.15.0). Needs `pages.content`. Nested blocks are not read;
+   * a block's `has_children` says it has some. Costs one request, plus one read of the row's parent unless Core returned
+   * the row earlier in this invocation.
+   */
+  pageContent(bindingId: string, pageId: string, input?: { readonly cursor?: string; readonly pageSize?: number }): Promise<{ readonly results: readonly NotionJson[]; readonly nextCursor?: string }>;
   /** One row of the bound database. Needs `pages.retrieve`. */
   page(bindingId: string, pageId: string): Promise<NotionJson>;
   /** Change properties of a row of the bound database; nothing else is sent. Needs `pages.update`. */
@@ -291,6 +300,14 @@ function propertiesOf(input: unknown): Record<string, unknown> {
   if (!isObject(properties) || !Object.keys(properties).length) throw new HttpError(400, "Notion properties must be a non-empty object");
   if (new TextEncoder().encode(JSON.stringify(properties)).byteLength > maximumBodyBytes) throw new HttpError(400, "Notion properties are too large");
   return properties;
+}
+/** A new row's body: up to 100 blocks, as Notion takes them under `children`. An empty list sends no body. */
+function childrenOf(input: unknown): unknown[] | undefined {
+  const children = isObject(input) ? input.children : undefined;
+  if (children === undefined) return undefined;
+  if (!Array.isArray(children) || children.length > 100 || children.some((block) => !isObject(block))) throw new HttpError(400, "A Notion page body is a list of up to 100 blocks");
+  if (new TextEncoder().encode(JSON.stringify(children)).byteLength > maximumBodyBytes) throw new HttpError(400, "The Notion page body is too large");
+  return children.length ? children : undefined;
 }
 function pageIdOf(value: unknown): string {
   const id = formatNotionId(value);
@@ -485,10 +502,10 @@ export function notionService(deps: NotionDeps, caller: NotionCaller): NotionSer
     },
     async createPage(bindingId, input) {
       declaredBinding(bindingId, "pages.create");
-      const properties = propertiesOf(input);
+      const properties = propertiesOf(input); const children = childrenOf(input);
       await requireDeliveryRunning();
       const row = await bound(bindingId, "pages.create");
-      const page = await send("pages.create", "insert", { path: "/pages", method: "POST", body: { parent: { type: "data_source_id", data_source_id: row.dataSourceId }, properties }, creates: true });
+      const page = await send("pages.create", "insert", { path: "/pages", method: "POST", body: { parent: { type: "data_source_id", data_source_id: row.dataSourceId }, properties, ...(children ? { children } : {}) }, creates: true });
       const id = formatNotionId(page.id);
       if (!id) throw new NotionError("Notion accepted the request, but did not return the new page. Check the database.", "notion_response", { providerStatus: 200, uncertain: true });
       remember(bindingId, id);
@@ -501,6 +518,15 @@ export function notionService(deps: NotionDeps, caller: NotionCaller): NotionSer
       if (!inDataSource(page, row)) await refuseOutOfScope(bindingId, "pages.retrieve");
       remember(bindingId, id);
       return shared(page);
+    },
+    async pageContent(bindingId, pageId, input = {}) {
+      const row = await bound(bindingId, "pages.content"); const id = pageIdOf(pageId);
+      if (!isObject(input) || Object.keys(input).some((key) => !["cursor", "pageSize"].includes(key))) throw new HttpError(400, "A Notion page body read takes only cursor and pageSize");
+      const cursor = cursorOf(input.cursor); const size = pageSizeOf(input.pageSize);
+      await requirePageInScope(bindingId, row, id, "pages.content");
+      const page = await send("pages.content", "read", { path: `/blocks/${id}/children?page_size=${size}${cursor ? `&start_cursor=${encodeURIComponent(cursor)}` : ""}` });
+      if (!Array.isArray(page.results)) throw new NotionError("Notion returned an unreadable response.", "notion_response", { providerStatus: 200 });
+      return { results: shared(page.results as NotionJson[]), ...(page.has_more && page.next_cursor ? { nextCursor: String(page.next_cursor) } : {}) };
     },
     async updatePage(bindingId, pageId, input) {
       declaredBinding(bindingId, "pages.update");

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { findMemberById, membersUseNumericIds, searchMembers } from "../packages/shared/src/member-lookup.mjs";
+import { findMemberById, memberIdCaseConflicts, membersUseNumericIds, searchMembers } from "../packages/shared/src/member-lookup.mjs";
 import { formatPairingCode, generateWebPairingCode, normalizePairingCode, pairingCodeAlphabet, validWebPairingCode } from "../packages/shared/src/pairing-code.mjs";
 
 const roster = [
@@ -50,4 +50,14 @@ test("web pairing codes: normalized, validated, formatted and generated without 
   assert.equal(seen.size, pairingCodeAlphabet.length, "every character appears");
   // 32 characters divide 256 evenly, so every byte maps straight to a character: 255 is "9", 7 is "H".
   assert.equal(generateWebPairingCode((count) => new Uint8Array(count).map((_, index) => index ? 7 : 255)), "9HHHHHHH");
+});
+
+test("IDs that differ only by case: an exact match wins, and a case-only match between them finds neither", () => {
+  const twins = [{ memberId: "ab12", firstName: "Test Student", lastName: "A" }, { memberId: "AB12", firstName: "Test Student", lastName: "B" }, { memberId: "Cd34", firstName: "Test Student", lastName: "C" }];
+  assert.equal(findMemberById(twins, "ab12")?.lastName, "A");
+  assert.equal(findMemberById(twins, " AB12 ")?.lastName, "B");
+  assert.equal(findMemberById(twins, "Ab12"), undefined, "never guessed between them");
+  assert.equal(findMemberById(twins, "cd34")?.memberId, "Cd34", "a unique case-insensitive match still works");
+  assert.deepEqual(memberIdCaseConflicts(twins.map((member) => member.memberId)), [["AB12", "ab12"]]);
+  assert.deepEqual(memberIdCaseConflicts(["1", "2", "x"]), []);
 });

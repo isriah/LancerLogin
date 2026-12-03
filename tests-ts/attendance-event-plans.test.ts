@@ -33,7 +33,7 @@ const contests = statement("worker", "AS hasRawCheckIn");
 const statements: Record<string, string> = {
   "scan already recorded": statement("worker", "SELECT action FROM attendance_events WHERE installation_id = 'primary' AND kiosk_event_id = ?\""),
   "member's scans of a meeting": statement("worker", "SELECT id, action, occurred_at AS occurredAt FROM attendance_events"),
-  "record a scan": cut(statement("worker", "INSERT OR IGNORE INTO attendance_events")) + "VALUES (?, 'primary', ?, ?, ?, ?, ?, ?, ?)",
+  "record a scan": cut(statement("worker", "INSERT OR IGNORE INTO attendance_events")) + ") VALUES (?, 'primary', ?, ?, ?, ?, ?, ?, ?)",
   "meeting attendance": statement("worker", "SELECT m.id AS memberId, m.external_id AS externalId, m.first_name AS firstName, m.last_name AS lastName, m.discord_user_id"),
   "member history": statement("worker", "SELECT meeting.id AS meetingId, meeting.title"),
   "clear a member's attendance at a meeting": statement("worker", "DELETE FROM attendance_events WHERE installation_id = 'primary' AND member_id = ? AND meeting_id = ? RETURNING id"),
@@ -70,7 +70,8 @@ const expected: Record<string, string[] | [string[], string[]]> = {
   // Without statistics the member's scans are read in time order (about 360 for a three-season member); with them, the two of the meeting.
   "member's scans of a meeting": [[`SEARCH attendance_events ${installationMember}`], [`SEARCH attendance_events ${memberMeeting}`, sort]],
   "record a scan": [],
-  "meeting attendance": [`SEARCH e ${memberMeetingAction}`, `SEARCH e ${memberMeetingAction}`],
+  // Check-in and check-out times, then how each was recorded (Discord or kiosk).
+  "meeting attendance": [`SEARCH e ${memberMeetingAction}`, `SEARCH e ${memberMeetingAction}`, `SEARCH e ${memberMeetingAction}`, `SEARCH e ${memberMeetingAction}`],
   "member history": [`SEARCH e ${memberMeetingAction}`, `SEARCH e ${memberMeetingAction}`],
   "clear a member's attendance at a meeting": [[`SEARCH attendance_events ${installationMember}`], [`SEARCH attendance_events ${memberMeeting}`]],
   "report, everyone": [["SEARCH e USING INDEX idx_events_installation_member_time (installation_id=?)", sort], [`SEARCH e ${installationMeeting}`, sort]],

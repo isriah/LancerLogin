@@ -112,7 +112,7 @@ test("Tab after a completing digit stays on the next segment in the Configuratio
   await page.goto("/settings/configuration");
   const start = page.getByLabel("Attendance reporting start date (operational baseline)", { exact: true });
   // Keyboard focus from the field before it, past the field's info button, lands on the month.
-  await page.getByLabel("Early-departure limit (minutes)", { exact: true }).focus();
+  await page.getByRole("combobox", { name: "Discord check-in default", exact: true }).focus();
   await press("Tab", "button"); await press("Tab", "Month"); await press("1", "Month"); await press("0", "Day"); await press("Tab", "Day");
   await press("2", "Day"); await press("5", "Year"); await press("Tab", "Year");
   await press("2", "Year"); await press("0", "Year"); await press("2", "Year"); await press("6", "Year");

@@ -178,9 +178,10 @@ test("operations guide matches the current navigation and recovery paths", async
   assert.match(operations, /spreadsheet formulas as text/);
   assert.match(operations, /id="discord-commands"/);
   assert.match(operations, /No manual HTTP request or command payload is required/);
-  assert.match(operations, /creates or updates exactly the guild-scoped <code>\/pair<\/code>, <code>\/attendance-report<\/code>, <code>\/code<\/code>, and <code>\/label<\/code> commands, plus the commands each installed plugin declares: Outreach adds <code>\/outreach-submit<\/code>, <code>\/outreach-correction<\/code> and <code>\/outreach-report<\/code>\./);
+  assert.match(operations, /creates or updates exactly the guild-scoped <code>\/pair<\/code>, <code>\/attendance-report<\/code>, <code>\/code<\/code>, <code>\/checkin<\/code>, <code>\/checkout<\/code>, and <code>\/label<\/code> commands, plus the commands each installed plugin declares: Outreach adds <code>\/outreach-submit<\/code>, <code>\/outreach-correction<\/code> and <code>\/outreach-report<\/code>\./);
   assert.match(operations, /<code>\/outreach-report<\/code> likewise shows the member only their own Outreach participation\./);
   assert.match(operations, /<code>\/code<\/code> gives the member a one-time code to sign in at a kiosk that takes Discord codes\./);
+  assert.match(operations, /<code>\/checkin<\/code> and <code>\/checkout<\/code> record attendance for the meeting whose attendance is open/);
   assert.doesNotMatch(operations, /POST \/applications|"name": "member-id"/);
   assert.match(operations, /ephemeral responses/);
   assert.match(operations, /Exact submission retries reuse the same receipt/);

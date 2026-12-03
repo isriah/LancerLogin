@@ -52,16 +52,22 @@ export function policyChangeImpact(data: ImpactData, rules: AttendanceRule[], re
  * Members whose attendance rate or eligibility for the meeting changes when `replacement` takes the place of the saved
  * meeting with its id, in roster order. Only whether the meeting is required and who it is for may differ. `now` is for tests.
  */
-export function meetingChangeImpact(data: ImpactData, replacement: PolicyMeeting, now: string = new Date().toISOString()): MeetingImpact[] {
+/**
+ * `beforeObservations`, when given, are the observations before the change and `data.observations` those after it (a
+ * changed Require check-out turns a lone check-in present or absent); otherwise both sides read `data.observations`.
+ */
+export function meetingChangeImpact(data: ImpactData, replacement: PolicyMeeting, now: string = new Date().toISOString(), beforeObservations?: ImpactData["observations"]): MeetingImpact[] {
   const original = data.meetings.find((meeting) => meeting.id === replacement.id);
   if (!original) return [];
-  // The meeting on its own shows who the change reaches: a member's rate reads it only through their eligibility for it
-  // and through what it adds to their weekly policies' weeks. A member with both unchanged has every figure unchanged.
-  const alone = evaluateAttendanceOutline({ ...data, meetings: [original], now });
+  const beforeData = beforeObservations ? { ...data, observations: beforeObservations } : data;
+  // The meeting on its own shows who the change reaches: a member's rate reads it only through their eligibility for it,
+  // what it adds to their weekly policies' weeks and, with changed observations, their rate from it. A member with all
+  // of these unchanged has every figure unchanged.
+  const alone = evaluateAttendanceOutline({ ...beforeData, meetings: [original], now });
   const replaced = evaluateAttendanceOutline({ ...data, meetings: [replacement], now });
-  const members = data.members.filter((_, index) => alone[index].rows.length !== replaced[index].rows.length || alone[index].rows[0]?.eligibility !== replaced[index].rows[0]?.eligibility || JSON.stringify(alone[index].weeks) !== JSON.stringify(replaced[index].weeks));
+  const members = data.members.filter((_, index) => alone[index].rows.length !== replaced[index].rows.length || alone[index].rows[0]?.eligibility !== replaced[index].rows[0]?.eligibility || alone[index].rate !== replaced[index].rate || JSON.stringify(alone[index].weeks) !== JSON.stringify(replaced[index].weeks));
   if (!members.length) return [];
-  const before = evaluateAttendanceOutline({ ...data, members, now });
+  const before = evaluateAttendanceOutline({ ...beforeData, members, now });
   const after = evaluateAttendanceOutline({ ...data, members, meetings: data.meetings.map((meeting) => meeting.id === replacement.id ? replacement : meeting), now });
   return before.map((item, index) => ({ memberId: item.member.memberId, beforeRate: item.rate, afterRate: after[index].rate, affectedCompletedMeetings: item.rows.filter((row, rowIndex) => row.eligibility !== after[index].rows[rowIndex]?.eligibility).length })).filter((item) => item.beforeRate !== item.afterRate || item.affectedCompletedMeetings > 0);
 }

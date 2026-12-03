@@ -5,6 +5,7 @@ import { notionCommentName, notionIntegrationStatus, notionService, previewNotio
 import { coreNotionCaller, coreNotionModule, notionPeopleStatus, requestNotionPeopleSync, saveNotionPeopleSettings, saveNotionPeopleView, verifyNotionPeople } from "../notion-people.ts";
 import { type D1Database, type D1Result } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
+import { discordReportOptionErrors, parseDiscordReportOptions } from "../discord-attendance-report.ts";
 import { bundledModuleRegistry } from "../../../../packages/shared/src/module-platform.ts";
 import { type DiscordAnomalyReportsInput, type DiscordChannelManagerInput, EmailProviderError, type Env, type GoogleCalendarSecret, IntegrationUnreadableError, type Principal, allInOrder, authorizedRead, googleCalendarReauthorizationRequired, integrationSecretUnreadable, parseJson, readIntegrationSecret, requireDatabase, requireProviderAuthority, requireRole, resendErrorMessage, response, sealIntegrationSecret, sha256, validEmail, writeAudit } from "./core.ts";
 import { discordCommandStatus } from "./discord-commands.ts";
@@ -148,13 +149,22 @@ export async function discordChannelManagerSettings(request: Request, env: Env):
 }
 export async function discordAnomalyReportSettings(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
-  const existing = await db.prepare("SELECT discord_anomaly_reports_enabled AS enabled, discord_anomaly_report_channel_id AS channelId, discord_anomaly_reports_enabled_at AS enabledAt FROM organization_settings WHERE installation_id = 'primary'").first<{ enabled?: number; channelId?: string | null; enabledAt?: string | null }>();
-  if (request.method === "GET") return response({ enabled: Boolean(existing?.enabled), channelId: existing?.channelId ?? "" });
+  const existing = await db.prepare("SELECT discord_anomaly_reports_enabled AS enabled, discord_anomaly_report_channel_id AS channelId, discord_anomaly_reports_enabled_at AS enabledAt, discord_report_options AS options FROM organization_settings WHERE installation_id = 'primary'").first<{ enabled?: number; channelId?: string | null; enabledAt?: string | null; options?: string | null }>();
+  if (request.method === "GET") return response({ enabled: Boolean(existing?.enabled), channelId: existing?.channelId ?? "", options: parseDiscordReportOptions(existing?.options) });
   const input = await parseJson<DiscordAnomalyReportsInput>(request); const errors: string[] = [];
   if (typeof input.enabled !== "boolean") errors.push("Anomaly reports enabled must be true or false");
   const channelId = input.channelId === undefined ? existing?.channelId ?? null : input.channelId?.trim() || null;
   if (channelId && !/^\d{10,24}$/.test(channelId)) errors.push("Private report channel ID must contain 10 to 24 digits");
   if (input.enabled && !channelId) errors.push("A private report channel ID is required when anomaly reports are enabled");
+  // Optional, so a dashboard that predates the report options keeps the saved ones. Only labels that exist may be chosen.
+  if (input.options !== undefined) {
+    const labelIds = new Set(((await db.prepare("SELECT id FROM member_labels WHERE installation_id = 'primary'").all<{ id: string }>()).results ?? []).map((label) => label.id));
+    // A label deleted since (a roster restore) is dropped from the saved choice instead of blocking every save.
+    const savedIds = new Set(parseDiscordReportOptions(existing?.options).groupLabelIds);
+    const sent = input.options as { groupLabelIds?: unknown } | null;
+    if (sent && typeof sent === "object" && Array.isArray(sent.groupLabelIds)) sent.groupLabelIds = sent.groupLabelIds.filter((id) => typeof id !== "string" || labelIds.has(id) || !savedIds.has(id));
+    errors.push(...discordReportOptionErrors(input.options, labelIds));
+  }
   if (errors.length) throw new HttpError(400, "Invalid Discord anomaly report settings", errors);
   if (input.enabled && channelId) {
     await requireIntegrationConfigured(env, "discord");
@@ -165,9 +175,10 @@ export async function discordAnomalyReportSettings(request: Request, env: Env): 
   }
   const now = new Date().toISOString();
   const enabledAt = input.enabled ? (!existing?.enabled || existing.channelId !== channelId ? now : existing.enabledAt ?? now) : null;
-  await db.prepare("UPDATE organization_settings SET discord_anomaly_reports_enabled = ?, discord_anomaly_report_channel_id = ?, discord_anomaly_reports_enabled_at = ? WHERE installation_id = 'primary'").bind(input.enabled ? 1 : 0, channelId, enabledAt).run();
-  await writeAudit(db, principal, "discord.anomaly_reports_updated", "integration", "discord", { enabled: input.enabled, channelId });
-  return response({ enabled: input.enabled, channelId: channelId ?? "" });
+  const options = input.options === undefined ? parseDiscordReportOptions(existing?.options) : parseDiscordReportOptions({ ...parseDiscordReportOptions(existing?.options), ...input.options as object });
+  await db.prepare("UPDATE organization_settings SET discord_anomaly_reports_enabled = ?, discord_anomaly_report_channel_id = ?, discord_anomaly_reports_enabled_at = ?, discord_report_options = ? WHERE installation_id = 'primary'").bind(input.enabled ? 1 : 0, channelId, enabledAt, JSON.stringify(options)).run();
+  await writeAudit(db, principal, "discord.anomaly_reports_updated", "integration", "discord", { enabled: input.enabled, channelId, ...(input.options === undefined ? {} : { options }) });
+  return response({ enabled: input.enabled, channelId: channelId ?? "", options });
 }
 export async function integrationCapabilities(request: Request, env: Env): Promise<Response> {
   const [, [flags, records, calendar]] = await authorizedRead(request, env, ["admin", "operator"], () => allInOrder(

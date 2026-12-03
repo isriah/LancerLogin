@@ -127,7 +127,7 @@ export type ModuleInterfaceUse = {
 };
 
 /** What a module may do with one bound Notion database (SDK 1.8.0). Each maps to one call of `services.notion`. */
-export const moduleNotionOperations = ["retrieve", "query", "pages.create", "pages.retrieve", "pages.update", "pages.trash", "comments.create"] as const;
+export const moduleNotionOperations = ["retrieve", "query", "pages.create", "pages.retrieve", "pages.update", "pages.trash", "pages.content", "comments.create"] as const;
 export type ModuleNotionOperation = (typeof moduleNotionOperations)[number];
 /** Workspace user access a module may ask for: listing members, reading one, and seeing email addresses. */
 export const moduleNotionUserOperations = ["list", "retrieve", "email"] as const;
@@ -531,6 +531,7 @@ export const attendanceModule = freeze<ModuleDefinition>({
     { path: "/meetings", match: "prefix", access: "workspace" },
     { path: "/meeting-series", match: "prefix", access: "workspace" },
     { path: "/meeting-templates", match: "prefix", access: "workspace" },
+    { path: "/meeting-defaults", match: "exact", access: "workspace" },
     { path: "/attendance", match: "prefix", access: "workspace" },
     { path: "/labels/targets", match: "prefix", access: "workspace" },
     { path: "/reports/attendance", match: "exact", access: "workspace" },
@@ -567,7 +568,7 @@ export const attendanceModule = freeze<ModuleDefinition>({
     ],
     sharedFields: [
       { table: "members", columns: ["attendance_required_from"] },
-      { table: "organization_settings", columns: ["late_scan_minutes", "discord_contest_window_hours", "discord_block_recontests_after_rejection", "discord_channel_manager_enabled", "attendance_reporting_starts_on", "anomaly_late_threshold_minutes", "anomaly_early_threshold_minutes", "discord_anomaly_reports_enabled", "discord_anomaly_report_channel_id", "discord_anomaly_reports_enabled_at", "attendance_recent_days", "attendance_policy_activated_on", "kiosk_authentication_method", "early_scan_minutes"] },
+      { table: "organization_settings", columns: ["late_scan_minutes", "discord_contest_window_hours", "discord_block_recontests_after_rejection", "discord_channel_manager_enabled", "attendance_reporting_starts_on", "anomaly_late_threshold_minutes", "anomaly_early_threshold_minutes", "discord_anomaly_reports_enabled", "discord_anomaly_report_channel_id", "discord_anomaly_reports_enabled_at", "attendance_recent_days", "attendance_policy_activated_on", "kiosk_authentication_method", "early_scan_minutes", "require_check_out", "discord_check_in", "discord_report_options"] },
     ],
     transientAuthority: [
       { table: "kiosk_enrollment_sessions", columns: ["state", "expires_at"] },

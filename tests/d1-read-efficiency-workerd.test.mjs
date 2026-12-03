@@ -28,9 +28,9 @@ test("real D1 indexes, scoped reports and revision cache reduce row reads withou
       INSERT INTO attendance_corrections(id,installation_id,member_id,meeting_id,disposition,reason,created_by,created_at) SELECT m.id||t.id,'primary',m.id,t.id,'present','Synthetic correction','admin','2026-02-03' FROM members m CROSS JOIN meetings t;`.replace(/\n/g, " "));
     const source = workerSource();
     const attendanceSql = source.match(/db\.prepare\("(SELECT m\.id AS memberId[^"\n]+)"\)\.bind\(meetingId/)[1];
-    const before = await database.prepare(attendanceSql).bind("meeting1", "meeting1", "meeting1", "meeting1", 0).all();
+    const before = await database.prepare(attendanceSql).bind("meeting1", "meeting1", "meeting1", "meeting1", "meeting1", "meeting1", 0).all();
     for (const name of deferred) await applyMigration(database, name);
-    const after = await database.prepare(attendanceSql).bind("meeting1", "meeting1", "meeting1", "meeting1", 0).all();
+    const after = await database.prepare(attendanceSql).bind("meeting1", "meeting1", "meeting1", "meeting1", "meeting1", "meeting1", 0).all();
     assert.deepEqual(after.results, before.results);
     assert.ok(after.meta.rows_read < before.meta.rows_read / 10, `before=${before.meta.rows_read}, after=${after.meta.rows_read}`);
     const payload = Buffer.from(JSON.stringify({ userId: "admin", role: "admin", expiresAt: Date.now() + 60_000 })).toString("base64url");

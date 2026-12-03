@@ -3,6 +3,9 @@ import { attendanceDisposition, DEFAULT_ANOMALY_THRESHOLD_MINUTES, meanAnomalous
 import { localDate as policyLocalDate, participationStartDate, type PolicyLabel } from "../attendance-policy.ts";
 import { type D1Statement } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
+import { memberIdCaseConflicts } from "../../../../packages/shared/src/member-lookup.mjs";
+/** A member ID compared without case, as findMemberById does. */
+const memberIdKey = (value: string) => value.trim().toLowerCase();
 import { type Env, type MemberInput, allInOrder, auditStatement, authorizedRead, parseJson, requireDatabase, requireRole, response, sha256Hex, validEmail, withSession } from "./core.ts";
 import { integrationRecord } from "./integration-support.ts";
 import { labels } from "./labels.ts";
@@ -15,18 +18,32 @@ export async function members(request: Request, env: Env): Promise<Response> {
       () => requireDatabase(env).prepare("SELECT m.id, m.external_id AS memberId, m.first_name AS firstName, m.last_name AS lastName, m.email, m.discord_user_id AS discordUserId, m.active, m.created_at AS rosterAddedAt, EXISTS(SELECT 1 FROM users u WHERE u.installation_id = m.installation_id AND u.member_id = m.id AND u.active = 1) AS hasDashboardAccess FROM members m WHERE m.installation_id = 'primary' ORDER BY m.last_name, m.first_name").all(),
       () => integrationRecord(env, "discord"),
     ));
-    const discordConfigured = Boolean(discord?.verifiedAt && discord.enabled !== 0); return response({ members: result.results ?? [], discordConfigured });
+    const discordConfigured = Boolean(discord?.verifiedAt && discord.enabled !== 0); const rows = (result.results ?? []) as { memberId: string; active?: number | boolean }[];
+    // IDs that differ only by case, saved before IDs ignored case: Roster asks an Admin to rename one of each group.
+    return response({ members: rows, discordConfigured, memberIdCaseConflicts: memberIdCaseConflicts(rows.filter((row) => row.active).map((row) => row.memberId)) });
   }
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
   const input = await parseJson<{ members?: MemberInput[]; mode?: "merge" | "replace" }>(request); const mode = input.mode ?? "merge";
   if (!["merge", "replace"].includes(mode)) throw new HttpError(400, "Roster import mode must be merge or replace");
   if (!Array.isArray(input.members) || !input.members.length || input.members.length > 500) throw new HttpError(400, "Provide between 1 and 500 roster members");
   const seen = new Set<string>(); const errors: string[] = []; const warnings: string[] = [];
-  input.members.forEach((member, index) => { const prefix = `Member ${index + 1}`; if (!member.memberId?.trim() || !member.firstName?.trim() || !member.lastName?.trim()) errors.push(`${prefix} requires memberId, firstName, and lastName`); if (member.memberId && seen.has(member.memberId.trim())) errors.push(`${prefix} duplicates memberId ${member.memberId.trim()}`); if (member.memberId) seen.add(member.memberId.trim()); if (member.email && !validEmail(member.email)) errors.push(`${prefix} has an invalid email`); if (member.discordUserId && !/^\d{10,24}$/.test(member.discordUserId)) warnings.push(`${prefix} Discord user ID was ignored; link Discord later from Optional integrations.`); });
+  input.members.forEach((member, index) => { const prefix = `Member ${index + 1}`; if (!member.memberId?.trim() || !member.firstName?.trim() || !member.lastName?.trim()) errors.push(`${prefix} requires memberId, firstName, and lastName`); if (member.memberId && seen.has(memberIdKey(member.memberId))) errors.push(`${prefix} duplicates memberId ${member.memberId.trim()} (member IDs ignore case)`); if (member.memberId) seen.add(memberIdKey(member.memberId)); if (member.email && !validEmail(member.email)) errors.push(`${prefix} has an invalid email`); if (member.discordUserId && !/^\d{10,24}$/.test(member.discordUserId)) warnings.push(`${prefix} Discord user ID was ignored; link Discord later from Optional integrations.`); });
   if (errors.length) throw new HttpError(400, "Invalid roster", errors);
   const now = new Date().toISOString();
-  const importedIds = input.members.map((member) => member.memberId!.trim());
   const existing = await db.prepare("SELECT external_id AS memberId, active FROM members WHERE installation_id = 'primary'").all<{ memberId: string; active: number }>();
+  // Member IDs ignore case: a row whose ID matches a saved member only in case updates that member and keeps its saved
+  // capitalization. One that matches two saved members only in case (IDs that differ only by case, from before) is refused.
+  const saved = existing.results ?? [];
+  input.members.forEach((member, index) => {
+    const typed = member.memberId!.trim(); if (saved.some((row) => row.memberId === typed)) return;
+    // An active member wins over inactive ones, so deactivating the extra record of a pair settles which one is meant.
+    const all = saved.filter((row) => memberIdKey(row.memberId) === memberIdKey(typed)); const active = all.filter((row) => row.active);
+    const matching = active.length ? active : all;
+    if (matching.length === 1) member.memberId = matching[0]!.memberId;
+    else if (matching.length > 1) errors.push(`Member ${index + 1} ID ${typed} matches ${matching.map((row) => row.memberId).sort().join(" and ")}, which differ only by case. Use the exact ID, or deactivate the extra record in Roster first.`);
+  });
+  if (errors.length) throw new HttpError(400, "Invalid roster", errors);
+  const importedIds = input.members.map((member) => member.memberId!.trim());
   const incoming = new Set(importedIds); const deactivated = mode === "replace" ? (existing.results ?? []).filter((member) => member.active && !incoming.has(member.memberId)).length : 0;
   const statements: D1Statement[] = mode === "replace" ? [db.prepare(`UPDATE members SET inactive_periods_json = ${inactivePeriodsUpdateSql("0")}, active = 0 WHERE installation_id = 'primary' AND external_id NOT IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(importedIds))] : [];
   // Email and Discord user ID change only to a value the file gives: a missing column, a blank cell or an ignored Discord ID
@@ -84,13 +101,15 @@ export async function memberHistory(request: Request, env: Env, externalId: stri
   ]);
   if (!member) throw new HttpError(404, "Member not found");
   // Meetings saved before times were stored canonically may hold an offset or no milliseconds; julianday compares them by time.
-  const rows = await db.prepare("SELECT meeting.id AS meetingId, meeting.title, meeting.starts_at AS startsAt, meeting.ends_at AS endsAt, (SELECT c.disposition FROM attendance_corrections c WHERE c.member_id = ? AND c.meeting_id = meeting.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS correction, (SELECT c.reason FROM attendance_corrections c WHERE c.member_id = ? AND c.meeting_id = meeting.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS reason, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.member_id = ? AND e.meeting_id = meeting.id AND e.action = 'check_in') AS checkedInAt, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.member_id = ? AND e.meeting_id = meeting.id AND e.action = 'check_out') AS checkedOutAt FROM meetings meeting WHERE meeting.installation_id = 'primary' AND meeting.deleted_at IS NULL AND julianday(meeting.ends_at) <= julianday(?) ORDER BY meeting.starts_at DESC").bind(member.id, member.id, member.id, member.id, new Date().toISOString()).all<{ meetingId: string; title: string; startsAt: string; endsAt: string; correction?: "present" | "absent" | "excused"; reason?: string; checkedInAt?: string; checkedOutAt?: string }>();
+  // Require check-out is requireCheckOutSql("meeting") written out, so the statement stays one plain string.
+  const rows = await db.prepare("SELECT meeting.id AS meetingId, meeting.title, meeting.starts_at AS startsAt, meeting.ends_at AS endsAt, COALESCE(meeting.require_check_out, (SELECT s.require_check_out FROM organization_settings s WHERE s.installation_id = meeting.installation_id), 1) AS requireCheckOut, (SELECT c.disposition FROM attendance_corrections c WHERE c.member_id = ? AND c.meeting_id = meeting.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS correction, (SELECT c.reason FROM attendance_corrections c WHERE c.member_id = ? AND c.meeting_id = meeting.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS reason, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.member_id = ? AND e.meeting_id = meeting.id AND e.action = 'check_in') AS checkedInAt, (SELECT MIN(e.occurred_at) FROM attendance_events e WHERE e.member_id = ? AND e.meeting_id = meeting.id AND e.action = 'check_out') AS checkedOutAt FROM meetings meeting WHERE meeting.installation_id = 'primary' AND meeting.deleted_at IS NULL AND julianday(meeting.ends_at) <= julianday(?) ORDER BY meeting.starts_at DESC").bind(member.id, member.id, member.id, member.id, new Date().toISOString()).all<{ meetingId: string; title: string; startsAt: string; endsAt: string; requireCheckOut: number; correction?: "present" | "absent" | "excused"; reason?: string; checkedInAt?: string; checkedOutAt?: string }>();
   // Organization-local dates on both sides, as the attendance policy compares them.
   const timeZone = settings?.timeZone || "UTC"; const participationStartsOn = participationStartDate(member, timeZone);
   const history = (rows.results ?? []).filter((row) => policyLocalDate(row.startsAt, timeZone) >= participationStartsOn).map((row) => {
     const events = [{ action: "check_in" as const, occurredAt: row.checkedInAt }, ...(row.checkedOutAt ? [{ action: "check_out" as const, occurredAt: row.checkedOutAt }] : [])].filter((event) => event.occurredAt);
-    const derived = attendanceDisposition(events, row.correction);
-    return { ...row, disposition: inactiveAt(member.inactivePeriodsJson, row.startsAt) ? "not_required" : derived === "active" ? "absent" : derived };
+    const derived = attendanceDisposition(events, row.correction, row.requireCheckOut);
+    const { requireCheckOut: _requireCheckOut, ...visible } = row;
+    return { ...visible, disposition: inactiveAt(member.inactivePeriodsJson, row.startsAt) ? "not_required" : derived === "active" ? "absent" : derived };
   });
   const meanAnomalyMinutes = meanAnomalousMinutes(history, settings?.anomalyLateThresholdMinutes ?? DEFAULT_ANOMALY_THRESHOLD_MINUTES, settings?.anomalyEarlyThresholdMinutes ?? DEFAULT_ANOMALY_THRESHOLD_MINUTES);
   const { inactivePeriodsJson: _inactivePeriodsJson, ...memberResponse } = member;

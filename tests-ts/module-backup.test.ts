@@ -16,8 +16,22 @@ import { omitContestResubmissionFields } from "./fixtures/backup-versions.ts";
 import { syntheticAddonModule, syntheticNotesModule } from "./fixtures/synthetic-plugin/external-manifests.ts";
 import { syntheticAddonApiModule, syntheticNotesApiModule } from "./fixtures/synthetic-plugin/external-modules.ts";
 
-// The envelope Core exports now, at schema 55.
+// The envelope Core exports now, at schema 58.
 const golden = JSON.parse(readFileSync(new URL("./fixtures/first-party-backup-envelope.json", import.meta.url), "utf8"));
+// The envelope Core exported at schema 57, before the attendance report's options joined Attendance's organization settings.
+const schema57Golden = JSON.parse(readFileSync(new URL("./fixtures/first-party-backup-envelope-schema-57.json", import.meta.url), "utf8"));
+// The envelope Core exported at schema 56, before Discord check-in joined Attendance's organization settings.
+const schema56Golden = JSON.parse(readFileSync(new URL("./fixtures/first-party-backup-envelope-schema-56.json", import.meta.url), "utf8"));
+const withoutOrganizationColumn = (column: string) => (envelope: any) => ({ ...envelope, ownership: { ...envelope.ownership, modules: envelope.ownership.modules.map((module: any) => ({ ...module, sharedFields: module.sharedFields.map((field: any) => field.table === "organization_settings" ? { ...field, columns: field.columns.filter((name: string) => name !== column) } : field) })) } });
+// Fields added after the schema 56 envelope: the organization's Discord check-in default (schema 57, migration 0115).
+const schema57 = withoutOrganizationColumn("discord_check_in");
+// Fields added after the schema 57 envelope: the attendance report's options (schema 58, migration 0116).
+const schema58 = withoutOrganizationColumn("discord_report_options");
+// The envelope Core exported at schema 55, before Require check-out joined Attendance's organization settings.
+const schema55Golden = JSON.parse(readFileSync(new URL("./fixtures/first-party-backup-envelope-schema-55.json", import.meta.url), "utf8"));
+// Fields added after the schema 55 envelope: the organization's Require check-out (schema 56, migration 0114). Each
+// meeting's own choice is a column of meetings, which the envelope does not list.
+const schema56 = (envelope: any) => ({ ...envelope, ownership: { ...envelope.ownership, modules: envelope.ownership.modules.map((module: any) => ({ ...module, sharedFields: module.sharedFields.map((field: any) => field.table === "organization_settings" ? { ...field, columns: field.columns.filter((column: string) => column !== "require_check_out") } : field) })) } });
 // The envelope Core exported at schema 54, before people matching's settings joined installation backups.
 const schema54Golden = JSON.parse(readFileSync(new URL("./fixtures/first-party-backup-envelope-schema-54.json", import.meta.url), "utf8"));
 // The envelope Core exported at schema 53, before each module's Notion comment name joined installation backups.
@@ -74,14 +88,14 @@ test("plugin-free builds keep the first-party backup envelope and an empty plugi
   const db = new BackupDatabase(); t.after(() => db.raw.close()); const client = backupClient(worker, db);
   for (const scope of ["meetings", "roster", "installation"] as const) {
     const backup = await client.backup(scope);
-    assert.equal(backup.schemaVersion, 55);
-    assert.deepEqual(backup.ownership, golden[scope].ownership, `${scope} ownership matches the schema 55 envelope`);
+    assert.equal(backup.schemaVersion, 58);
+    assert.deepEqual(backup.ownership, golden[scope].ownership, `${scope} ownership matches the schema 58 envelope`);
     assert.deepEqual(Object.keys(backup.tables), golden[scope].tables);
     // Schema 43 differs from the schema 41 and 42 envelope only by Carpool, and schema 44 from schema 43 only by Outreach:
     // each moved into a plugin with its own section. Schema 48 differs from schema 47 only by the simulator's sessions, and
     // schema 49 from schema 48 only by the FIRST credentials, schema 50 from schema 49 only by the reporting start dates, and
     // schema 51 from schema 50 only by the early arrival allowance, and schema 53 from schema 52 only by the Notion tables, and
-    // schema 54 from schema 53 only by the Notion comment names, and schema 55 from schema 54 only by people matching's settings.
+    // schema 54 from schema 53 only by the Notion comment names, and schema 55 from schema 54 only by people matching's settings, and schema 56 from schema 55 only by Require check-out, and schema 57 from schema 56 only by Discord check-in, and schema 58 from schema 57 only by the attendance report's options.
     assert.deepEqual(without(historicalGolden[scope], "carpool", "carpool_"), schema43Golden[scope]);
     assert.deepEqual(without(schema43Golden[scope], "hour-tracking", "hours_"), schema44(schema47Golden[scope]));
     assert.deepEqual(schema48(schema47Golden[scope]), schema48Golden[scope]);
@@ -90,7 +104,10 @@ test("plugin-free builds keep the first-party backup envelope and an empty plugi
     assert.deepEqual(schema51(schema52Golden[scope]), schema50Golden[scope]);
     assert.deepEqual(schema53(schema53Golden[scope]), schema52Golden[scope]);
     assert.deepEqual(schema54(schema54Golden[scope]), schema53Golden[scope]);
-    assert.deepEqual(schema55(golden[scope]), schema54Golden[scope]);
+    assert.deepEqual(schema55(schema55Golden[scope]), schema54Golden[scope]);
+    assert.deepEqual(schema56(schema56Golden[scope]), schema55Golden[scope]);
+    assert.deepEqual(schema57(schema57Golden[scope]), schema56Golden[scope]);
+    assert.deepEqual(schema58(golden[scope]), schema57Golden[scope]);
     // Core still recognizes the historical metadata and Core-section tables of both modules exactly.
     assert.deepEqual(historicalGolden[scope].ownership.modules.slice(1), extractedModuleOwnership(scope, 42));
     assert.deepEqual(schema43Golden[scope].ownership.modules.slice(1), extractedModuleOwnership(scope, 43));
@@ -125,7 +142,7 @@ test("schema 50 installation backups carry the FIRST credential; older backups r
   db.raw.exec("INSERT INTO first_team_cache(installation_id,program,number,name,location,season,source,checked_ms) VALUES('primary','FRC','321','Test Robotics A','Testville, PA',2026,'events-api',1); INSERT INTO first_seasons VALUES('primary','FRC',2026,1); INSERT INTO first_requests VALUES('primary','events-api','synthetic',1)");
   const credential = db.rows("SELECT * FROM first_credentials")[0];
   const backup = await client.backup("installation");
-  assert.equal(backup.schemaVersion, 55);
+  assert.equal(backup.schemaVersion, 58);
   assert.deepEqual(backup.tables.first_credentials, [credential]);
   assert.equal(JSON.stringify(backup).includes("synthetic-frc-token"), false, "only the ciphertext travels");
   for (const table of ["first_team_cache", "first_seasons", "first_requests"]) assert.equal(table in backup.tables, false, `${table} is never backed up`);
@@ -163,7 +180,7 @@ test("installation backups carry the Notion connection and chosen databases from
   // Column matches (migration 0111) never travel: after a restore, exact names are matched again on the module's next check.
   const { columns_json: _matches, ...binding } = db.rows("SELECT * FROM notion_bindings WHERE module_id='attendance'")[0]!;
   const backup = await client.backup("installation");
-  assert.equal(backup.schemaVersion, 55);
+  assert.equal(backup.schemaVersion, 58);
   assert.deepEqual(backup.tables.notion_connection, [connection], "the ciphertext, IV, switch and record travel; the rate-limit pause does not");
   assert.deepEqual(backup.tables.notion_bindings, [binding], "a module whose code is not in this build carries none of its choices");
   assert.deepEqual(backup.tables.notion_comment_names, [commentName], "nor its comment name");
@@ -285,7 +302,7 @@ test("installation backups carry people matching's settings and Core's own Notio
   assert.deepEqual(await listNotionPeopleAccounts(db, "primary"), [{ memberId: "member", externalId: "001", name: "Synthetic Member", notionUserId: account, matched: true }]);
 
   const backup = await client.backup("installation");
-  assert.equal(backup.schemaVersion, 55);
+  assert.equal(backup.schemaVersion, 58);
   const settings = { installation_id: "primary", enabled: 1, dry_run: 0, sync_hour: 4, needs_account_view_url: "https://www.notion.so/test-view", revision: 3, updated_at: "2026-11-27T00:00:00.000Z" };
   assert.deepEqual(backup.tables.notion_people_settings, [settings], "what an Admin chose travels; the checked layout and what Notion last refused do not");
   assert.deepEqual(backup.tables.notion_bindings.map((row: any) => `${row.module_id}:${row.binding_id}`), ["core:people", "core:task"], "Core's own databases travel though Core is no module; a module not in this build still carries none");

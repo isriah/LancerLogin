@@ -150,11 +150,22 @@ export function nextAttendanceAction(events: AttendanceEventLike[], occurredAt: 
   return { status: "accepted", action: ordered.some((event) => event.action === "check_in") ? "check_out" : "check_in" };
 }
 
-export function attendanceDisposition(events: AttendanceEventLike[], correction?: Exclude<AttendanceDisposition, "active"> | null): AttendanceDisposition {
+/**
+ * SQL for a meeting's effective Require check-out (migration 0114): the meeting's own choice, or the organization default
+ * when it has none. `meeting` is the meetings table alias in the surrounding query.
+ */
+export const requireCheckOutSql = (meeting: string) => `COALESCE(${meeting}.require_check_out, (SELECT s.require_check_out FROM organization_settings s WHERE s.installation_id = ${meeting}.installation_id), 1)`;
+
+/**
+ * A member's attendance at one meeting. A check-in alone is present when the meeting doesn't require a check-out, and
+ * active (absent once attendance closes) when it does.
+ */
+export function attendanceDisposition(events: AttendanceEventLike[], correction?: Exclude<AttendanceDisposition, "active"> | null, checkOutRequired: boolean | number | null = true): AttendanceDisposition {
   if (correction) return correction;
   const checkedIn = events.some((event) => event.action === "check_in");
   const checkedOut = events.some((event) => event.action === "check_out");
-  if (checkedIn && checkedOut) return "present";
+  // Only an explicit 0 or false lifts the requirement: a missing value keeps it, as before migration 0114.
+  if (checkedIn && (checkedOut || checkOutRequired === false || checkOutRequired === 0)) return "present";
   if (checkedIn) return "active";
   return "absent";
 }

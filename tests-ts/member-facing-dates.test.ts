@@ -119,5 +119,5 @@ test("a Discord anomaly report header names the meeting's local day", async (con
   const jobIds = [...registeredCoreSchedulerJobs, ...registeredModuleSchedulerJobs].map((job) => job.id);
   await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: jobIds.indexOf("attendance.discord-anomalies") * 300_000 } as never, env);
   assert.equal(messages.length, 1);
-  assert.match(messages[0]!, new RegExp(`^\\*\\*Attendance anomalies · Test Build Night\\*\\*\\nMeeting date: ${expected}\\n• Test Student A \\(TEST-A\\) — arrived 20 min late`));
+  assert.match(messages[0]!, new RegExp(`^\\*\\*Attendance report · Test Build Night\\*\\*\\nMeeting date: ${expected} · [^\\n]+\\n\\*\\*Anomalies \\(1\\)\\*\\*\\n• Test Student A \\(TEST-A\\) · arrived 20 min late`));
 });

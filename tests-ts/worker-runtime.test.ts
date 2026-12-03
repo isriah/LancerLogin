@@ -1,4 +1,5 @@
 // Worker runtime routes, settings, Discord, kiosks, calendars and backups that need no plugin, run without composing one. The Outreach-dependent cases are in outreach/worker-runtime.ts (outreach-worker-runtime.test.ts).
+import { defaultDiscordReportOptions } from "../apps/api/src/discord-attendance-report.ts";
 import { omitContestResubmissionFields } from "./fixtures/backup-versions.ts";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -934,9 +935,9 @@ test("meeting creation uses the first matching weight rule and permits an explic
   const database = new FakeDatabase(); database.rows.set("time_zone AS timeZone", { timeZone: "UTC", lateScanMinutes: 30 }); database.rows.set("SELECT id, name, weight FROM meeting_weight_categories", { id: "weight-long", name: "Long meeting", weight: 2 });
   const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: database } as unknown as Env; const cookie = await sessionCookie("operator");
   const automatic = await worker.fetch(request("/meetings", { title: "Long rehearsal", startsAt: "2026-09-10T18:00:00.000Z", endsAt: "2026-09-10T22:00:00.000Z", required: true }, { cookie }), env); assert.equal(automatic.status, 201);
-  const weightedInsert = database.batches.at(-1)?.find((call) => call.sql.includes("INSERT INTO meetings")); assert.deepEqual(weightedInsert?.values.slice(-4), ["weight-long", "Long meeting", 2, "all"]);
+  const weightedInsert = database.batches.at(-1)?.find((call) => call.sql.includes("INSERT INTO meetings")); assert.deepEqual(weightedInsert?.values.slice(-6, -2), ["weight-long", "Long meeting", 2, "all"]);
   const explicitDefault = await worker.fetch(request("/meetings", { title: "Manual default", startsAt: "2026-09-11T18:00:00.000Z", endsAt: "2026-09-11T22:00:00.000Z", required: true, weightCategoryId: null }, { cookie }), env); assert.equal(explicitDefault.status, 201);
-  const defaultInsert = database.batches.at(-1)?.find((call) => call.sql.includes("INSERT INTO meetings")); assert.deepEqual(defaultInsert?.values.slice(-4), [null, null, 1, "all"]);
+  const defaultInsert = database.batches.at(-1)?.find((call) => call.sql.includes("INSERT INTO meetings")); assert.deepEqual(defaultInsert?.values.slice(-6, -2), [null, null, 1, "all"]);
   assert.ok(database.calls.find((call) => call.sql.includes("minimum_duration_minutes <= ?"))?.values.includes(240));
 });
 
@@ -1331,7 +1332,7 @@ test("kiosk attendance is installation-scoped and idempotent by event ID", async
   const insert = [...database.calls, ...database.batches.flat()].find((call) => call.sql.includes("INSERT OR IGNORE INTO attendance_events"));
   assert.ok(insert);
   assert.ok(insert.sql.includes("installation_id"));
-  assert.ok(database.calls.some((call) => call.sql.includes("external_id = ?") && call.values.filter((value) => value === "ROSTER-001").length === 2));
+  assert.ok(database.calls.some((call) => call.sql.includes("external_id = ?1") && call.sql.includes("COLLATE NOCASE") && call.values.filter((value) => value === "ROSTER-001").length === 1));
   assert.ok(insert.values.includes("member-1"));
   assert.equal(insert.values.includes("ROSTER-001"), false);
   assert.ok(insert.values.includes("offline-event-1"));
@@ -2340,9 +2341,9 @@ test("Discord anomaly reports require an Admin-selected separate text channel in
   globalThis.fetch = async () => new Response(JSON.stringify({ id: "323456789012345678", guild_id: channelGuildId, type: 0 }), { headers: { "content-type": "application/json" } });
   try {
     const read = await worker.fetch(request("/admin/integrations/discord/anomaly-reports", undefined, { cookie: adminCookie }), env);
-    assert.deepEqual(await read.json(), { enabled: false, channelId: "" });
+    assert.deepEqual(await read.json(), { enabled: false, channelId: "", options: defaultDiscordReportOptions });
     const saved = await worker.fetch(request("/admin/integrations/discord/anomaly-reports", { enabled: true, channelId: "323456789012345678" }, { method: "PATCH", cookie: adminCookie }), env);
-    assert.deepEqual(await saved.json(), { enabled: true, channelId: "323456789012345678" });
+    assert.deepEqual(await saved.json(), { enabled: true, channelId: "323456789012345678", options: defaultDiscordReportOptions });
     const update = database.calls.find((call) => call.sql.includes("SET discord_anomaly_reports_enabled = ?"));
     assert.equal(update?.values[0], 1); assert.equal(update?.values[1], "323456789012345678"); assert.ok(Date.parse(String(update?.values[2])) > 0);
     assert.ok(database.calls.some((call) => call.values.includes("discord.anomaly_reports_updated")));
@@ -2568,15 +2569,19 @@ test("scheduled Discord anomaly delivery uses the private channel, separate valu
   globalThis.fetch = async (input, init) => { const payload = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined; outbound.push({ url: String(input), method: String(init?.method), payload }); if (init?.method === "POST") created += 1; return new Response(JSON.stringify({ id: `message-${created}` }), { headers: { "content-type": "application/json" } }); };
   try {
     await worker.scheduled({ cron: "*/5 * * * *" }, env);
-    const report = outbound.find((call) => call.method === "POST" && call.url.includes("/channels/323456789012345678/messages"));
-    assert.ok(report);
-    assert.match(String(report.payload?.content), /Avery Stone \(A-101\).*arrived 12\.5 min late.*left 17\.3 min early/);
-    assert.match(String(report.payload?.content), /more anomalous members omitted/);
-    assert.ok(String(report.payload?.content).length <= 2_000);
-    assert.doesNotMatch(String(report.payload?.content), /@everyone/);
-    assert.deepEqual(report.payload?.allowed_mentions, { parse: [] });
-    assert.equal(report.payload?.enforce_nonce, true); assert.equal(String(report.payload?.nonce).length, 25);
-    assert.ok(database.calls.some((call) => call.sql.includes("SET status = 'delivered'") && call.values.includes("meeting-1")));
+    // A long report goes out in parts, each within Discord's limit and with its own nonce, at most five.
+    const reports = outbound.filter((call) => call.method === "POST" && call.url.includes("/channels/323456789012345678/messages"));
+    assert.ok(reports.length > 1 && reports.length <= 5, String(reports.length));
+    assert.match(String(reports[0]!.payload?.content), /Avery Stone \(A-101\).*arrived 12\.5 min late.*left 17\.3 min early/);
+    for (const part of reports) {
+      assert.ok(String(part.payload?.content).length <= 2_000);
+      assert.doesNotMatch(String(part.payload?.content), /@everyone/);
+      assert.deepEqual(part.payload?.allowed_mentions, { parse: [] });
+      assert.equal(part.payload?.enforce_nonce, true); assert.equal(String(part.payload?.nonce).length, 25);
+    }
+    assert.equal(new Set(reports.map((part) => part.payload?.nonce)).size, reports.length);
+    // Delivered in this pass, or, when the pass's budget is spent between parts, left for a later pass to finish.
+    assert.ok(database.calls.some((call) => call.values.includes("meeting-1") && (call.sql.includes("SET status = 'delivered'") || call.values.includes("The rest of the report is posted on a later pass"))));
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -3515,7 +3520,7 @@ test("roster backup and restore retain label definitions, dated history, and att
   database.rows.set("SELECT attendance_recent_days AS recentDays", { recentDays: 30, policyActivatedOn: "2026-09-22" });
   const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: database } as unknown as Env; const cookie = await sessionCookie("admin");
   const exported = await worker.fetch(request("/admin/data/backup?scope=roster", undefined, { cookie }), env); assert.equal(exported.status, 200);
-  const backup = await exported.json() as { format: string; formatVersion: number; schemaVersion: number; ownership: unknown; tables: Record<string, unknown[]>; attendanceRecentDays: number; attendancePolicyActivatedOn: string }; assert.equal(backup.schemaVersion, 55); assert.equal(backup.format, "lancerlogin-community-modular"); assert.equal(backup.formatVersion, 1); assert.ok(backup.ownership); assert.equal(backup.attendanceRecentDays, 30); assert.equal(backup.attendancePolicyActivatedOn, "2026-09-22");
+  const backup = await exported.json() as { format: string; formatVersion: number; schemaVersion: number; ownership: unknown; tables: Record<string, unknown[]>; attendanceRecentDays: number; attendancePolicyActivatedOn: string }; assert.equal(backup.schemaVersion, 58); assert.equal(backup.format, "lancerlogin-community-modular"); assert.equal(backup.formatVersion, 1); assert.ok(backup.ownership); assert.equal(backup.attendanceRecentDays, 30); assert.equal(backup.attendancePolicyActivatedOn, "2026-09-22");
   assert.deepEqual(Object.keys(backup.tables).sort(), ["label_attendance_rules", "label_weekly_targets", "member_label_changes", "member_labels", "members"]);
   assert.deepEqual(backup.tables.label_attendance_rules, [{ id: "class-rule", installation_id: "primary", label_id: "mentor:primary", starts_on: null, ends_on: null, rule_type: "weighted_percentage", threshold_percent: 75, meetings_per_week: null, created_by: null, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", excused_handling: "count_missed" }]);
   assert.equal((await worker.fetch(request("/admin/data/restore", { scope: "roster", confirmation: "RESTORE ROSTER", backup }, { cookie }), env)).status, 200);
@@ -3535,7 +3540,7 @@ test("installation backup retains Discord role mappings while roster backup omit
   const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: database } as unknown as Env;
   const installation = await (await worker.fetch(request("/admin/data/backup?scope=installation", undefined, { cookie }), env)).json() as { schemaVersion: number; tables: Record<string, unknown[]> };
   const roster = await (await worker.fetch(request("/admin/data/backup?scope=roster", undefined, { cookie }), env)).json() as { tables: Record<string, unknown[]> };
-  assert.equal(installation.schemaVersion, 55); assert.equal(installation.tables.discord_label_role_mappings.length, 1);
+  assert.equal(installation.schemaVersion, 58); assert.equal(installation.tables.discord_label_role_mappings.length, 1);
   assert.equal(installation.tables.saved_report_views.length, 1); assert.equal(installation.tables.saved_report_tabs.length, 1);
   assert.equal(Object.hasOwn(roster.tables, "discord_label_role_mappings"), false);
   assert.equal(Object.hasOwn(roster.tables, "saved_report_views"), false);
@@ -3772,7 +3777,7 @@ test("contest backups retain rejected submission history, default schema40 and r
   const history = JSON.stringify([{ messageId: "original-message", createdAt: "2026-10-15T10:00:00Z", status: "rejected", resolvedBy: "admin-1", resolvedAt: "2026-10-15T11:00:00Z", reviewNote: "Original review", submittedByDiscordUserId: "synthetic-discord" }]);
   database.lists.set("FROM discord_attendance_contests WHERE", [{ installation_id: "primary", meeting_id: "meeting", member_id: "member", message_id: "new-message", status: "open", resolved_by: null, resolved_at: null, created_at: "2026-10-15T12:00:00Z", submitted_by_discord_user_id: "synthetic-discord", review_note: null, prior_reviews_json: history }]);
   const backup = await (await worker.fetch(request("/admin/data/backup?scope=meetings", undefined, { cookie }), env)).json() as any;
-  assert.equal(backup.schemaVersion, 55); assert.equal(backup.tables.discord_attendance_contests[0].prior_reviews_json, history);
+  assert.equal(backup.schemaVersion, 58); assert.equal(backup.tables.discord_attendance_contests[0].prior_reviews_json, history);
   const restore = (value: unknown) => worker.fetch(request("/admin/data/restore", { scope: "meetings", confirmation: "RESTORE MEETINGS", backup: value }, { cookie }), env);
   const restored = await restore(backup); assert.equal(restored.status, 200, await restored.clone().text());
   assert.ok(database.batches.at(-1)?.some(call => call.sql.includes("INSERT INTO discord_attendance_contests") && call.values.includes(history)));

@@ -60,13 +60,16 @@ export function notionRetryAfterMs(header: string | null): number | undefined {
 }
 
 const supportedPath = /^\/(?:databases|data_sources|pages|users|comments)(?:\/|\?|$)/;
+/** The one block path: reading a page's top-level blocks (`pageContent`). Nothing can change a block. */
+const blockChildrenPath = /^\/blocks\/[0-9a-f-]{32,36}\/children(?:\?|$)/;
 
 /**
  * Send one request to the Notion API and return its JSON. Throws a NotionError for anything else. `fetcher` is called
  * as a plain function. Nothing is retried: the caller decides, knowing whether the failure was uncertain.
  */
 export async function notionRequest(fetcher: typeof fetch, token: string, request: NotionRequest): Promise<NotionJson> {
-  if (!supportedPath.test(request.path) || request.path.includes("..")) throw new NotionError("Unsupported Notion operation.", "notion_unsupported", { status: 500 });
+  const blockRead = blockChildrenPath.test(request.path) && (request.method ?? "GET") === "GET";
+  if (!(supportedPath.test(request.path) || blockRead) || request.path.includes("..")) throw new NotionError("Unsupported Notion operation.", "notion_unsupported", { status: 500 });
   const creates = request.creates === true;
   let response: Response;
   try {

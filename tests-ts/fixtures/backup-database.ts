@@ -42,10 +42,10 @@ export function backupClient(worker: Fetcher, db: BackupDatabase) {
   // As a browser does, keep the session cookie a response sets: an installation restore ends every earlier session and
   // gives the restoring Admin a cookie for the new session epoch.
   let session: string | undefined;
-  const call = async (path: string, body?: unknown) => {
+  const call = async (path: string, body?: unknown, method?: string) => {
     await (started ??= worker.fetch(new Request("https://fixture.test/health"), env).then(() => { db.batches = 0; db.writeBatches = 0; }));
     const cookie = session ?? "lancerlogin_session=" + await createSessionCodec(sessionSecret).issue({ userId: "admin", role: "admin" });
-    const result = await worker.fetch(new Request("https://fixture.test" + path, { method: body ? "POST" : "GET", headers: { cookie, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }), env);
+    const result = await worker.fetch(new Request("https://fixture.test" + path, { method: method ?? (body ? "POST" : "GET"), headers: { cookie, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }), env);
     session = restoredSessionCookie(result) ?? session;
     return result;
   };

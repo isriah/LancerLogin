@@ -9,10 +9,23 @@ export function membersUseNumericIds(members) {
   return members.length > 0 && members.every((member) => /^\d+$/.test(String(member.memberId ?? "").trim()));
 }
 
-/** The member whose ID matches what was typed, ignoring case and surrounding spaces. */
+/**
+ * The member whose ID matches what was typed, ignoring case and surrounding spaces. An exact match always wins. When two
+ * members' IDs differ only by case (allowed before IDs ignored case), a typed ID that matches both only in case finds
+ * neither, rather than guessing; Roster flags those members (memberIdCaseConflicts) for an Admin to rename one.
+ */
 export function findMemberById(members, typed) {
-  const wanted = fold(typed);
-  return wanted ? members.find((member) => fold(member.memberId) === wanted) : undefined;
+  const wanted = fold(typed); if (!wanted) return undefined;
+  const exact = members.find((member) => String(member.memberId ?? "").trim() === String(typed).trim()); if (exact) return exact;
+  const matching = members.filter((member) => fold(member.memberId) === wanted);
+  return matching.length === 1 ? matching[0] : undefined;
+}
+
+/** Groups of member IDs that differ only by case, each group sorted, for Roster to flag. */
+export function memberIdCaseConflicts(memberIds) {
+  const groups = new Map();
+  for (const id of memberIds) { const key = fold(id); groups.set(key, [...(groups.get(key) ?? []), id]); }
+  return [...groups.values()].filter((ids) => ids.length > 1).map((ids) => [...ids].sort());
 }
 
 const nameWords = (member) => `${member.firstName ?? ""} ${member.lastName ?? ""}`.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);

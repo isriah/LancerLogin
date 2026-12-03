@@ -65,6 +65,14 @@ export const attendanceCleanupSteps: readonly CleanupStep[] = [
   { kind: "reset", table: "organization_settings", pending: "pin_lockout_enabled<>0 OR pin_lockout_attempts<>5 OR pin_lockout_minutes<>15", set: "pin_lockout_enabled=0,pin_lockout_attempts=5,pin_lockout_minutes=15", bindings: [] },
   // The early arrival allowance (migration 0099) returns to its 15-minute default.
   { kind: "reset", table: "organization_settings", pending: "early_scan_minutes<>15", set: "early_scan_minutes=15", bindings: [] },
+  // Require check-out (migration 0114) returns to its default: on.
+  { kind: "reset", table: "organization_settings", pending: "require_check_out<>1", set: "require_check_out=1", bindings: [] },
+  // Discord check-in (migration 0115) is an Attendance feature: its default returns to off and its codes go.
+  { kind: "reset", table: "organization_settings", pending: "discord_check_in<>'off'", set: "discord_check_in='off'", bindings: [] },
+  // The attendance report's options (migration 0116) return to the anomalies-only report.
+  { kind: "reset", table: "organization_settings", pending: "discord_report_options<>'{}'", set: "discord_report_options='{}'", bindings: [] },
+  { kind: "delete", table: "discord_check_in_failures" },
+  { kind: "delete", table: "discord_check_in_codes" },
   // Discord kiosk codes (migration 0100) are for Attendance kiosks only.
   { kind: "delete", table: "discord_kiosk_codes" },
   // Report ids for offline wrong-PIN reports (migration 0101) belong to Attendance kiosks.

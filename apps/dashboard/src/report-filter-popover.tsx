@@ -104,14 +104,14 @@ export function ReportFilterChoiceList({ title, searchLabel, items, onBack }: { 
 
 export type ReportChoiceOption = { id: string; name: string; note?: string };
 /** A list filter such as Labels: search, up to `limit` checked options, and Any or All matching. Nothing changes until Apply. */
-export function ReportChoiceFilter({ title, status, noun, options, missingIds, missingName, selected, match, limit = 25, onBack, onApply }: { title: string; status?: string; noun: string; options: ReportChoiceOption[]; missingIds: string[]; missingName: string; selected: string[]; match: "any" | "all"; limit?: number; onBack?: () => void; onApply: (ids: string[], match: "any" | "all") => void }) {
+export function ReportChoiceFilter({ title, status, noun, options, missingIds, missingName, selected, match, limit = 25, showMatch = true, onBack, onApply }: { title: string; status?: string; noun: string; options: ReportChoiceOption[]; missingIds: string[]; missingName: string; selected: string[]; match: "any" | "all"; limit?: number; /** False hides Any or All, for a choice that is a list rather than a filter. */ showMatch?: boolean; onBack?: () => void; onApply: (ids: string[], match: "any" | "all") => void }) {
   const [ids, setIds] = useState(selected); const [mode, setMode] = useState(match); const [search, setSearch] = useState("");
   const query = search.trim().toLocaleLowerCase();
   const shown = useMemo(() => options.filter((option) => !query || option.name.toLocaleLowerCase().includes(query)), [options, query]);
   const full = ids.length >= limit;
   const toggle = (id: string, checked: boolean) => setIds((current) => checked ? current.includes(id) || current.length >= limit ? current : [...current, id] : current.filter((value) => value !== id));
   const name = useRef(`report-match-${Math.random().toString(36).slice(2)}`).current;
-  return <form className="report-filter-form" onSubmit={(event) => { event.preventDefault(); onApply(ids, mode); }}>
+  return <form className="report-filter-form" onSubmit={(event) => { event.preventDefault(); event.stopPropagation(); onApply(ids, mode); }}>
     <ReportPopoverHeading title={title} status={status} onBack={onBack} />
     <label className="report-column-search">Search {title.toLocaleLowerCase()}<input type="search" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
     <div className="report-column-options report-filter-option-list">
@@ -119,7 +119,7 @@ export function ReportChoiceFilter({ title, status, noun, options, missingIds, m
       {shown.map((option) => { const checked = ids.includes(option.id); return <label className="report-column-option" key={option.id}><input type="checkbox" checked={checked} disabled={!checked && full} onChange={(event) => toggle(option.id, event.target.checked)} /><span>{option.name}{option.note && <small>{option.note}</small>}</span></label>; })}
       {!shown.length && !missingIds.length && <p className="empty-state">No {noun}s match.</p>}
     </div>
-    <fieldset className="report-filter-match"><legend className="visually-hidden">{title} matching</legend><label><input type="radio" name={name} checked={mode === "any"} onChange={() => setMode("any")} />Any selected</label><label><input type="radio" name={name} checked={mode === "all"} onChange={() => setMode("all")} />All selected</label></fieldset>
+    {showMatch && <fieldset className="report-filter-match"><legend className="visually-hidden">{title} matching</legend><label><input type="radio" name={name} checked={mode === "any"} onChange={() => setMode("any")} />Any selected</label><label><input type="radio" name={name} checked={mode === "all"} onChange={() => setMode("all")} />All selected</label></fieldset>}
     <p className="report-filter-popover-help">Up to {limit} {noun}s.{full ? ` ${limit} are selected.` : ""}</p>
     <ReportFilterActions canApply onClear={() => onApply([], "any")} />
   </form>;

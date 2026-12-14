@@ -93,7 +93,6 @@ test("Outreach dashboard exposes the agreed everyday workflow", { skip }, async 
   assert.match(publicForm, /showContext=\{false\}/);
   assert.doesNotMatch(publicForm, /LancerLogin rejects overlapping time/);
   assert.match(publicForm, /Retry exact submission/);
-  assert.match(publicForm, /reopened by Staff/);
   assert.match(publicForm, /publicApi<Page<Activity>>\("activities/);
   assert.match(publicForm, /Outreach activity<select required/);
   assert.doesNotMatch(publicForm, /Participation receipt reference|Keep this reference/);

@@ -2,16 +2,17 @@ import { expect, type Locator, type Page } from "@playwright/test";
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // On desktop a day with exactly one meeting is a link that opens that meeting, and its accessible name says so; other days are buttons.
-export const calendarDay = (page: Page, dateLabel: string, count?: number) => { const name = new RegExp(`^${escapeRegExp(dateLabel)}, ${count ?? "\\d+"} meetings?(, opens meeting .+)?$`); return page.getByRole("button", { name }).or(page.getByRole("link", { name })); };
+// Outreach's activity calendar works the same way and counts activities.
+export const calendarDay = (page: Page, dateLabel: string, count?: number, noun: "meeting" | "activity" = "meeting") => { const name = new RegExp(`^${escapeRegExp(dateLabel)}, ${count ?? "\\d+"} ${noun === "meeting" ? "meetings?" : "activit(?:y|ies)"}(, opens ${noun} .+)?$`); return page.getByRole("button", { name }).or(page.getByRole("link", { name })); };
 // A selected button day is pressed; a selected link day (which has no pressed state) carries data-selected.
 export const selectedCalendarDays = (page: Page) => page.locator(`.compact-calendar-day:is([aria-pressed="true"], [data-selected="true"])`);
 export const expectCalendarDaySelected = (day: Locator) => expect(day.and(selectedCalendarDays(day.page()))).toHaveCount(1);
 
 // Clicking a desktop one-meeting day opens the meeting, so select it the way a
 // returning visitor sees it: restore the saved calendar day and reload.
-export async function selectCalendarDay(page: Page, day: Locator, dateKey: string) {
-  if ((await day.getAttribute("aria-label"))?.includes(", opens meeting ")) {
-    await page.evaluate(selectedDate => sessionStorage.setItem("lancerlogin-dashboard-calendar", JSON.stringify({ month: `${selectedDate.slice(0, 7)}-01`, selectedDate })), dateKey);
+export async function selectCalendarDay(page: Page, day: Locator, dateKey: string, storageKey = "lancerlogin-dashboard-calendar") {
+  if (/, opens (meeting|activity) /.test(await day.getAttribute("aria-label") ?? "")) {
+    await page.evaluate(([key, selectedDate]) => sessionStorage.setItem(key!, JSON.stringify({ month: `${selectedDate!.slice(0, 7)}-01`, selectedDate })), [storageKey, dateKey]);
     await page.reload();
   } else await day.click();
   await expectCalendarDaySelected(day);

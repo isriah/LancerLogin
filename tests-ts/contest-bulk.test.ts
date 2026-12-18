@@ -67,7 +67,7 @@ test("closed and missing contests remain unchanged while open selections succeed
 test("audit failure rolls back corrections and contest state; malformed and duplicate input writes nothing", async () => {
   const f = fixture(2);
   try {
-    for (const input of [{ contests: f.contests, reviewNote: " " }, { contests: [f.contests[0], f.contests[0]], reviewNote: "Checked" }, { contests: Array(101).fill(f.contests[0]), reviewNote: "Checked" }]) await assert.rejects(acceptContestBatch(f.db, "operator", input));
+    for (const input of [{ contests: f.contests, reviewNote: "x".repeat(501) }, { contests: [f.contests[0], f.contests[0]], reviewNote: "Checked" }, { contests: Array(101).fill(f.contests[0]), reviewNote: "Checked" }]) await assert.rejects(acceptContestBatch(f.db, "operator", input));
     assert.equal(f.batches(), 0);
     f.sqlite.exec("CREATE TRIGGER reject_synthetic_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'synthetic failure'); END");
     await assert.rejects(acceptContestBatch(f.db, "operator", { contests: f.contests, reviewNote: "Checked" }), /synthetic failure/);
@@ -86,6 +86,20 @@ test("bulk rejection audits every open selection without changing attendance and
     assert.ok(f.sqlite.prepare("SELECT metadata_json FROM audit_log").all().every(row => JSON.parse(String(row.metadata_json)).resolution === "rejected"));
     assert.ok((await rejectContestBatch(f.db, "operator", { contests: f.contests, reviewNote: "Retry" })).results.every(row => !row.resolved));
     assert.equal(f.rows("audit_log"), 65);
+  } finally { f.sqlite.close(); }
+});
+
+test("approval and rejection need no review note: the contest's note stays empty and the correction reason has no dangling label", async () => {
+  const f = fixture(4);
+  try {
+    const approved = await acceptContestBatch(f.db, "operator", { contests: f.contests.slice(0, 2) });
+    assert.ok(approved.results.every(row => row.resolved));
+    const rejected = await rejectContestBatch(f.db, "operator", { contests: f.contests.slice(2), reviewNote: "   " });
+    assert.ok(rejected.results.every(row => row.resolved));
+    const contests = f.sqlite.prepare("SELECT status, review_note AS reviewNote FROM discord_attendance_contests ORDER BY member_id").all();
+    assert.deepEqual(contests.map(row => ({ ...row })), [{ status: "approved", reviewNote: null }, { status: "approved", reviewNote: null }, { status: "rejected", reviewNote: null }, { status: "rejected", reviewNote: null }]);
+    assert.deepEqual(f.sqlite.prepare("SELECT DISTINCT disposition, reason FROM attendance_corrections").all().map(row => ({ ...row })), [{ disposition: "present", reason: "Discord contest approved" }]);
+    assert.ok(f.sqlite.prepare("SELECT metadata_json FROM audit_log").all().every(row => JSON.parse(String(row.metadata_json)).reviewNote === null));
   } finally { f.sqlite.close(); }
 });
 

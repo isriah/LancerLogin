@@ -266,7 +266,7 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     else if (/^\/admin\/users\/[^/]+$/.test(url.pathname) && request.method === "PATCH") result = await updateUser(request, env, decodeURIComponent(url.pathname.split("/")[3]));
     else if (url.pathname === "/admin/scheduler" && request.method === "GET" || ["/admin/scheduler/start", "/admin/scheduler/stop"].includes(url.pathname) && request.method === "POST") result = await platformScheduler(request, env, context);
     else if (url.pathname === "/communications/email" && request.method === "POST") result = await sendAttendanceEmail(request, env);
-    else if (url.pathname === "/discord/interactions" && request.method === "POST") result = await discordInteraction(request, env);
+    else if (url.pathname === "/discord/interactions" && request.method === "POST") result = await discordInteraction(request, env, context);
     else if (url.pathname === "/discord/link" && request.method === "POST") result = await linkDiscordMember(request, env);
     else if (url.pathname === "/discord/missing" && request.method === "POST") result = await discordMissing(request, env);
     else if (url.pathname === "/discord/contests" && request.method === "GET") result = await discordContests(request, env);

@@ -37,8 +37,6 @@ export async function discordContests(request: Request, env: Env): Promise<Respo
 export async function resolveDiscordContest(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin", "operator"]); await requireIntegrationConfigured(env, "discord"); const db = requireDatabase(env); const input = await parseJson<{ meetingId?: string; memberId?: string; resolution?: "approved" | "rejected" | "reviewed"; reviewNote?: string; createdAt?: string }>(request);
   if (!input.meetingId || !input.memberId || !input.resolution || !["approved", "rejected", "reviewed"].includes(input.resolution)) throw new HttpError(400, "Meeting, member, and a valid resolution are required");
-  if (typeof input.reviewNote !== "string" || !input.reviewNote.trim()) throw new HttpError(400, "A review reason is required before resolving this contest");
-  if (input.reviewNote.length > 500) throw new HttpError(400, "Review reasons must be 500 characters or fewer");
   const result = await resolveContestBatch(db, principal.userId, { contests: [{ meetingId: input.meetingId, memberId: input.memberId, createdAt: input.createdAt }], reviewNote: input.reviewNote }, input.resolution);
   if (!result.results[0]?.resolved) throw new HttpError(404, "Open contest not found. Refresh before retrying.");
   return response({ resolved: true, attendanceChanged: input.resolution === "approved" });

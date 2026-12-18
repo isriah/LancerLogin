@@ -385,8 +385,9 @@ test("attendance actions preserve their layout and mute unavailable choices", as
   assert.match(attendance, /lifecycle === "in_progress" \|\| lifecycle === "late_scan_window"/);
   assert.match(attendance, /visiblePoll\([\s\S]*30_000/);
   assert.match(attendance, /disabled=\{row\.disposition === "present"\}/);
-  assert.match(attendance, /Optional note for marking \$\{row\.firstName\} present/);
-  assert.match(attendance, /disposition !== "present" && !reason\.trim\(\)/);
+  // Every manual correction's note is optional, absent and excused included.
+  assert.match(attendance, /window\.prompt\(`Optional note for marking \$\{row\.firstName\} \$\{disposition\}:`\)/);
+  assert.doesNotMatch(attendance, /A reason is required for this change/);
   assert.match(attendance, /memberNotices\[row\.memberId\]/);
   assert.match(attendance, /window\.setTimeout/);
   assert.doesNotMatch(attendance, /Kiosk meeting ID|Copy ID|meeting data is current/i);
@@ -444,13 +445,13 @@ test("reports are a routed workspace with a paginated leaderboard and saved repo
   assert.match(styles, /\.report-pagination/);
 });
 
-test("contest review requires a reason and keeps failures beside the unresolved contest", async () => {
+test("contest review takes an optional note and keeps failures beside the unresolved contest", async () => {
   const reports = await readFile("apps/dashboard/src/reports-page.tsx", "utf8");
   assert.match(reports, /const\s*\[reviewError,\s*setReviewError\]\s*=\s*useState\(""\)/);
-  assert.match(reports, /A review reason is required\./);
-  assert.match(reports, /reviewNote:\s*note/);
+  assert.doesNotMatch(reports, /A review reason is required/);
+  assert.match(reports, /createdAt: reviewing\.createdAt, resolution, reviewNote:\s*note/);
   assert.match(reports, /setReviewError\(\(error as Error\)\.message\)/);
-  assert.match(reports, /Review reason<textarea[^>]+required aria-invalid=\{Boolean\(reviewError\)\}/);
+  assert.match(reports, /Review note \(optional\)<textarea value=\{reviewNote\} maxLength=\{500\} aria-invalid=\{Boolean\(reviewError\)\}/);
   assert.match(reports, /id="contest-review-error"[^>]+role="alert"/);
 });
 
@@ -478,7 +479,10 @@ test("pending contests use meeting detail, the global notifier, and the Reports 
   assert.match(reviewList, /Partial — checked in, no check-out/);
   assert.match(reviewList, /Complete — checked in and out/);
   assert.match(reviewList, /No scans/);
-  assert.match(reviewList, /A review reason is required before resolving this contest\./);
+  // Approve and Reject are one click each: the review note is optional.
+  assert.doesNotMatch(reviewList, /review reason is required|required disabled/);
+  assert.match(reviewList, />Review note \(optional\)<textarea/);
+  assert.match(reviewList, />Shared review note \(optional\)<textarea/);
   assert.match(reviewList, /window\.dispatchEvent\(new Event\(contestsChangedEvent\)\)/);
   assert.doesNotMatch(home, /ContestReviewList|\/discord\/contests|Attendance contests/);
   assert.match(reports, /className="task-card contest-report"/);

@@ -2,13 +2,14 @@ import { integrationKeyUsable } from "../integration-crypto.ts";
 import { type D1Database } from "../d1-usage.ts";
 import { SchedulerBudgetError, type PassCost } from "../scheduler-budget.ts";
 import { HttpError } from "../http-error.ts";
-import { bundledModuleRegistry } from "../../../../packages/shared/src/module-platform.ts";
+import { bundledModuleRegistry, type ModuleDiscordCommandDefinition } from "../../../../packages/shared/src/module-platform.ts";
 import { type Env, IntegrationUnreadableError, type ProviderConfiguration, passAllows, randomToken, requireDatabase, requireRole, response, sha256, sha256Hex, writeAudit } from "./core.ts";
 import { deliveryPausedUntil } from "./delivery.ts";
 import { discordConfiguration, discordRequest } from "./discord-core.ts";
 import { integrationRecord } from "./integration-support.ts";
 
-type DiscordApplicationCommand = { id?: string; application_id?: string; guild_id?: string; name?: string; type?: number; description?: string; options?: readonly { name?: string; description?: string; type?: number; required?: boolean }[] };
+type DiscordApplicationCommand = { id?: string; application_id?: string; guild_id?: string; name?: string; type?: number; description?: string; options?: readonly DiscordApplicationOption[] };
+type DiscordApplicationOption = { name?: string; description?: string; type?: number; required?: boolean; autocomplete?: boolean; choices?: readonly { name?: string; value?: string | number }[]; min_value?: number; max_value?: number; min_length?: number; max_length?: number; channel_types?: readonly number[] };
 const coreDiscordManagedCommands: DiscordApplicationCommand[] = [
   { name: "pair", type: 1, description: "Link your Discord account to your LancerLogin member ID", options: [{ name: "member-id", description: "Your LancerLogin member ID", type: 3, required: true }] },
   { name: "attendance-report", type: 1, description: "Privately view your current LancerLogin attendance report" },
@@ -17,13 +18,35 @@ const coreDiscordManagedCommands: DiscordApplicationCommand[] = [
   { name: "checkout", type: 1, description: "Check out of the meeting you checked in to" },
   { name: "label", type: 1, description: "Associate a Discord role with a matching LancerLogin label", options: [{ name: "role", description: "Discord role to associate", type: 8, required: true }] },
 ];
-const discordManagedCommands: DiscordApplicationCommand[] = [...coreDiscordManagedCommands, ...bundledModuleRegistry.modules.flatMap((module) => module.discordCommands)];
+/** A module's command as Discord takes it. `slow` is Core's own setting. */
+export function discordCommandPayload({ slow: _slow, ...command }: ModuleDiscordCommandDefinition): DiscordApplicationCommand { return command; }
+const discordManagedCommands: DiscordApplicationCommand[] = [...coreDiscordManagedCommands, ...bundledModuleRegistry.modules.flatMap((module) => module.discordCommands.map(discordCommandPayload))];
 if (new Set(discordManagedCommands.map((command) => command.name)).size !== discordManagedCommands.length) throw new Error("Discord command registration collision");
-function discordCommandMatches(actual: DiscordApplicationCommand, expected: DiscordApplicationCommand, config: Record<string, string>): boolean {
-  const optionShape = (option: NonNullable<DiscordApplicationCommand["options"]>[number]) => ({ name: option.name, description: option.description, type: option.type, required: Boolean(option.required) });
+export function discordCommandMatches(actual: DiscordApplicationCommand, expected: DiscordApplicationCommand, config: Record<string, string>): boolean {
+  // Everything a module can declare: a field left out here would never reach Discord once the command exists. Discord may
+  // answer with a default filled in or left out, or channel types in its own order, so those compare as equal.
+  const optionShape = (option: DiscordApplicationOption) => ({
+    name: option.name, description: option.description, type: option.type, required: Boolean(option.required), autocomplete: Boolean(option.autocomplete),
+    choices: (option.choices ?? []).map((choice) => [choice.name, choice.value]), range: [option.min_value ?? null, option.max_value ?? null], length: [option.min_length || null, option.max_length ?? null],
+    channels: [...option.channel_types ?? []].sort((left, right) => left - right),
+  });
   return actual.application_id === config.applicationId && actual.guild_id === config.guildId && actual.name === expected.name && actual.type === expected.type && actual.description === expected.description && JSON.stringify((actual.options ?? []).map(optionShape)) === JSON.stringify((expected.options ?? []).map(optionShape));
 }
-async function reconcileDiscordApplicationCommands(config: Record<string, string>): Promise<{ applicationId: string; commands: string[] }> {
+const managedCommandNames = discordManagedCommands.map((command) => String(command.name));
+const commandNamesRecord = "INSERT INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) VALUES ('primary', 'discord', 'managed-command-names', ?, ?, ?) ON CONFLICT(installation_id, provider, state_key) DO UPDATE SET external_id = excluded.external_id, content_hash = excluded.content_hash, updated_at = excluded.updated_at";
+const commandNames = (value: unknown): string[] => Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : [];
+const parsed = (text: unknown): unknown => { try { return JSON.parse(String(text)); } catch { return undefined; } };
+/**
+ * The names of the commands Core has created in this server. Core keeps its own record; an installation older than the
+ * record reads them once from the audit entries each command setup left, which name the server and the commands.
+ */
+async function recordedDiscordCommandNames(db: D1Database, guildId: string): Promise<string[]> {
+  const record = await db.prepare("SELECT external_id AS guildId, content_hash AS names FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = 'managed-command-names'").first<{ guildId?: string; names?: string }>();
+  if (record?.guildId === guildId) return commandNames(parsed(record.names));
+  const entries = await db.prepare("SELECT metadata_json AS metadata FROM audit_log WHERE installation_id = 'primary' AND action IN ('discord.commands_reconciled', 'discord.commands_auto_reconciled') ORDER BY created_at DESC LIMIT 100").all<{ metadata?: string }>();
+  return [...new Set((entries.results ?? []).flatMap((entry) => { const metadata = parsed(entry.metadata) as { guildId?: unknown; commands?: unknown } | undefined; return metadata?.guildId === guildId ? commandNames(metadata.commands) : []; }))];
+}
+async function reconcileDiscordApplicationCommands(db: D1Database, config: Record<string, string>): Promise<{ applicationId: string; commands: string[]; removed: string[] }> {
   const application = await discordRequest<{ id?: string }>(config, "/oauth2/applications/@me", { method: "GET" });
   const applicationId = String(application.body.id ?? "");
   if (!/^\d{10,24}$/.test(applicationId)) throw new HttpError(502, "Discord did not return the bot application's identity. Confirm the saved bot token and try command reconciliation again.");
@@ -36,15 +59,23 @@ async function reconcileDiscordApplicationCommands(config: Record<string, string
   const path = `/applications/${encodeURIComponent(applicationId)}/guilds/${encodeURIComponent(config.guildId)}/commands`;
   const existing = await discordRequest<DiscordApplicationCommand[]>(config, path, { method: "GET" });
   if (!Array.isArray(existing.body)) throw new HttpError(502, "Discord did not return the server command list.");
+  // A command Core created and no longer manages, such as a removed plugin's, is deleted below. The record is widened
+  // before anything is created, so a run that stops half-way still knows every command Core made. Commands Core has no
+  // record of creating are never touched, whoever added them to this application.
+  const recorded = await recordedDiscordCommandNames(db, config.guildId);
+  await db.prepare(commandNamesRecord).bind(config.guildId, JSON.stringify([...new Set([...recorded, ...managedCommandNames])]), new Date().toISOString()).run();
   for (const expected of discordManagedCommands) {
     if (existing.body.some((actual) => discordCommandMatches(actual, expected, resolvedConfig))) continue;
     await discordRequest(config, path, { method: "POST", body: JSON.stringify(expected) });
   }
+  const stale = existing.body.filter((actual) => actual.application_id === applicationId && typeof actual.name === "string" && recorded.includes(actual.name) && !managedCommandNames.includes(actual.name) && /^\d{10,24}$/.test(String(actual.id ?? "")));
+  for (const command of stale) await discordRequest(config, `${path}/${command.id}`, { method: "DELETE" });
   const result = await discordRequest<DiscordApplicationCommand[]>(config, path, { method: "GET" });
   if (!Array.isArray(result.body) || discordManagedCommands.some((expected) => !result.body.some((actual) => discordCommandMatches(actual, expected, resolvedConfig)))) {
     throw new HttpError(502, "Discord did not confirm the managed commands. Wait briefly and try command setup again.");
   }
-  return { applicationId, commands: discordManagedCommands.map((command) => String(command.name)) };
+  await db.prepare(commandNamesRecord).bind(config.guildId, JSON.stringify(managedCommandNames), new Date().toISOString()).run();
+  return { applicationId, commands: managedCommandNames, removed: stale.map((command) => String(command.name)) };
 }
 async function discordCommandFingerprint(config: Record<string, string>): Promise<string> {
   return sha256Hex(JSON.stringify({ applicationId: config.applicationId, guildId: config.guildId, commands: discordManagedCommands }));
@@ -66,7 +97,7 @@ async function saveDiscordCommandSuccess(db: D1Database, config: Record<string, 
   const now = new Date().toISOString();
   await db.batch([db.prepare("INSERT INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) VALUES ('primary', 'discord', 'managed-commands', ?, ?, ?) ON CONFLICT(installation_id, provider, state_key) DO UPDATE SET external_id = excluded.external_id, content_hash = excluded.content_hash, updated_at = excluded.updated_at").bind(config.guildId, await discordCommandFingerprint(config), now), db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = 'managed-commands-error'")]);
 }
-const DISCORD_COMMAND_RECONCILE_COST: PassCost = { d1: 4, external: 8 };
+const DISCORD_COMMAND_RECONCILE_COST: PassCost = { d1: 8, external: 8 };
 export async function autoReconcileDiscordCommands(env: Env): Promise<void> {
   if (await deliveryPausedUntil(env) !== null) return;
   const db = requireDatabase(env);
@@ -77,16 +108,17 @@ export async function autoReconcileDiscordCommands(env: Env): Promise<void> {
   const success = await db.prepare("SELECT content_hash AS fingerprint FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = 'managed-commands'").first<{ fingerprint?: string }>();
   if (success?.fingerprint === fingerprint) return;
   // Reconciling costs up to 8 Discord requests (the application, the server, the channel, the command list and a write
-  // for each managed command that differs) and 4 D1 queries (the claim, the result, its audit entry). The attempt is
+  // for each managed command that differs or is removed) and 8 D1 queries (the claim, the record of created commands read
+  // and written twice, the result, its audit entry). The attempt is
   // claimed only when the pass can cover all of it; otherwise the failed check brings the job back in a fresh slice.
   if (!passAllows(env, DISCORD_COMMAND_RECONCILE_COST)) return;
   const now = new Date(); const cutoff = new Date(now.getTime() - 15 * 60_000).toISOString();
   const claim = await db.prepare("INSERT INTO integration_state (installation_id, provider, state_key, external_id, updated_at) VALUES ('primary', 'discord', 'managed-commands-attempt', ?, ?) ON CONFLICT(installation_id, provider, state_key) DO UPDATE SET external_id = excluded.external_id, updated_at = excluded.updated_at WHERE integration_state.external_id != excluded.external_id OR integration_state.updated_at < ?").bind(fingerprint, now.toISOString(), cutoff).run();
   if (!claim.meta?.changes) return;
   try {
-    await reconcileDiscordApplicationCommands(config);
+    const reconciled = await reconcileDiscordApplicationCommands(db, config);
     await saveDiscordCommandSuccess(db, config);
-    await db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', NULL, 'discord.commands_auto_reconciled', 'integration', 'discord', ?, ?)").bind(crypto.randomUUID(), JSON.stringify({ guildId: config.guildId, commands: discordManagedCommands.map((command) => command.name) }), new Date().toISOString()).run();
+    await db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', NULL, 'discord.commands_auto_reconciled', 'integration', 'discord', ?, ?)").bind(crypto.randomUUID(), JSON.stringify({ guildId: config.guildId, commands: reconciled.commands, removed: reconciled.removed }), new Date().toISOString()).run();
   } catch (error) {
     // The budget's refusal is not Discord's answer: nothing is recorded as a command failure.
     if (error instanceof SchedulerBudgetError) throw error;
@@ -98,7 +130,7 @@ export async function startDiscordVerification(request: Request, env: Env): Prom
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const config = await discordConfiguration(env, true);
   await db.prepare("DELETE FROM integration_verification_challenges WHERE installation_id = 'primary' AND provider = 'discord'").run();
   await discordRequest(config, "/users/@me", { method: "GET" });
-  await reconcileDiscordApplicationCommands(config);
+  await reconcileDiscordApplicationCommands(db, config);
   const challenge = randomToken(24); const now = new Date(); const expiresAt = new Date(now.getTime() + 10 * 60_000).toISOString();
   const payload = { content: "LancerLogin is ready to verify this server and attendance channel. An Admin should click the button below within 10 minutes.", allowed_mentions: { parse: [] }, components: [{ type: 1, components: [{ type: 2, style: 1, label: "Verify LancerLogin", custom_id: `lancerlogin-verify:${challenge}` }] }] };
   const { body } = await discordRequest(config, `/channels/${encodeURIComponent(config.channelId)}/messages`, { method: "POST", body: JSON.stringify(payload) }); const messageId = String(body.id ?? "");
@@ -116,8 +148,8 @@ export async function checkDiscordCommands(request: Request, env: Env): Promise<
 }
 export async function reconcileDiscordCommands(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const config = await discordConfiguration(env);
-  const reconciled = await reconcileDiscordApplicationCommands(config);
+  const reconciled = await reconcileDiscordApplicationCommands(db, config);
   await saveDiscordCommandSuccess(db, config);
-  await writeAudit(db, principal, "discord.commands_reconciled", "integration", "discord", { applicationId: reconciled.applicationId, guildId: config.guildId, commands: reconciled.commands });
-  return response({ provider: "discord", reconciled: true, commands: reconciled.commands });
+  await writeAudit(db, principal, "discord.commands_reconciled", "integration", "discord", { applicationId: reconciled.applicationId, guildId: config.guildId, commands: reconciled.commands, removed: reconciled.removed });
+  return response({ provider: "discord", reconciled: true, commands: reconciled.commands, removed: reconciled.removed });
 }

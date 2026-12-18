@@ -25,9 +25,11 @@ test("attendance is idempotent by kiosk event identifier", () => {
   assert.deepEqual(service.recordAttendance(operator, { memberId: "m-1", meetingId: "meeting-1", kioskEventId: "scan-1" }), { duplicate: true });
 });
 
-test("corrections and excuses are reasoned and reflected in export", () => {
+test("corrections and excuses take an optional reason and are reflected in export", () => {
   const service = ready();
-  assert.throws(() => service.correctAttendance(operator, { memberId: "m-1", meetingId: "meeting-1", disposition: "excused", reason: "" }), /Invalid correction/);
+  assert.throws(() => service.correctAttendance(operator, { memberId: "m-404", meetingId: "meeting-1", disposition: "excused", reason: "" }), /Invalid correction/);
+  service.correctAttendance(operator, { memberId: "m-1", meetingId: "meeting-1", disposition: "absent", reason: "" });
+  assert.equal(service.audit().at(-1).action, "attendance.absent");
   service.correctAttendance(operator, { memberId: "m-1", meetingId: "meeting-1", disposition: "excused", reason: "medical appointment" });
   const csv = service.exportCsv(operator);
   assert.match(csv, /"excused"/);

@@ -195,8 +195,6 @@ test("contest notifier opens an accessible review popup with context and refresh
   let failNextResolution = false;
   await page.route(/\/discord\/contests(?:\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ contests }) }));
   await page.route(/\/discord\/contests\/resolve$/, async (route) => {
-    const body = route.request().postDataJSON() as { reviewNote?: string };
-    if (!body.reviewNote?.trim()) { await route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "A review reason is required before resolving this contest" }) }); return; }
     if (failNextResolution) { failNextResolution = false; await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Review service unavailable" }) }); return; }
     contests = [];
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ resolved: true, attendanceChanged: true }) });
@@ -220,9 +218,7 @@ test("contest notifier opens an accessible review popup with context and refresh
   await page.keyboard.press("Escape");
   await expect(indicator).toBeFocused();
   await indicator.click();
-  await dialog.getByRole("button", { name: "Approve and mark present" }).click();
-  await expect(dialog.getByRole("alert")).toHaveText("A review reason is required before resolving this contest.");
-  await dialog.getByLabel("Review reason").fill("Operator confirmed the kiosk error.");
+  // One click approves: the review note is optional.
   await dialog.getByRole("button", { name: "Approve and mark present" }).click();
   await expect(dialog.getByRole("status")).toHaveText("Contest approved.");
   await expect(dialog.getByText("No attendance contests need review.")).toBeVisible();
@@ -238,7 +234,7 @@ test("contest notifier opens an accessible review popup with context and refresh
   await expect(refreshedDialog).toContainText("Jordan Lee");
   await expect(refreshedDialog).toContainText("A-103");
   await expect(refreshedDialog).toContainText("Build session · Sep 3, 2026");
-  await refreshedDialog.getByLabel("Review reason").fill("Operator reviewed the original attendance.");
+  await refreshedDialog.getByLabel("Review note (optional)").fill("Operator reviewed the original attendance.");
   await refreshedDialog.getByRole("button", { name: "Keep attendance" }).click();
   await expect(refreshedDialog.getByRole("alert")).toHaveText("Contest resolution failed: Review service unavailable");
   await refreshedDialog.getByRole("button", { name: "Keep attendance" }).click();

@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -456,4 +457,167 @@ test("a composed plugin's Discord rate limit arrives as a neutral 429 with Disco
   assert.deepEqual(limited, { status: 502, body: { providerStatus: 429, retryAfterMs: 9_200, message: "Discord is rate limiting requests. Try again in a few seconds." } });
   assert.deepEqual(asked, ["https://discord.com/api/v10/guilds/123456789012345678/scheduled-events"], "a long delay is not waited out or retried in place");
   assert.equal(JSON.stringify(limited.body).includes("synthetic-bot-token"), false);
+});
+
+test("Discord suggestion requests reach the plugin that declares them, and every refusal is an empty list", async () => {
+  const { db, env, call } = installation();
+  const { encryptIntegration } = await import("../apps/api/src/integration-crypto.ts");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519"); const guildId = "123456789012345678";
+  const encrypted = await encryptIntegration({ botToken: "synthetic-bot-token", guildId, channelId: "223456789012345678", publicKey: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex") }, sessionSecret);
+  db.raw.exec("UPDATE installations SET discord_enabled=1 WHERE id='primary'");
+  db.raw.prepare("INSERT INTO encrypted_integrations(id,installation_id,provider,ciphertext,iv,updated_at,verified_at) VALUES ('discord','primary','discord',?,?,'2026-01-01','2026-01-02')").run(encrypted.ciphertext, encrypted.iv);
+  const send = async (payload: Record<string, unknown>, signed = true) => {
+    const body = JSON.stringify(payload); const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = signed ? sign(null, Buffer.from(timestamp + body), privateKey).toString("hex") : "0".repeat(128);
+    return worker.fetch(new Request("https://api.example.test/discord/interactions", { method: "POST", headers: { "content-type": "application/json", "x-signature-ed25519": signature, "x-signature-timestamp": timestamp }, body }), env as never);
+  };
+  const typing = (value: unknown, extra: Record<string, unknown> = {}, option = "title") => ({ id: "323456789012345678", type: 4, guild_id: guildId, member: { user: { id: "423456789012345678" } }, data: { name: "example-status", options: [{ name: option, type: 3, value, focused: true }] }, ...extra });
+  const suggest = async (payload: Record<string, unknown>) => {
+    const response = await send(payload); assert.equal(response.status, 200);
+    const body = await response.json() as { type: number; data: { choices: { name: string; value: string }[] } }; assert.equal(body.type, 8, "Discord accepts only suggestions here");
+    return body.data.choices;
+  };
+  let modules = await call("/platform/modules");
+  const add = db.raw.prepare("INSERT INTO example_items(installation_id,id,title,created_at) VALUES ('primary',?,?,'2026-10-26T00:00:00.000Z')");
+  add.run("kit", "Test Robot kit"); add.run("banner", "Test Banner"); add.run("long", `Test ${"x".repeat(115)}`);
+
+  assert.deepEqual(await suggest(typing("")), [], "a disabled module suggests nothing");
+  modules = await call("/admin/modules", { method: "PUT", body: { enabled: ["attendance", "example"], revision: modules.body.revision } });
+  const generation = modules.body.modules.find((module: any) => module.id === "example").generation;
+  assert.equal((await call("/admin/modules/example/setup", { method: "PUT", body: { generation, stepId: "catalog", outcome: "completed" } })).status, 200);
+
+  assert.deepEqual((await suggest(typing(""))).map((item) => item.name).sort(), ["Test Banner", "Test Robot kit"], "a value over 100 characters would fail the whole reply, so it is left out");
+  assert.deepEqual(await suggest(typing("robot")), [{ name: "Test Robot kit", value: "Test Robot kit" }]);
+  for (let index = 0; index < 30; index += 1) add.run(`many-${index}`, `Test many ${index}`);
+  assert.equal((await suggest(typing("many"))).length, 25);
+
+  assert.deepEqual(await suggest(typing("robot", { guild_id: "999999999999999999" })), [], "another server");
+  assert.deepEqual(await suggest(typing("robot", {}, "other")), [], "an option that does not declare autocomplete");
+  assert.deepEqual(await suggest(typing(7)), []);
+  assert.deepEqual(await suggest(typing("robot", { member: {} })), []);
+  assert.deepEqual(await suggest(typing("robot", { data: { name: "checkin", options: [{ name: "code", value: "1", focused: true }] } })), [], "a Core command");
+  assert.deepEqual(await suggest(typing("robot", { data: {} })), []);
+  assert.equal((await send(typing("robot"), false)).status, 401);
+  db.raw.exec("ALTER TABLE example_items RENAME TO example_items_gone");
+  assert.deepEqual(await suggest(typing("robot")), [], "a plugin that fails");
+  db.raw.exec("UPDATE installations SET discord_enabled=0 WHERE id='primary'");
+  assert.deepEqual(await suggest(typing("robot")), [], "Discord disabled");
+});
+
+test("Discord buttons and dropdowns reach the plugin that declares them, with the linked member and checked values", async (t) => {
+  const { db, env, call } = installation();
+  const { encryptIntegration } = await import("../apps/api/src/integration-crypto.ts");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519"); const guildId = "123456789012345678"; const linked = "423456789012345678";
+  const encrypted = await encryptIntegration({ botToken: "synthetic-bot-token", guildId, channelId: "223456789012345678", publicKey: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex") }, sessionSecret);
+  db.raw.exec("UPDATE installations SET discord_enabled=1 WHERE id='primary'");
+  db.raw.prepare("INSERT INTO encrypted_integrations(id,installation_id,provider,ciphertext,iv,updated_at,verified_at) VALUES ('discord','primary','discord',?,?,'2026-01-01','2026-01-02')").run(encrypted.ciphertext, encrypted.iv);
+  db.raw.prepare("INSERT INTO members(id,installation_id,external_id,first_name,last_name,active,created_at,discord_user_id) VALUES ('linked-member','primary','9901','Test','Student A',1,'2026-01-01',?)").run(linked);
+  const logged: string[] = []; const realError = console.error; console.error = (value: unknown) => { logged.push(String(value)); }; t.after(() => { console.error = realError; });
+  const send = async (payload: Record<string, unknown>, signed = true) => {
+    const body = JSON.stringify(payload); const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = signed ? sign(null, Buffer.from(timestamp + body), privateKey).toString("hex") : "0".repeat(128);
+    const response = await worker.fetch(new Request("https://api.example.test/discord/interactions", { method: "POST", headers: { "content-type": "application/json", "x-signature-ed25519": signature, "x-signature-timestamp": timestamp }, body }), env as never);
+    return signed ? await response.json() as { type: number; data: Record<string, any> } : { type: response.status, data: {} as Record<string, any> };
+  };
+  const base = { id: "323456789012345678", guild_id: guildId, member: { user: { id: linked } } };
+  const click = (customId: string, extra: Record<string, unknown> = {}) => ({ ...base, type: 3, message: { id: "523456789012345678" }, data: { custom_id: customId, component_type: 2 }, ...extra });
+  const choose = (values: unknown, componentType = 3) => click("m1:example:choose:", { data: { custom_id: "m1:example:choose:", component_type: componentType, values } });
+  const closed = () => (db.raw.prepare("SELECT closed FROM example_items WHERE id='kit'").get() as { closed: number }).closed;
+  const gone = /no longer works/;
+
+  let modules = await call("/platform/modules");
+  db.raw.exec("INSERT INTO example_items(installation_id,id,title,created_at) VALUES ('primary','kit','Test Robot kit','2026-10-26T00:00:00.000Z')");
+  assert.match((await send(click("m1:example:close:kit"))).data.content, /^Example is turned off/);
+  modules = await call("/admin/modules", { method: "PUT", body: { enabled: ["attendance", "example"], revision: modules.body.revision } });
+  const generation = modules.body.modules.find((module: any) => module.id === "example").generation;
+  assert.equal((await call("/admin/modules/example/setup", { method: "PUT", body: { generation, stepId: "catalog", outcome: "completed" } })).status, 200);
+
+  const menu = await send({ ...base, type: 2, data: { name: "example-items" } });
+  assert.equal(menu.type, 4); assert.equal(menu.data.flags, 64, "private unless the plugin says otherwise");
+  assert.deepEqual(menu.data.embeds, [{ title: "Example items", description: "For Test Student A" }]);
+  assert.deepEqual(menu.data.components, [{ type: 1, components: [{ type: 2, style: 1, label: "Test Robot kit", custom_id: "m1:example:close:kit" }] }]);
+
+  for (const [name, payload] of Object.entries({
+    "an undeclared action": click("m1:example:other:kit"), "another kind": click("m1:example:choose:"), "an unknown module": click("m1:nothing:close:kit"), "a Core module": click("m1:attendance:close:kit"),
+    "a damaged ID": click("m1:example"), "an inherited name": click("m1:example:constructor:kit"), "a state with spaces": click("m1:example:close:k it"), "a dropdown sent as a button action": click("m1:example:close:kit", { data: { custom_id: "m1:example:close:kit", component_type: 3, values: ["x"] } }),
+    "no account": click("m1:example:close:kit", { member: {} }), "no interaction ID": click("m1:example:close:kit", { id: 7 }),
+    "values that are not a list": choose("x"), "a value that is not text": choose([7]), "a long value": choose(["x".repeat(101)]), "too many values": choose(Array.from({ length: 26 }, (_, index) => String(index))), "a picked member that is not an ID": choose(["someone"], 5),
+  })) assert.match((await send(payload)).data.content, gone, name);
+  assert.match((await send(click("m1:example:close:kit", { guild_id: "999999999999999999" }))).data.content, /configured for this LancerLogin/);
+  assert.equal((await send(click("m1:example:close:kit"), false)).type, 401);
+  assert.equal((await send(click("m1:example:close:kit", { member: { user: { id: "623456789012345678" } } }))).data.content, "Link your Discord account first.");
+  db.raw.exec("UPDATE members SET active=0 WHERE id='linked-member'");
+  assert.equal((await send(click("m1:example:close:kit"))).data.content, "Link your Discord account first.", "an inactive member is not linked");
+  db.raw.exec("UPDATE members SET active=1 WHERE id='linked-member'");
+  assert.equal(closed(), 0);
+
+  assert.deepEqual(await send(click("m1:example:close:kit")), { type: 7, data: { content: "Closed by Test.", embeds: [], components: [], allowed_mentions: { parse: [] } } }, "replaces the clicked message and its buttons");
+  assert.equal(closed(), 1);
+  assert.equal((await send(click("m1:example:close:kit"))).data.content, "That item is already closed.", "a second click");
+
+  assert.deepEqual((await send(choose(["kit", "banner"]))).data, { content: "Chose kit, banner", flags: 64, allowed_mentions: { parse: [] } });
+  assert.equal((await send(choose(["723456789012345678"], 5))).data.content, "Chose 723456789012345678");
+  assert.equal((await send(choose(["services"]))).data.content, "true m1:example:close:kit", "Core services, and a posted message whose button reaches the same handler");
+  const shown = await send(choose(["public"]));
+  assert.equal(shown.data.flags, undefined); assert.deepEqual(shown.data.allowed_mentions, { parse: [] }, "a channel reply pings no one");
+  assert.equal((await send(choose(["refuse"]))).data.content, "That Example item is busy.");
+  assert.equal((await send(choose(["long"]))).data.content.length, 2000, "Discord refuses a longer refusal");
+  assert.equal((await send(choose([], 5))).data.content, "No one picked", "an empty pick is never the member who clicked");
+  for (const value of ["fail", "empty"]) assert.match((await send(choose([value]))).data.content, /^This could not be completed/);
+  assert.deepEqual(logged.map((line) => JSON.parse(line)), [{ event: "module_discord_failed", module: "example", reason: "Error" }, { event: "module_discord_failed", module: "example", reason: "A message must not be empty" }]);
+
+  const run = async (options: unknown) => (await send({ ...base, type: 2, data: { name: "example-options", options } })).data.content;
+  const all = [{ name: "count", type: 4, value: 3 }, { name: "size", type: 3, value: "l" }, { name: "urgent", type: 5, value: false }, { name: "owner", type: 6, value: linked }, { name: "where", type: 7, value: "723456789012345678" }, { name: "team", type: 8, value: "823456789012345678" }, { name: "weight", type: 10, value: 1.5 }];
+  assert.equal(await run(all), JSON.stringify([3, "l", false, "Test", "723456789012345678", "823456789012345678", 1.5]));
+  assert.equal(await run([all[0], { name: "gone", type: 3, value: "an option an older version had" }]), JSON.stringify([3, null, null, null, null, null, null]), "no owner is nobody, and an unknown option is ignored");
+  for (const [name, value] of [["count", 0], ["count", 11], ["count", 2.5], ["count", "3"], ["size", "m"], ["urgent", "yes"], ["owner", "someone"], ["where", 7], ["team", ""], ["weight", 0.1]] as const) {
+    assert.equal(await run([...all.filter((option) => option.name !== name), { name, value }]), `The ${name} option isn't valid. Pick it again, or ask an Operator for help.`, `${name} ${value}`);
+  }
+
+  // A button opens a form; sending it reaches the form's handler with what was typed and picked.
+  const opened = await send(click("m1:example:edit:kit"));
+  assert.deepEqual(opened, { type: 9, data: { custom_id: "m1:example:rename:kit", title: "Rename item", components: [
+    { type: 18, label: "Title", component: { type: 4, custom_id: "title", required: true, style: 1, min_length: 0, max_length: 120, value: "Test Robot kit" } },
+    { type: 18, label: "Owner", component: { type: 5, custom_id: "owner", required: false, min_values: 0, max_values: 1 } },
+  ] } });
+  const typed = (title: unknown, owner: unknown = []) => [{ type: 18, component: { type: 4, custom_id: "title", value: title } }, { type: 18, component: { type: 5, custom_id: "owner", values: owner } }];
+  const submit = (components: unknown, extra: Record<string, unknown> = {}) => ({ ...base, type: 5, message: { id: "523456789012345678" }, data: { custom_id: "m1:example:rename:kit", components }, ...extra });
+  const item = () => ({ ...db.raw.prepare("SELECT title, owner_member_id AS owner FROM example_items WHERE id='kit'").get() as object });
+  for (const [name, payload] of Object.entries({
+    "no answers": submit(undefined), "too many answers": submit(Array.from({ length: 6 }, (_, index) => ({ type: 18, component: { type: 4, custom_id: `f${index}`, value: "" } }))), "an answer outside a label": submit([{ type: 4, custom_id: "title", value: "x" }]),
+    "text that is not text": submit(typed(7)), "text over the limit": submit(typed("x".repeat(4001))), "a member that is not an ID": submit(typed("x", ["someone"])), "the same field twice": submit([...typed("x").slice(0, 1), ...typed("y").slice(0, 1)]),
+    "a form sent as a click": click("m1:example:rename:kit"), "a click sent as a form": submit(typed("x"), { data: { custom_id: "m1:example:close:kit", components: typed("x") } }),
+  })) assert.match((await send(payload)).data.content, gone, name);
+  assert.equal((await send(submit(typed(" ")))).data.content, "Enter a title.");
+  assert.match((await send(submit(typed("again")))).data.content, /^This could not be completed/, "a form cannot answer a form");
+  assert.match(logged.at(-1)!, /A form cannot answer another form/);
+  assert.deepEqual(item(), { title: "Test Robot kit", owner: null });
+  assert.deepEqual(await send(submit(typed("Test Renamed", [linked]))), { type: 7, data: { content: "Renamed for Test.", embeds: [], components: [], allowed_mentions: { parse: [] } } });
+  assert.deepEqual(item(), { title: "Test Renamed", owner: "linked-member" });
+  const fromCommand = await send(submit(typed("Test Again"), { message: undefined }));
+  assert.deepEqual([fromCommand.type, fromCommand.data.flags, fromCommand.data.content], [4, 64, "Renamed."], "no message to replace, so a private reply, and no pick is nobody");
+
+  // Slow handlers: Discord gets the wait at once, then the reply at the interaction's own address.
+  const sent: { url: string; method?: string; body: any; headers: Headers }[] = []; const realFetch = globalThis.fetch; t.after(() => { globalThis.fetch = realFetch; });
+  globalThis.fetch = (async (url: string, init: RequestInit) => { sent.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body)), headers: new Headers(init.headers) }); return new Response("{}", { status: 200 }); }) as typeof fetch;
+  const address = { application_id: "923456789012345678", token: "synthetic-interaction-token" }; const hook = "https://discord.com/api/v10/webhooks/923456789012345678/synthetic-interaction-token";
+  const wait = async (payload: Record<string, unknown>) => {
+    const body = JSON.stringify({ ...payload, ...address }); const timestamp = String(Math.floor(Date.now() / 1000)); const tasks: Promise<unknown>[] = []; sent.length = 0;
+    const response = await worker.fetch(new Request("https://api.example.test/discord/interactions", { method: "POST", headers: { "content-type": "application/json", "x-signature-ed25519": sign(null, Buffer.from(timestamp + body), privateKey).toString("hex"), "x-signature-timestamp": timestamp }, body }), env as never, { waitUntil: (task: Promise<unknown>) => { tasks.push(task); } });
+    const started = await response.json(); await Promise.all(tasks); return started;
+  };
+  assert.deepEqual(await wait({ ...base, type: 2, data: { name: "example-slow" } }), { type: 5, data: {} });
+  assert.deepEqual(sent.map(({ url, method, body }) => ({ url, method, content: body.content })), [{ url: `${hook}/messages/@original`, method: "PATCH", content: "0 open" }]);
+  assert.equal(sent[0]!.headers.get("authorization"), null, "the interaction's token is the only credential sent");
+  assert.deepEqual(await wait(click("m1:example:sync:kit")), { type: 6 }); assert.equal(sent[0]!.body.content, "Synced 0");
+  await wait(click("m1:example:sync:refuse"));
+  assert.deepEqual(sent.map(({ url, method, body }) => [url, method, body.content, body.flags]), [[hook, "POST", "Nothing to sync.", 64]], "a refusal is private and leaves the message alone");
+  assert.match(JSON.stringify(await wait(click("m1:example:sync:kit", { guild_id: "999999999999999999" }))), /configured for this LancerLogin/); assert.equal(sent.length, 0, "refused before any wait starts");
+  assert.equal((await send({ ...base, type: 2, data: { name: "example-slow" } })).data.content, "0 open", "answered at once when it cannot wait");
+  assert.equal(logged.some((line) => line.includes("synthetic-interaction-token")), false);
+  globalThis.fetch = realFetch;
+
+  assert.match((await send({ ...base, type: 2, data: { name: "removed-command" } })).data.content, gone);
+  db.raw.exec("UPDATE installations SET discord_enabled=0 WHERE id='primary'");
+  assert.match((await send(click("m1:example:close:kit"))).data.content, /integration is disabled/);
 });

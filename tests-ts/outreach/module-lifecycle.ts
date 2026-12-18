@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Database } from "../fixtures/lifecycle-database.ts";
+import { applyComposedModuleMigrations, recordCoreMigrations } from "../fixtures/d1-database.ts";
+import { externalModuleMigrations } from "../../apps/api/src/generated/external-module-data.ts";
 import { runModuleCleanup } from "../../apps/api/src/module-cleanup.ts";
 import { captureModuleWorkspaceDatabase } from "../../apps/api/src/module-database-scope.ts";
 import { configureModulePlatform, readModulePlatformSnapshot } from "../../apps/api/src/module-platform.ts";
@@ -8,6 +10,9 @@ import { configureModulePlatform, readModulePlatformSnapshot } from "../../apps/
 test("Outreach lifecycle retains, deletes, and reseeds only Outreach-owned data", async () => {
   const database = new Database(true);
   try {
+    // The plugin's own migrations, as the Worker applies them, so its deletion steps meet the tables they name.
+    recordCoreMigrations(database.sqlite); applyComposedModuleMigrations(database.sqlite, externalModuleMigrations, { now: "2026-09-28T00:00:00.000Z" });
+    const checkInTables = ["hours_check_ins", "hours_check_in_posts", "hours_check_in_settings"].filter((table) => database.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
     let snapshot = await configureModulePlatform(database, "admin", { enabled: ["attendance", "hour-tracking"], revision: 0, confirmDisable: [] });
     const outreach = snapshot.modules.find((module) => module.id === "hour-tracking")!;
     assert.equal(outreach.phase, "enabled");
@@ -23,6 +28,9 @@ test("Outreach lifecycle retains, deletes, and reseeds only Outreach-owned data"
         VALUES('primary','entry',0,'member','activity','created','admin','{}','2026-09-28');
       INSERT INTO hours_submission_keys(installation_id,channel,key_hash,fingerprint,entry_id,receipt_json,created_at)
         VALUES('primary','staff','key','fingerprint','entry','{}','2026-09-28');`);
+    if (checkInTables.length) database.sqlite.exec(`INSERT INTO hours_check_in_settings(installation_id,enabled,post_events,channel_id,revision,updated_at) VALUES('primary',1,1,'700000000000000001',1,'2026-09-28');
+      INSERT INTO hours_check_ins(installation_id,id,member_id,activity_id,service_date,checked_in_ms,created_at) VALUES('primary','open','member','activity','2026-09-28',1790586000000,'2026-09-28');
+      INSERT INTO hours_check_in_posts(installation_id,activity_id,service_date,channel_id,next_attempt_ms,created_at) VALUES('primary','activity','2026-09-28','700000000000000001',1,'2026-09-28');`);
     const captured = captureModuleWorkspaceDatabase(database, "hour-tracking", 1, "admin", "hours.manage");
     assert.equal((await captured.prepare("SELECT COUNT(*) AS count FROM hours_entries").first<{ count: number }>())?.count, 1);
 
@@ -39,6 +47,7 @@ test("Outreach lifecycle retains, deletes, and reseeds only Outreach-owned data"
       assert.equal(result.status, "progress", JSON.stringify(cleanup));
     }
     assert.equal(deleted, true);
+    for (const table of checkInTables) assert.equal(database.sqlite.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count, 0, table);
     assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS count FROM hours_entries").get()?.count, 0);
     assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS count FROM hours_categories").get()?.count, 0);
     assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS count FROM hours_labels").get()?.count, 0);

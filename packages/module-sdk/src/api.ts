@@ -43,7 +43,13 @@ export type { NotionJson } from "../../../apps/api/src/notion-client.ts";
 // `services.notion.columns(bindingId)` checks the saved matches; write properties by each match's `propertyId`.
 export type { NotionColumnsCheck, NotionColumnsOptions } from "../../../apps/api/src/module-notion.ts";
 export type { NotionColumnDefinition, NotionColumnMatch, NotionColumnMatches, NotionColumnOption, NotionColumnProblem, NotionColumnProblemCode, NotionColumnType } from "../../../packages/shared/src/notion-columns.ts";
-export type { DiscordModuleInteraction, DiscordModuleInteractionHandler } from "../../../apps/api/src/module-discord.ts";
+// From SDK 1.17.0: buttons, dropdowns and forms (`discordActions`), cards, channel replies, and Core services and the linked member
+// in every Discord handler. `discordMessageBody(manifest, message)` and `discordFormBody(manifest, form)` check against Discord's limits in a test;
+// at run time use `services.discord.message(message)`.
+export { discordFormBody, discordMessageBody, DiscordMessageError } from "../../../apps/api/src/module-discord-message.ts";
+export type { DiscordActionButton, DiscordCard, DiscordDropdown, DiscordDropdownChoice, DiscordForm, DiscordFormPick, DiscordFormReply, DiscordFormText, DiscordLinkButton, DiscordMessageBody, DiscordMessageContent, DiscordReply, DiscordRow } from "../../../apps/api/src/module-discord-message.ts";
+export type { DiscordCommandContext, DiscordCommandOptions, DiscordLinkedMember, DiscordModuleAction, DiscordModuleActionHandler, DiscordModuleContext } from "../../../apps/api/src/module-discord.ts";
+export type { DiscordModuleAutocompleteHandler, DiscordModuleAutocompleteRequest, DiscordModuleInteraction, DiscordModuleInteractionHandler, DiscordModuleSuggestion } from "../../../apps/api/src/module-discord.ts";
 export type { ReportProjectionContext, ReportProjectionHandler, ReportRosterMember } from "../../../apps/api/src/module-reporting.ts";
 
 // Report projection helpers. Member-level datasets read roster fields and label membership with `reportRosterData`, fill the

@@ -1223,6 +1223,12 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .access-readonly-field > span { font-weight: 700; }
 .access-edit-save > .ui-status { padding: var(--space-1) var(--space-3); border-radius: var(--radius-pill); }
 .access-readonly-field output { display: flex; align-items: center; min-height: var(--control-min-block-size); padding: var(--space-2) var(--space-3); border: 1px dashed var(--ui-border); border-radius: var(--radius-control); color: var(--ui-text-muted); }
+.access-password-section { display: grid; gap: var(--space-3); min-width: 0; padding: 0; margin: 0; border: 0; }
+.access-password-section > legend { padding: 0; margin-bottom: var(--space-2); font-weight: 700; }
+.access-password-section p { margin: 0; }
+.access-password-row,.access-password-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.access-password-row { justify-content: space-between; }
+.access-password-row > p { flex: 1 1 18rem; }
 .access-module-fieldset { display: grid; gap: var(--space-3); min-width: 0; padding: 0; margin: 0; border: 0; }
 .access-module-fieldset > legend { padding: 0; margin-bottom: var(--space-2); font-weight: 700; }
 .access-module-fieldset > p { margin: 0; }
@@ -1252,7 +1258,8 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
   .access-edit-row > td { padding: 0 var(--space-3) var(--space-3); border: 1px solid var(--ui-border); border-top: 0; border-radius: 0 0 var(--radius-card) var(--radius-card); }
   .access-edit-panel { padding: var(--space-3); }
   .access-edit-fields { grid-template-columns: minmax(0,1fr); }
-  .access-edit-save,.access-confirm { flex-direction: column; align-items: stretch; }
+  .access-edit-save,.access-confirm,.access-password-row,.access-password-buttons { flex-direction: column; align-items: stretch; }
+  .access-password-row > p { flex: 0 1 auto; }
   .access-edit-actions { flex-direction: column-reverse; align-items: stretch; }
   .access-edit-save > .ui-status { text-align: center; }
   .access-edit-save { margin-left: 0; }

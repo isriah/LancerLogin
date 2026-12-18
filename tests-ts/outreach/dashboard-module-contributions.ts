@@ -11,7 +11,7 @@ const outreachModule = bundledModuleRegistry.get("hour-tracking")!;
 
 // A synthetic standalone module with a wide workspace, a nested plan route, a settings page and setup.
 const ridesModule: ModuleDefinition = {
-  ...outreachModule, interfaces: [], reportFilters: [], walkthroughs: {}, id: "rides", label: "Rides", description: "Synthetic module for dashboard contribution tests.",
+  ...outreachModule, discordActions: [], interfaces: [], reportFilters: [], walkthroughs: {}, id: "rides", label: "Rides", description: "Synthetic module for dashboard contribution tests.",
   capabilities: [{ id: "rides.manage", label: "Manage Rides", operator: true }], navigation: [{ label: "Rides", path: "/rides" }], settings: [{ label: "Rides", path: "/settings/rides" }],
   setup: { version: 1, steps: [{ id: "workspace", label: "First plan", required: true }] }, jobs: [], discordCommands: [], reportDatasets: [],
   apiRoutes: [{ path: "/admin/rides", match: "prefix", access: "workspace" }], tablePrefix: "rides_", persistence: { tables: [], sharedFields: [], transientAuthority: [] },

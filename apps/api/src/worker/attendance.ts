@@ -169,7 +169,7 @@ export async function correction(request: Request, env: Env): Promise<Response> 
   const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env);
   const input = await parseJson<{ memberId?: string; meetingId?: string; disposition?: "present" | "absent" | "excused"; reason?: string }>(request);
   const reason = input.reason?.trim() ?? "";
-  if (!input.memberId || !input.meetingId || !input.disposition || !["present", "absent", "excused"].includes(input.disposition) || (input.disposition !== "present" && !reason) || reason.length > 300) throw new HttpError(400, "Member, meeting, disposition, and a reason are required for absence or excuse corrections");
+  if (!input.memberId || !input.meetingId || !input.disposition || !["present", "absent", "excused"].includes(input.disposition) || reason.length > 300) throw new HttpError(400, "Member, meeting, and disposition are required, and a reason must be 300 characters or fewer");
   const target = await db.prepare("SELECT EXISTS (SELECT 1 FROM members WHERE installation_id = 'primary' AND id = ?1) AS member, (SELECT deleted_at IS NULL FROM meetings WHERE installation_id = 'primary' AND id = ?2) AS meetingActive")
     .bind(input.memberId, input.meetingId).first<{ member: number; meetingActive: number | null }>();
   if (!target?.member) throw new HttpError(404, "Member not found");

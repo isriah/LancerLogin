@@ -12,7 +12,7 @@ Roster membership is separate from dashboard access. Use **Settings > Access** t
 
 ## Meetings and attendance
 
-Administrators and Operators create meetings and record reasoned corrections or excuses. Every meeting requires an end time, and attendance windows cannot overlap. A kiosk event has a locally generated ID, so a queued scan can retry safely after connectivity returns.
+Administrators and Operators create meetings and record corrections or excuses, each with an optional note. Every meeting requires an end time, and attendance windows cannot overlap. A kiosk event has a locally generated ID, so a queued scan can retry safely after connectivity returns.
 
 To add many meetings at once, choose **Import CSV** next to **Add meeting** on the Dashboard, in Table or Calendar view. A file needs Title, Date and Start time columns and either End time or Duration; Attendance (Required or Optional, yes or no, true or false; Required when blank), Audience labels (label names separated by `;`; all members when blank), Weight category (automatic when blank) and Notes are optional. Dates use MM/DD/YYYY, such as 11/10/2026; 2026-11-10 also works. Times are 24-hour `18:00` or `6:00 PM` in the organization time zone, durations are `90`, `1:30` or `1h30m`, and an end at or before the start ends the next day. **Download template** saves `meetings-template.csv`. A file holds at most 200 meetings.
 

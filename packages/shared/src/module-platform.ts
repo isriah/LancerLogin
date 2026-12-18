@@ -21,12 +21,38 @@ export type ModuleApiRouteDefinition = {
   readonly access: "workspace" | "service" | "setup";
 };
 
+type ModuleDiscordOptionBase = { readonly name: string; readonly description: string; readonly required?: boolean };
+/**
+ * One option of a command, under Discord's own names because Core sends it to Discord as written. Types besides text (3)
+ * need SDK 1.17.0: whole number (4), yes or no (5), member (6), channel (7), role (8) and number (10). Required options
+ * come before optional ones.
+ */
+export type ModuleDiscordOptionDefinition = ModuleDiscordOptionBase & (
+  /** Text. With `autocomplete` (SDK 1.16.0), Discord asks the module's `discordAutocomplete` handler for suggestions as the member types. */
+  | { readonly type: 3; readonly autocomplete?: boolean; readonly choices?: readonly { readonly name: string; readonly value: string }[]; readonly min_length?: number; readonly max_length?: number }
+  | { readonly type: 4 | 10; readonly choices?: readonly { readonly name: string; readonly value: number }[]; readonly min_value?: number; readonly max_value?: number }
+  | { readonly type: 5 | 6 | 8 }
+  /** `channel_types` are Discord's channel type numbers, such as 0 for a text channel. */
+  | { readonly type: 7; readonly channel_types?: readonly number[] }
+);
 export type ModuleDiscordCommandDefinition = {
   readonly name: string;
   readonly type: 1;
   readonly description: string;
-  readonly options?: readonly { readonly name: string; readonly description: string; readonly type: 3; readonly required?: boolean }[];
+  readonly options?: readonly ModuleDiscordOptionDefinition[];
+  /**
+   * For a command that can take over 3 seconds (SDK 1.17.0): Discord shows "thinking…" to the member, or to the whole
+   * channel, until the handler answers. Discord fixes the choice when the wait starts. Such a command cannot open a form.
+   */
+  readonly slow?: "private" | "channel";
 };
+
+/**
+ * Something a member can do with what the module put in Discord (SDK 1.17.0): click a button, choose from a dropdown or
+ * send a form. The Worker contribution's
+ * `discordActions` holds one handler for each.
+ */
+export type ModuleDiscordActionDefinition = { readonly id: string; readonly kind: "button" | "dropdown" | "form"; /** As for a command, or `update` to keep the message as it is until the handler replaces it. */ readonly slow?: "private" | "channel" | "update" };
 
 export type ReportFilterOperator = "contains" | "minimum" | "equals" | "maximum" | "between" | "empty" | "not_empty";
 
@@ -182,6 +208,8 @@ export type ModuleDefinition = {
   /** Scheduled jobs. `label` names the job in scheduler controls. */
   readonly jobs: readonly { readonly id: string; readonly interval: number; readonly label?: string }[];
   readonly discordCommands: readonly ModuleDiscordCommandDefinition[];
+  /** Buttons and dropdowns the module puts on Discord messages, and forms it opens (SDK 1.17.0). */
+  readonly discordActions?: readonly ModuleDiscordActionDefinition[];
   readonly reportDatasets?: readonly ReportDatasetDefinition[];
   /** Report filters this module's datasets offer in addition to Core filters. */
   readonly reportFilters?: readonly ReportModuleFilterDefinition[];
@@ -255,6 +283,27 @@ const plainText = (value: unknown, maximum: number) => typeof value === "string"
 const interfaceVersion = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 1 && Number(value) <= 1_000;
 // Manifests arrive as untyped JSON from plugin inspection; a boolean check keeps their declared element types.
 const isList = (value: unknown): boolean => Array.isArray(value);
+
+/** Whether an option's type and limits are ones Discord accepts together. */
+function validDiscordOption(option: Record<string, unknown>): boolean {
+  const { type, autocomplete, choices } = option; const numeric = type === 4 || type === 10;
+  if (![3, 4, 5, 6, 7, 8, 10].includes(type as number)) return false;
+  // A limit that belongs to another type is a mistake Discord would refuse or ignore.
+  const only: Record<string, boolean> = { autocomplete: type === 3, choices: type === 3 || numeric, min_length: type === 3, max_length: type === 3, min_value: numeric, max_value: numeric, channel_types: type === 7 };
+  if (Object.entries(only).some(([key, allowed]) => option[key] !== undefined && !allowed)) return false;
+  if (autocomplete !== undefined && typeof autocomplete !== "boolean") return false;
+  const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) < 2 ** 53 && (type !== 4 || Number.isInteger(value));
+  if (choices !== undefined) {
+    if (!Array.isArray(choices) || !choices.length || choices.length > 25 || autocomplete === true) return false;
+    if (choices.some((choice) => !choice || typeof choice !== "object" || !plainText(choice.name, 100) || (numeric ? !amount(choice.value) : !plainText(choice.value, 100)))) return false;
+    if (new Set(choices.map((choice) => choice.name)).size !== choices.length || new Set(choices.map((choice) => choice.value)).size !== choices.length) return false;
+  }
+  const range = (low: unknown, high: unknown, valid: (value: unknown) => boolean) => (low === undefined || valid(low)) && (high === undefined || valid(high)) && (low === undefined || high === undefined || Number(low) <= Number(high));
+  const length = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 6000;
+  if (!range(option.min_value, option.max_value, amount) || !range(option.min_length, option.max_length, length) || option.max_length === 0) return false;
+  const channels = option.channel_types;
+  return channels === undefined || Array.isArray(channels) && channels.length > 0 && new Set(channels).size === channels.length && channels.every((value) => Number.isSafeInteger(value) && value >= 0 && value <= 16);
+}
 
 /** The module whose ID prefixes an interface ID, or undefined for a malformed ID. */
 export function interfaceProviderId(interfaceId: string): string | undefined {
@@ -352,10 +401,18 @@ export function createModuleRegistry(input: readonly ModuleDefinition[]) {
     }
     if (new Set(module.discordCommands.map((command) => command.name)).size !== module.discordCommands.length) throw new Error("Duplicate module Discord command");
     for (const command of module.discordCommands) {
-      if (!/^[a-z][a-z0-9-]{0,31}$/.test(command.name) || !command.description || command.description.length > 100 || command.type !== 1 || discordCommands.has(command.name)) throw new Error("Invalid or duplicate Discord command contribution");
+      if (!/^[a-z][a-z0-9-]{0,31}$/.test(command.name) || !command.description || command.description.length > 100 || command.type !== 1 || command.slow !== undefined && !["private", "channel"].includes(command.slow) || discordCommands.has(command.name)) throw new Error("Invalid or duplicate Discord command contribution");
       const options = command.options ?? [];
-      if (new Set(options.map((option) => option.name)).size !== options.length || options.some((option) => !/^[a-z][a-z0-9-]{0,31}$/.test(option.name) || !option.description || option.description.length > 100 || option.type !== 3)) throw new Error("Invalid Discord command option");
+      if (new Set(options.map((option) => option.name)).size !== options.length || options.some((option) => !/^[a-z][a-z0-9-]{0,31}$/.test(option.name) || !option.description || option.description.length > 100 || !validDiscordOption(option as unknown as Record<string, unknown>))) throw new Error("Invalid Discord command option");
+      if (options.length > 25 || options.some((option, index) => option.required === true && index > 0 && options[index - 1]!.required !== true)) throw new Error("A Discord command has at most 25 options, with required ones first");
       discordCommands.set(command.name, module);
+    }
+    // Core writes the module ID, action ID and state into the 100 characters Discord keeps on a button, so each has a limit.
+    // An undefined field counts as absent: plugin inspection reads the manifest as JSON, which drops it, and must agree.
+    if (module.discordActions !== undefined) {
+      const actions = module.discordActions;
+      if (!isList(actions) || actions.some((action) => !action || typeof action !== "object" || Object.entries(action).some(([key, value]) => value !== undefined && !["id", "kind", "slow"].includes(key)) || action.slow !== undefined && !["private", "channel", "update"].includes(action.slow) || typeof action.id !== "string" || action.id.length > 24 || !operationIdPattern.test(action.id) || !["button", "dropdown", "form"].includes(action.kind)) || new Set(actions.map((action) => action.id)).size !== actions.length) throw new Error("Invalid or duplicate Discord action");
+      if (actions.length && module.id.length > 31) throw new Error("A module with Discord actions needs an ID of at most 31 characters");
     }
     for (const dataset of module.reportDatasets ?? []) {
       const fields = new Map(dataset.fields.map((field) => [field.id, field]));

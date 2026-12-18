@@ -76,7 +76,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "update-indicator.tsx": { button: 3 },
   "update-channel-card.tsx": { button: 4, input: 1, select: 1 },
   "updates-page.tsx": { button: 1 },
-  "user-settings.tsx": { button: 8, input: 7, select: 4, summary: 1 },
+  "user-settings.tsx": { button: 11, input: 9, select: 4, summary: 1 },
   "web-kiosk-pairing.tsx": { button: 1, input: 1 },
   "web-update-card.tsx": { button: 8, summary: 2 },
   "web-update-setup.tsx": { button: 7, summary: 1 },

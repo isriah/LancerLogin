@@ -3,23 +3,41 @@ import { requireCheckOutSql } from "../attendance-lifecycle.ts";
 import { discordAttendance } from "./attendance.ts";
 import { submitContest } from "../contest-review.ts";
 import { HttpError } from "../http-error.ts";
-import { bundledModuleRegistry } from "../../../../packages/shared/src/module-platform.ts";
-import { dispatchModuleDiscordCommand } from "../module-discord.ts";
-import { type Env, requireDatabase, response, sha256, writeAudit } from "./core.ts";
+import { bundledModuleRegistry, type ModuleDefinition } from "../../../../packages/shared/src/module-platform.ts";
+import { discordModuleOff, type DiscordServicesFactory, dispatchModuleDiscordCommand, prepareModuleDiscordAction, suggestModuleDiscordOptions } from "../module-discord.ts";
+import { type DiscordFormReply, DiscordMessageError, type DiscordReply, discordReplyBody, discordText, isModuleActionId } from "../module-discord-message.ts";
+import { isModuleAuthorityDenied } from "../module-database-scope.ts";
+import { type Env, type WorkerContext, moduleScopedEnvironment, requireDatabase, response, sha256, writeAudit } from "./core.ts";
 import { attendanceDiscordDatabase, discordAttendanceReport, discordEphemeral, verifyDiscordInteraction } from "./discord-contests.ts";
 import { discordInteractionConfiguration } from "./discord-core.ts";
 import { discordLabelAdmin, discordManageableRole, discordRoleColor, discordSnowflake } from "./discord-label-roles.ts";
 import { linkedAbsentMembers } from "./discord-notifications.ts";
 import { markIntegrationVerified } from "./integration-support.ts";
+import { coreModuleServices } from "./module-runtime.ts";
+import { finishSlowReply, slowReplyAddress, slowReplyStart, type SlowReply } from "./discord-slow-reply.ts";
 
-export async function discordInteraction(request: Request, env: Env): Promise<Response> {
+/** Why a module's command or click failed, in words for the member. Anything unexpected is logged without its message, which could hold member data. */
+function moduleDiscordFailure(error: unknown, moduleId: string | undefined, label: string | undefined): string {
+  if (isModuleAuthorityDenied(error) && label) return discordModuleOff(label);
+  if (error instanceof HttpError) return discordText(error.message);
+  console.error(JSON.stringify({ event: "module_discord_failed", module: moduleId ?? null, reason: error instanceof DiscordMessageError ? error.message : error instanceof Error ? error.name : "unknown" }));
+  return "This could not be completed. Try again or ask an Operator for help.";
+}
+
+export async function discordInteraction(request: Request, env: Env, context?: WorkerContext): Promise<Response> {
   const { config, record } = await discordInteractionConfiguration(env); const raw = await request.text();
   if (!await verifyDiscordInteraction(request, config, raw)) throw new HttpError(401, "Discord interaction signature is invalid");
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { return discordEphemeral("This Discord request is malformed. Try the command again, or ask an Operator for help."); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return discordEphemeral("This Discord request is malformed. Try the command again, or ask an Operator for help.");
-  const interaction = parsed as { id?: string; type?: number; guild_id?: string; channel_id?: string; data?: { custom_id?: string; name?: string; options?: { name?: string; value?: string }[] }; member?: { user?: { id?: string } }; user?: { id?: string }; message?: { id?: string } };
+  const interaction = parsed as { id?: string; type?: number; guild_id?: string; channel_id?: string; data?: { custom_id?: string; component_type?: number; values?: string[]; components?: unknown; name?: string; options?: { name?: string; value?: string }[] }; member?: { user?: { id?: string } }; user?: { id?: string }; message?: { id?: string }; application_id?: string; token?: string };
   if (interaction.type === 1) return response({ type: 1 });
+  // Discord asks for suggestions as a member types (type 4) and accepts only suggestions (type 8) back, so every refusal
+  // and failure is an empty list. The command itself explains the problem when it runs.
+  if (interaction.type === 4) {
+    const suggestions = record.enabled === 0 || !record.verifiedAt || interaction.guild_id !== config.guildId ? [] : await suggestModuleDiscordOptions(requireDatabase(env), interaction).catch(() => []);
+    return response({ type: 8, data: { choices: suggestions } });
+  }
   const customId = interaction.data?.custom_id ?? ""; const rawDiscordUserId = interaction.member?.user?.id ?? interaction.user?.id; const discordUserId = typeof rawDiscordUserId === "string" && /^\d{10,24}$/.test(rawDiscordUserId) ? rawDiscordUserId : undefined; const messageId = interaction.message?.id; const db = requireDatabase(env);
   if (record.enabled === 0) return discordEphemeral("LancerLogin's Discord integration is disabled. Ask an Admin to enable and verify it before trying again.");
   if (interaction.type === 3 && customId.startsWith("lancerlogin-verify:") && discordUserId && messageId) {
@@ -30,14 +48,31 @@ export async function discordInteraction(request: Request, env: Env): Promise<Re
     return discordEphemeral("LancerLogin is verified. You can return to the dashboard.");
   }
   if (!record?.verifiedAt) return discordEphemeral("This LancerLogin Discord integration has not been verified by an Admin.");
-  if (interaction.type === 2 && interaction.data?.name && bundledModuleRegistry.discordCommandOwner(interaction.data.name)) {
-    if (interaction.guild_id !== config.guildId) return discordEphemeral("Use this command in the Discord server configured for this LancerLogin installation.");
-    try {
-      const content = await dispatchModuleDiscordCommand(db, interaction);
-      if (content) return discordEphemeral(content);
-    } catch (error) {
-      return discordEphemeral(error instanceof HttpError ? error.message : "This module command could not be completed. Try again or ask an Operator for help.");
+  const moduleServices: DiscordServicesFactory = (moduleId, scoped, asking) => coreModuleServices(moduleScopedEnvironment(env, scoped), moduleId, { discordUserId: asking });
+  /** Answers at once, or when the manifest calls the handler slow, starts Discord's wait and fills the reply in afterwards. */
+  const answer = async (module: ModuleDefinition, work: () => Promise<string | DiscordReply | DiscordFormReply | null>, slow: SlowReply["mode"] | undefined, clicked: boolean, formAllowed: boolean): Promise<Response> => {
+    const failure = (error: unknown) => moduleDiscordFailure(error, module.id, module.label); const address = slow && context ? slowReplyAddress(interaction) : undefined;
+    if (slow && context && address) {
+      const mode = slow === "update" && !clicked ? "private" : slow;
+      context.waitUntil(finishSlowReply({ owner: module, mode, ...address, work, failure }));
+      return slowReplyStart(mode);
     }
+    try { return response(discordReplyBody(module, await work() ?? "", clicked, formAllowed)); }
+    catch (error) { return discordEphemeral(failure(error)); }
+  };
+  const commandOwner = interaction.type === 2 && interaction.data?.name ? bundledModuleRegistry.discordCommandOwner(interaction.data.name) : undefined;
+  if (commandOwner) {
+    if (interaction.guild_id !== config.guildId) return discordEphemeral("Use this command in the Discord server configured for this LancerLogin installation.");
+    const command = commandOwner.discordCommands.find((item) => item.name === interaction.data?.name);
+    return answer(commandOwner, () => dispatchModuleDiscordCommand(db, interaction, Date.now(), moduleServices), command?.slow, false, true);
+  }
+  if ((interaction.type === 3 || interaction.type === 5) && isModuleActionId(customId)) {
+    if (interaction.guild_id !== config.guildId) return discordEphemeral("Use this in the Discord server configured for this LancerLogin installation.");
+    let prepared: ReturnType<typeof prepareModuleDiscordAction>;
+    try { prepared = prepareModuleDiscordAction(interaction); }
+    catch (error) { return discordEphemeral(moduleDiscordFailure(error, undefined, undefined)); }
+    // Discord names the message when a button on it opened the form; a form a command opened has none to replace.
+    return answer(prepared.module, () => prepared.run(db, Date.now(), moduleServices), prepared.declared.slow, interaction.type === 3 || Boolean(messageId), interaction.type === 3);
   }
   if (interaction.type === 2 && interaction.data?.name === "label") {
     if (interaction.guild_id !== config.guildId || !discordUserId) return discordEphemeral("Use /label in the configured Discord server with a paired Admin account.");
@@ -124,6 +159,9 @@ export async function discordInteraction(request: Request, env: Env): Promise<Re
     ]);
     return discordEphemeral("Your Discord account is now paired with your LancerLogin roster entry.");
   }
+  if (interaction.type === 2 && interaction.data?.name === "pair") return discordEphemeral("Use this command in the Discord server configured for this LancerLogin installation.");
+  // A removed plugin's command, or a button from an older release.
+  if (!customId.startsWith("lancerlogin-attendance:")) return discordEphemeral("This command or button no longer works. Ask an Operator for help.");
   const meetingId = customId.startsWith("lancerlogin-attendance:") ? customId.slice("lancerlogin-attendance:".length) : "";
   if (interaction.type !== 3 || !meetingId || !discordUserId || !messageId) return discordEphemeral("This attendance contest button is invalid or expired. Ask an Operator for help.");
   try {

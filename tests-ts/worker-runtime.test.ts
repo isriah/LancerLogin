@@ -941,7 +941,7 @@ test("meeting creation uses the first matching weight rule and permits an explic
   assert.ok(database.calls.find((call) => call.sql.includes("minimum_duration_minutes <= ?"))?.values.includes(240));
 });
 
-test("Operator can create meetings and reasoned attendance corrections", async () => {
+test("Operator can create meetings and attendance corrections with or without a reason", async () => {
   const database = new FakeDatabase();
   const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: database } as unknown as Env;
   const operator = await sessionCookie("operator");
@@ -952,6 +952,15 @@ test("Operator can create meetings and reasoned attendance corrections", async (
   const corrected = await worker.fetch(request("/attendance/corrections", { memberId: "member-1", meetingId: "meeting-1", disposition: "excused", reason: "School event" }, { cookie: operator }), env);
   assert.equal(corrected.status, 201);
   assert.ok(database.batches.at(-1)?.some((call) => call.sql.includes("attendance.corrected")));
+  // The reason is optional: an absence or excuse with none stores an empty reason, as a Present correction always could.
+  for (const disposition of ["absent", "excused"]) {
+    const unexplained = await worker.fetch(request("/attendance/corrections", { memberId: "member-1", meetingId: "meeting-1", disposition }, { cookie: operator }), env);
+    assert.equal(unexplained.status, 201);
+    assert.equal((await unexplained.json() as { correction: { reason: string } }).correction.reason, "");
+    assert.deepEqual(database.batches.at(-1)?.find((call) => call.sql.includes("INSERT INTO attendance_corrections"))?.values.slice(3, 5), [disposition, ""]);
+  }
+  const tooLong = await worker.fetch(request("/attendance/corrections", { memberId: "member-1", meetingId: "meeting-1", disposition: "absent", reason: "x".repeat(301) }, { cookie: operator }), env);
+  assert.equal(tooLong.status, 400);
 });
 
 test("canonical meeting detail is role-protected, durable, and reports its attendance close", async () => {
@@ -3139,11 +3148,17 @@ test("Operators and Admins can list contest lifetime counts and raw partial, no-
   assert.match(listQuery?.sql ?? "", /FROM attendance_events check_out/);
   assert.doesNotMatch(listQuery?.sql ?? "", /attendance_corrections/);
   assert.equal((await worker.fetch(request("/discord/contests", undefined, { cookie: await sessionCookie("admin") }), env)).status, 200);
-  const missingReason = await worker.fetch(request("/discord/contests/resolve", { meetingId: "meeting-1", memberId: "member-1", createdAt: "2026-10-15T10:00:00Z", resolution: "approved", reviewNote: "   " }, { cookie }), env);
-  assert.equal(missingReason.status, 400);
-  assert.deepEqual(await missingReason.json(), { error: "A review reason is required before resolving this contest" });
+  const tooLong = await worker.fetch(request("/discord/contests/resolve", { meetingId: "meeting-1", memberId: "member-1", createdAt: "2026-10-15T10:00:00Z", resolution: "approved", reviewNote: "x".repeat(501) }, { cookie }), env);
+  assert.equal(tooLong.status, 400);
+  assert.deepEqual(await tooLong.json(), { error: "Review notes must be 500 characters or fewer" });
   assert.equal(database.batches.length, 0);
   database.lists.set("AS resolved FROM json_each", [{ meetingId: "meeting-1", memberId: "member-1", resolved: 1 }]);
+  // One click: Approve and Reject need no review note.
+  for (const resolution of ["approved", "rejected"]) {
+    const unnoted = await worker.fetch(request("/discord/contests/resolve", { meetingId: "meeting-1", memberId: "member-1", createdAt: "2026-10-15T10:00:00Z", resolution }, { cookie }), env);
+    assert.equal(unnoted.status, 200);
+    assert.ok(database.batches.at(-1)?.some((call) => call.sql.includes("UPDATE discord_attendance_contests")));
+  }
   const resolved = await worker.fetch(request("/discord/contests/resolve", { meetingId: "meeting-1", memberId: "member-1", createdAt: "2026-10-15T10:00:00Z", resolution: "approved", reviewNote: "Member showed the Operator a kiosk error." }, { cookie }), env);
   assert.equal(resolved.status, 200);
   assert.ok(database.batches.at(-1)?.some((call) => call.sql.includes("UPDATE discord_attendance_contests")));

@@ -142,6 +142,61 @@ const api: ApiModuleContribution<unknown> = {
       const open = await countOpenItems(db, installationId, title);
       return `${open} open Example item${open === 1 ? "" : "s"}${title ? ` titled ${title}` : ""}`;
     },
+    "example-slow": async (db: any) => ({ visibility: "channel", content: `${await countOpenItems(db, installationId)} open` }),
+    "example-options": async (_db: any, _interaction: any, _now: number, { options, linkedMember }: any) => JSON.stringify([
+      options.integer("count"), options.text("size"), options.boolean("urgent"), (await linkedMember(options.user("owner")))?.firstName, options.channel("where"), options.role("team"), options.number("weight"),
+    ]),
+    "example-items": async (db: any, _interaction: any, _now: number, context: any) => {
+      const member = await context.linkedMember();
+      const items = (await itemsWithRequests(db, installationId)).slice(0, 5);
+      return {
+        card: { title: "Example items", description: member ? `For ${member.firstName} ${member.lastName}` : "Not linked" },
+        rows: [{ buttons: items.map((item) => ({ action: "close", state: item.id, label: item.title, style: "primary" })) }],
+      };
+    },
+  },
+  // Buttons and dropdowns: each click names the action, with the item ID as its state. The state proves nothing, so the
+  // handler reads the item again and asks Core who clicked.
+  discordActions: {
+    close: async (db: any, action: any, _now: number, context: any) => {
+      const member = await context.linkedMember();
+      if (!member) return "Link your Discord account first.";
+      const result = await db.prepare("UPDATE example_items SET closed = 1 WHERE installation_id = ? AND id = ? AND closed = 0").bind(installationId, action.state).run();
+      return result.meta?.changes === 1 ? { update: true, content: `Closed by ${member.firstName}.` } : "That item is already closed.";
+    },
+    sync: async (db: any, action: any) => {
+      if (action.state === "refuse") throw new HttpError(409, "Nothing to sync.");
+      return { update: true, content: `Synced ${await countOpenItems(db, installationId)}` };
+    },
+    edit: async (db: any, action: any) => {
+      const item = (await itemsWithRequests(db, installationId)).find((entry) => entry.id === action.state);
+      return item ? { form: { action: "rename", state: item.id, title: "Rename item", fields: [{ id: "title", kind: "text", label: "Title", value: item.title, maximum: 120 }, { id: "owner", kind: "members", label: "Owner", required: false }] } } : "That item no longer exists.";
+    },
+    rename: async (db: any, action: any, _now: number, context: any) => {
+      const title = action.fields.title?.trim();
+      if (!title) throw new HttpError(400, "Enter a title.");
+      if (title === "again") return { form: { action: "rename", title: "Again", fields: [{ id: "title", kind: "text", label: "Title" }] } };
+      const owner = await context.linkedMember(action.picks.owner?.[0]);
+      await db.prepare("UPDATE example_items SET title = ?, owner_member_id = ? WHERE installation_id = ? AND id = ?").bind(title, owner?.id ?? null, installationId, action.state).run();
+      return { update: true, content: `Renamed${owner ? ` for ${owner.firstName}` : ""}.` };
+    },
+    choose: async (_db: any, action: any, _now: number, context: any) => {
+      // Core's services work here as in a job, and a message a job would post carries the same buttons.
+      if (action.values[0] === "services") {
+        const posted = context.services.discord.message({ rows: [{ buttons: [{ action: "close", state: "kit", label: "Close" }] }] });
+        return `${await context.services.discord.ready()} ${posted.components[0].components[0].custom_id}`;
+      }
+      if (action.values[0] === "public") return { visibility: "channel", content: "@everyone An Example item was chosen." };
+      if (action.values[0] === "refuse") throw new HttpError(409, "That Example item is busy.");
+      if (action.values[0] === "long") throw new HttpError(409, "x".repeat(3000));
+      if (!action.values.length) return (await context.linkedMember(action.values[0]))?.firstName ?? "No one picked";
+      if (action.values[0] === "fail") throw new Error("secret detail");
+      if (action.values[0] === "empty") return { content: " " };
+      return `Chose ${action.values.join(", ")}`;
+    },
+  },
+  discordAutocomplete: {
+    "example-status": async (db: any, { value }: any) => (await itemsWithRequests(db, installationId)).filter((item) => item.title.toLowerCase().includes(value.toLowerCase())).map((item) => ({ name: item.title, value: item.title })),
   },
   // Other modules call these through Core with an Admin's grant or a signed-in user's Example access. The handlers validate
   // their own input and see who is calling; `create` writes twice, so tests can revoke access between its statements.

@@ -7,9 +7,10 @@ export const acceptContestBatch = (db: D1Database, actor: string, input: unknown
 export const rejectContestBatch = (db: D1Database, actor: string, input: unknown) => resolveContestBatch(db, actor, input, "rejected");
 
 export async function resolveContestBatch(db: D1Database, actor: string, input: unknown, resolution: "approved" | "rejected" | "reviewed") {
-  const body = input as { contests?: ContestSelection[]; reviewNote?: string } | null;
+  const body = input as { contests?: ContestSelection[]; reviewNote?: string | null } | null;
   if (!body || !Array.isArray(body.contests) || !body.contests.length || body.contests.length > 100) throw new HttpError(400, "Select between 1 and 100 contests");
-  if (typeof body.reviewNote !== "string" || !body.reviewNote.trim() || body.reviewNote.length > 500) throw new HttpError(400, "A review reason of 1 to 500 characters is required");
+  // The review note is optional: a reviewer can approve or reject with one click. Without one the contest's note is NULL.
+  if ((body.reviewNote !== undefined && body.reviewNote !== null && typeof body.reviewNote !== "string") || (typeof body.reviewNote === "string" && body.reviewNote.length > 500)) throw new HttpError(400, "Review notes must be 500 characters or fewer");
   const seen = new Set<string>();
   const items = body.contests.map(item => {
     if (!item || typeof item.meetingId !== "string" || !item.meetingId || item.meetingId.length > 128 || typeof item.memberId !== "string" || !item.memberId || item.memberId.length > 128) throw new HttpError(400, "Every contest needs a valid meeting and member");
@@ -19,24 +20,24 @@ export async function resolveContestBatch(db: D1Database, actor: string, input: 
     seen.add(key);
     return { meetingId: item.meetingId, memberId: item.memberId, createdAt: item.createdAt, correctionId: crypto.randomUUID(), auditId: crypto.randomUUID() };
   });
-  const selected = JSON.stringify(items), reason = body.reviewNote.trim(), now = new Date().toISOString();
+  const selected = JSON.stringify(items), reason = typeof body.reviewNote === "string" ? body.reviewNote.trim() : "", note = reason || null, now = new Date().toISOString();
   // One transaction and a constant number of queries, including one audit per resolved contest.
   const results = await db.batch([
     ...(resolution === "approved" ? [db.prepare(`INSERT INTO attendance_corrections(id,installation_id,member_id,meeting_id,disposition,reason,created_by,created_at)
       SELECT json_extract(s.value,'$.correctionId'),'primary',c.member_id,c.meeting_id,'present',?,?,?
       FROM json_each(?) s JOIN discord_attendance_contests c ON c.installation_id='primary'
       AND c.meeting_id=json_extract(s.value,'$.meetingId') AND c.member_id=json_extract(s.value,'$.memberId') AND c.created_at=json_extract(s.value,'$.createdAt') AND c.status='open'`)
-      .bind(`Discord contest approved: ${reason}`, actor, now, selected)] : []),
+      .bind(reason ? `Discord contest approved: ${reason}` : "Discord contest approved", actor, now, selected)] : []),
     db.prepare(`INSERT INTO audit_log(id,installation_id,actor_user_id,action,target_type,target_id,metadata_json,created_at)
       SELECT json_extract(s.value,'$.auditId'),'primary',?,'discord.contest_resolved','member',json_extract(s.value,'$.memberId'),
       json_object('meetingId',json_extract(s.value,'$.meetingId'),'resolution',?,'reviewNote',?,'submittedAt',c.created_at),?
       FROM json_each(?) s JOIN discord_attendance_contests c ON c.installation_id='primary' AND c.status='open' AND c.meeting_id=json_extract(s.value,'$.meetingId') AND c.member_id=json_extract(s.value,'$.memberId') AND c.created_at=json_extract(s.value,'$.createdAt')`)
-      .bind(actor, resolution, reason, now, selected),
+      .bind(actor, resolution, note, now, selected),
     db.prepare(`UPDATE discord_attendance_contests SET status=?,resolved_by=?,resolved_at=?,review_note=?
       WHERE installation_id='primary' AND status='open' AND EXISTS(SELECT 1 FROM json_each(?) s
       WHERE meeting_id=json_extract(s.value,'$.meetingId') AND member_id=json_extract(s.value,'$.memberId')
       AND EXISTS(SELECT 1 FROM audit_log WHERE installation_id='primary' AND id=json_extract(s.value,'$.auditId')))`)
-      .bind(resolution, actor, now, reason, selected),
+      .bind(resolution, actor, now, note, selected),
     db.prepare(`SELECT json_extract(s.value,'$.meetingId') AS meetingId,json_extract(s.value,'$.memberId') AS memberId,
       EXISTS(SELECT 1 FROM audit_log WHERE installation_id='primary' AND id=json_extract(s.value,'$.auditId')) AS resolved FROM json_each(?) s`).bind(selected),
   ]);

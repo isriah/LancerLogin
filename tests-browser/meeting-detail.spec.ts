@@ -169,14 +169,12 @@ test("meeting-local calendar and Discord actions retain their scoped outcomes", 
   const contest = page.locator(".meeting-contests .contest-review-list article").filter({ hasText: "Jordan Lee" });
   await expect(contest.getByText("3", { exact: true })).toBeVisible();
   await expect(contest.getByText("Partial — checked in, no check-out")).toBeVisible();
-  await contest.getByRole("button", { name: "Approve and mark present" }).click();
-  await expect(contest.getByRole("alert")).toHaveText("A review reason is required before resolving this contest.");
-  await contest.getByLabel("Review reason").fill("Kiosk error confirmed with the member.");
+  // One click approves: the review note is optional.
   const loadsBeforeResolution = contestLoads;
   await contest.getByRole("button", { name: "Approve and mark present" }).click();
   await expect(page.locator(".meeting-contests")).toHaveCount(0);
   await expect.poll(() => contestLoads).toBeGreaterThan(loadsBeforeResolution);
-  expect(resolutionBodies).toEqual([{ meetingId: "active-meeting", memberId: "member-3", createdAt, resolution: "approved", reviewNote: "Kiosk error confirmed with the member." }]);
+  expect(resolutionBodies).toEqual([{ meetingId: "active-meeting", memberId: "member-3", createdAt, resolution: "approved", reviewNote: "" }]);
 });
 
 test("meeting contest review distinguishes partial, missing, and complete raw scans responsively", async ({ page }) => {
@@ -198,7 +196,7 @@ test("meeting contest review distinguishes partial, missing, and complete raw sc
     }
     const widths = await page.evaluate(() => ({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, overflow: Array.from(document.querySelectorAll(".dashboard-page *")).filter((element) => element.getBoundingClientRect().right > document.documentElement.clientWidth).map((element) => ({ tag: element.tagName, className: element.className, right: element.getBoundingClientRect().right })) }));
     expect(widths.scrollWidth, JSON.stringify(widths.overflow)).toBeLessThanOrEqual(widths.clientWidth);
-    const firstReason = review.getByLabel("Review reason").first();
+    const firstReason = review.getByLabel("Review note (optional)").first();
     await firstReason.focus();
     await expect(firstReason).toBeFocused();
     await setDashboardTheme(page, "dark");
@@ -272,19 +270,17 @@ test("meeting attendance preserves member-local corrections and Admin-only clear
   page.once("dialog", (dialog) => dialog.accept(""));
   await avery.getByRole("button", { name: "Present" }).click();
   await expect(avery.getByRole("status")).toHaveText("Marked present.");
-  page.once("dialog", (dialog) => dialog.accept(""));
-  await avery.getByRole("button", { name: "Excuse" }).click();
-  await expect(avery.getByRole("status")).toHaveText("A reason is required for this change.");
   page.once("dialog", (dialog) => dialog.accept("Medical appointment"));
   await avery.getByRole("button", { name: "Excuse" }).click();
   await expect(avery.getByRole("status")).toHaveText("Marked excused.");
-  page.once("dialog", (dialog) => dialog.accept("No contact"));
+  // The note is optional: accepting an empty prompt still marks the member absent.
+  page.once("dialog", (dialog) => dialog.accept(""));
   await avery.getByRole("button", { name: "Absent" }).click();
   await expect(avery.getByRole("status")).toHaveText("Marked absent.");
   expect(corrections).toEqual([
     { memberId: "member-1", meetingId: "active-meeting", disposition: "present", reason: "" },
     { memberId: "member-1", meetingId: "active-meeting", disposition: "excused", reason: "Medical appointment" },
-    { memberId: "member-1", meetingId: "active-meeting", disposition: "absent", reason: "No contact" },
+    { memberId: "member-1", meetingId: "active-meeting", disposition: "absent", reason: "" },
   ]);
   page.once("dialog", (dialog) => dialog.accept());
   await avery.getByRole("button", { name: "Clear" }).click();

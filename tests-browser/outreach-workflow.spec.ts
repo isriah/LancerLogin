@@ -462,11 +462,9 @@ test("Staff handles activity-scoped reporting, corrections, and Event publicatio
   const oldActivityDetail = page.locator('article[aria-labelledby="outreach-activity-activity-old"]');
   await page.goBack();
   const futureActivityDetail = page.locator('article[aria-labelledby="outreach-activity-activity-future"]');
-  // On desktop a one-activity day opens its activity, as a one-meeting day does. The Outreach version Core pins still
-  // selects the day and lists the activity with an Open activity button. Both are accepted until the pin moves.
+  // On desktop a one-activity day opens its activity, as a one-meeting day does.
   await page.locator('.compact-calendar-day[aria-label^="September 30, 2026, 1 activity"]').click();
-  const openFutureActivity = page.getByRole("button", { name: "Open activity Future service fair" });
-  await expect(openFutureActivity.or(futureActivityDetail)).toBeVisible(); if (await openFutureActivity.isVisible()) await openFutureActivity.click();
+  await expect(futureActivityDetail).toBeVisible(); await expect(page).toHaveURL(/\/hours\/activities\/activity-future$/);
   await expect(page.getByText("Report closed", { exact: true })).toBeVisible(); await expect(page.getByRole("button", { name: "Add member participation" })).toHaveCount(0);
   await expect(futureActivityDetail.getByText("All day", { exact: true })).toBeVisible();
   await futureActivityDetail.getByRole("button", { name: "Google Calendar: Not published", exact: true }).click(); await expect(page.getByText("Publication queued for this destination.")).toBeVisible();

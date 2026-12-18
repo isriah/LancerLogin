@@ -14,7 +14,7 @@ test("66 selected contests use one acceptance request and one attendance refresh
   const review = page.locator(".meeting-contests .contest-review-list");
   await expect(review.locator("article")).toHaveCount(66); await expect.poll(() => attendanceReads).toBe(1);
   await review.getByRole("checkbox", { name: "Select all 66 filtered contests" }).check();
-  await review.getByLabel("Shared review reason", { exact: true }).fill("Verified synthetic attendance");
+  await review.getByLabel("Shared review note (optional)", { exact: true }).fill("Verified synthetic attendance");
   await review.getByRole("button", { name: "Accept 66 selected contests" }).click();
   await expect(page.locator(".meeting-contests")).toHaveCount(0);
   await expect.poll(() => attendanceReads).toBe(2); expect(accepts).toBe(1);
@@ -49,10 +49,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     await expect(review.locator("article")).toHaveCount(2);
     await review.getByRole("checkbox", { name: "Select all 2 filtered contests" }).check();
     const accept = review.getByRole("button", { name: `${title} 2 selected contests` });
-    await accept.click();
-    await expect(review.getByRole("alert")).toHaveText(`A shared review reason is required before ${action}ing these contests.`);
-    expect(accepted).toEqual([]);
-    await review.getByLabel("Shared review reason", { exact: true }).fill("Verified the kiosk interruption with these members.");
+    await review.getByLabel("Shared review note (optional)", { exact: true }).fill("Verified the kiosk interruption with these members.");
     await accept.click();
     await expect(review.locator("article")).toHaveCount(1);
     await expect(review.getByRole("status")).toHaveText(`1 contest ${past}. 1 could not be ${past}. Review the errors beside those entries before retrying.`);
@@ -101,7 +98,7 @@ for (const theme of ["light", "dark"]) for (const width of [1280, 390]) {
     await reject.hover(); expect(await reject.evaluate(element => getComputedStyle(element).backgroundColor)).not.toBe(appearance.background);
     let release!: () => void; const pending = new Promise<void>(resolve => { release = resolve; });
     await page.route("**/discord/contests/reject", async route => { expect(route.request().postDataJSON().contests[0].createdAt).toBe(contest.createdAt); await pending; await route.fulfill({ json: { results: [{ meetingId: contest.meetingId, memberId: contest.memberId, resolved: false, error: "Refresh this contest" }] } }); });
-    await review.getByLabel("Shared review reason", { exact: true }).fill("Checked the original review");
+    await review.getByLabel("Shared review note (optional)", { exact: true }).fill("Checked the original review");
     await reject.click(); await expect(review.getByRole("button", { name: "Rejecting..." })).toBeDisabled();
     release(); await expect(review.getByRole("alert")).toContainText("Refresh this contest");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
@@ -152,7 +149,7 @@ test("a failed refresh of the contest count keeps the Reviews button and the ope
   // The refresh after an approval fails once: the dialog stays open on what it knew, less the contest just approved.
   failNext = true;
   const article = dialog.locator("article").filter({ hasText: "Student A Test" });
-  await article.getByLabel("Review reason").fill("Seen at the build session");
+  // One click: the review note is optional.
   await article.getByRole("button", { name: "Approve and mark present" }).click();
   await expect(dialog.getByRole("status")).toHaveText("Contest approved.");
   await expect.poll(() => reads.at(-1)).toBe(503);

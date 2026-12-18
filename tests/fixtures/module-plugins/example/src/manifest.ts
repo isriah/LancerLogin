@@ -26,7 +26,11 @@ const manifest = {
   settings: [{ label: "Example", path: "/settings/example" }],
   setup: { version: 1, steps: [{ id: "catalog", label: "First Example item", required: true }] },
   jobs: [{ id: "example.digest", interval: 300_000 }],
-  discordCommands: [{ name: "example-status", type: 1, description: "Show how many Example items are open", options: [{ name: "title", description: "Only count items with this exact title", type: 3 }] }],
+  discordCommands: [{ name: "example-status", type: 1, description: "Show how many Example items are open", options: [{ name: "title", description: "Only count items with this exact title", type: 3, autocomplete: true }] }, { name: "example-items", type: 1, description: "Close open Example items with buttons" }, { name: "example-slow", type: 1, description: "Answer after a wait", slow: "channel" }, { name: "example-options", type: 1, description: "Show the options it received", options: [
+    { name: "count", description: "How many", type: 4, required: true, min_value: 1, max_value: 10 }, { name: "size", description: "Which size", type: 3, choices: [{ name: "Small", value: "s" }, { name: "Large", value: "l" }] },
+    { name: "urgent", description: "Whether it is urgent", type: 5 }, { name: "owner", description: "Who owns it", type: 6 }, { name: "where", description: "Which channel", type: 7, channel_types: [5, 0] }, { name: "team", description: "Which role", type: 8 }, { name: "weight", description: "How heavy", type: 10, min_value: 0.5 },
+  ] }],
+  discordActions: [{ id: "close", kind: "button" }, { id: "choose", kind: "dropdown" }, { id: "edit", kind: "button" }, { id: "rename", kind: "form" }, { id: "sync", kind: "button", slow: "update" }],
   reportDatasets: [{
     id: "example.items", label: "Example items", description: "Synthetic Example items with public request totals.", rowIdentity: "example.item.id", capability: "example.manage",
     fields: [

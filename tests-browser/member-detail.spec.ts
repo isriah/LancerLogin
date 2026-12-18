@@ -56,9 +56,6 @@ test("member history applies meeting status actions and refreshes outcomes and p
   await expect(row.getByRole("button", { name: "Present", exact: true })).toBeDisabled();
   await expect(page.locator(".member-profile-details")).toContainText("100%");
 
-  page.once("dialog", dialog => dialog.accept("   "));
-  await row.getByRole("button", { name: "Excuse", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("A reason is required for this change.");
   page.once("dialog", dialog => dialog.dismiss());
   await row.getByRole("button", { name: "Excuse", exact: true }).click();
   expect(state.writes).toHaveLength(1);
@@ -67,11 +64,8 @@ test("member history applies meeting status actions and refreshes outcomes and p
   await expect(row.getByRole("status")).toHaveText("Marked excused.");
   await expect(row.locator(".member-history-outcome")).toContainText("School event");
   await expect(row.getByRole("button", { name: "Excuse", exact: true })).toBeDisabled();
-  page.once("dialog", dialog => dialog.accept(""));
-  await row.getByRole("button", { name: "Absent", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("A reason is required for this change.");
-  expect(state.writes).toHaveLength(2);
-  page.once("dialog", dialog => dialog.accept("No contact"));
+  // The note is optional: accepting an empty prompt still marks the member absent.
+  page.once("dialog", dialog => { expect(dialog.message()).toBe("Optional note for marking Avery absent:"); return dialog.accept(""); });
   await row.getByRole("button", { name: "Absent", exact: true }).click();
   await expect(row.getByRole("status")).toHaveText("Marked absent.");
 
@@ -87,7 +81,7 @@ test("member history applies meeting status actions and refreshes outcomes and p
   expect(state.writes).toEqual([
     { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "present", reason: "" } },
     { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "excused", reason: "School event" } },
-    { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "absent", reason: "No contact" } },
+    { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "absent", reason: "" } },
     { path: "/attendance/cleanup", body: { memberId: "member-1", meetingId: "meeting-one", confirmation: "CLEAR ATTENDANCE" } },
   ]);
   expect(state.reads).toBe(initialReads + 4);

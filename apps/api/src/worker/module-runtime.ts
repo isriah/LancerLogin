@@ -13,6 +13,7 @@ import { captureModuleWorkspaceDatabase, isModuleAuthorityDenied } from "../modu
 import { createApiModuleSet, type ApiModuleContribution, type CoreModuleServices, type ModuleRouteContext } from "../module-contributions.ts";
 import { installedApiModules } from "../installed-api-modules.ts";
 import { moduleInterfaceServices } from "../module-interfaces.ts";
+import { discordMessageBody, type DiscordMessageContent } from "../module-discord-message.ts";
 import { attendanceApiModule } from "../attendance-api-module.ts";
 import { externalModuleManifests } from "../../../../packages/shared/src/generated/external-manifests.ts";
 import { extractedModules } from "../extracted-modules.ts";
@@ -113,14 +114,16 @@ export const notionDeps = (env: Env, db = requireDatabase(env)): NotionDeps => (
  * on a public route. A service route without a user still counts as staff when its request carries a valid session.
  */
 async function firstVisitor(env: Env, caller: ModuleServiceCaller): Promise<string | null> {
+  if (caller.discordUserId) return firstVisitorKey(`discord:${caller.discordUserId}`);
   if (caller.userId || !caller.request) return null;
   try { await principalFor(caller.request, env); return null; } catch { return firstVisitorKey(caller.request.headers.get("cf-connecting-ip")); }
 }
-type ModuleServiceCaller = { readonly userId?: string; readonly nested?: boolean; readonly request?: Request };
+type ModuleServiceCaller = { readonly userId?: string; readonly nested?: boolean; readonly request?: Request; readonly discordUserId?: string };
 /**
  * Shared provider access for module code, bound to the current (module-scoped) environment. `userId` is the signed-in user
  * of a workspace or setup request, whose own access can authorize interface calls; `nested` marks an interface handler.
- * `request` is the route's request, which tells `services.first` whether a public visitor is asking.
+ * `request` is the route's request, which tells `services.first` whether a public visitor is asking. `discordUserId` is the
+ * account behind a Discord command or click: no one is signed in, and its FIRST lookups count as one visitor's.
  */
 export function coreModuleServices(env: Env, moduleId: string, caller: ModuleServiceCaller = {}): CoreModuleServices {
   return Object.freeze({
@@ -136,6 +139,7 @@ export function coreModuleServices(env: Env, moduleId: string, caller: ModuleSer
       async client() { const config = await discordConfiguration(env); return { guildId: config.guildId, request: async <T,>(path: string, init: RequestInit) => { if ((init.method ?? "GET").toUpperCase() !== "GET") await requireDeliveryRunning(env); return discordRequest<T>(config, path, init, "requests"); } }; },
       providerStatus: (error: unknown) => error instanceof DiscordResponseError ? error.discordStatus : error instanceof DiscordRateLimitError ? 429 : undefined,
       retryAfterMs: (error: unknown) => error instanceof DiscordRateLimitError ? error.retryAfterMs : undefined,
+      message: (message: DiscordMessageContent) => discordMessageBody(bundledModuleRegistry.get(moduleId) ?? { id: moduleId }, message),
     }),
     email: Object.freeze({
       ready: async () => await deliveryPausedUntil(env) === null && await resendIsReady(env),
@@ -147,7 +151,7 @@ export function coreModuleServices(env: Env, moduleId: string, caller: ModuleSer
     notion: notionService(notionDeps(env), { moduleId, definition: bundledModuleRegistry.get(moduleId) }),
     modules: moduleInterfaceServices({
       db: requireDatabase(env), consumerId: moduleId, userId: caller.userId, nested: caller.nested, handlers: (providerId) => apiModules.get(providerId)?.interfaces,
-      providerServices: (db, providerId) => coreModuleServices(moduleScopedEnvironment(env, db), providerId, { nested: true, request: caller.userId ? undefined : caller.request }),
+      providerServices: (db, providerId) => coreModuleServices(moduleScopedEnvironment(env, db), providerId, { nested: true, request: caller.userId ? undefined : caller.request, discordUserId: caller.discordUserId }),
     }),
   });
 }

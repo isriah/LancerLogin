@@ -54,9 +54,8 @@ export function MemberDetailPage({ role, memberId, discordEnabled, debugMode, ti
     if (disposition === "clear") {
       if (!window.confirm(`Clear all recorded attendance for ${member.firstName} ${member.lastName} in ${row.title}?`)) return;
     } else {
-      reason = window.prompt(disposition === "present" ? `Optional note for marking ${member.firstName} present:` : `Reason for marking ${member.firstName} ${disposition}:`);
+      reason = window.prompt(`Optional note for marking ${member.firstName} ${disposition}:`);
       if (reason === null) return;
-      if (disposition !== "present" && !reason.trim()) { historyNotice(row.meetingId, "A reason is required for this change."); return; }
     }
     setSavingMeetingId(row.meetingId);
     historyNotice(row.meetingId, "Saving attendance…");

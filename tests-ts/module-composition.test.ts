@@ -295,9 +295,9 @@ test("collisions with first-party or other plugins are refused through the Core 
   assert.equal(registry.tableOwner("example_items")?.id, "example");
   // A second plugin must not reuse anything the first one owns.
   const second = (change: (manifest: any, api: any) => void) => external((manifest, api) => {
-    Object.assign(manifest, { id: "second", label: "Second", tablePrefix: "second_", capabilities: [{ id: "second.manage", label: "Manage Second", operator: true }], jobs: [], discordCommands: [], reportDatasets: [], interfaces: [], navigation: [{ label: "Second", path: "/second" }], settings: [], apiRoutes: [{ path: "/admin/second", match: "prefix", access: "workspace" }] });
+    Object.assign(manifest, { id: "second", label: "Second", tablePrefix: "second_", capabilities: [{ id: "second.manage", label: "Manage Second", operator: true }], jobs: [], discordCommands: [], discordActions: [], reportDatasets: [], interfaces: [], navigation: [{ label: "Second", path: "/second" }], settings: [], apiRoutes: [{ path: "/admin/second", match: "prefix", access: "workspace" }] });
     Object.assign(manifest.persistence, { tables: ["second_items"] }); Object.assign(manifest.backup, { tables: ["second_items"], nonPortableTables: [] }); manifest.lifecycle = { cleanupTargets: ["second_items"] };
-    Object.assign(api, { moduleId: "second", routes: ["/admin/second"], jobs: [], reports: [], discord: [], interfaces: {}, cleanup: { steps: [{ kind: "delete", table: "second_items" }] }, backup: { version: 1, tables: { second_items: api.backup.tables.example_items }, hooks: [] } });
+    Object.assign(api, { moduleId: "second", routes: ["/admin/second"], jobs: [], reports: [], discord: [], discordAutocomplete: [], discordActions: [], interfaces: {}, cleanup: { steps: [{ kind: "delete", table: "second_items" }] }, backup: { version: 1, tables: { second_items: api.backup.tables.example_items }, hooks: [] } });
     change(manifest, api);
   }, "second");
   assert.ok(await validateModuleSet(firstParty, [external(), second(() => {})]));
@@ -527,6 +527,20 @@ test("pins, imports, migrations and compatibility failures stop composition befo
   await assert.rejects(attempt([{}], edit("src/manifest.ts", "{ path: \"/public/example\", match: \"prefix\", access: \"service\" }", "{ path: \"/admin/members\", match: \"prefix\", access: \"workspace\" }")), rejects(/must use the module's own name/));
   await assert.rejects(attempt([{}], edit("src/api.ts", "cleanup: { steps: [{ kind: \"delete\", table: \"example_requests\" }", "cleanup: { steps: [{ kind: \"delete\", table: \"members\" }")), rejects(/cleanup step targets "members"/));
   await assert.rejects(attempt([{}], edit("src/api.ts", "\"example-status\": async", "\"example-other\": async")), rejects(/Discord handlers do not match/));
+  await assert.rejects(attempt([{}], edit("src/manifest.ts", ", autocomplete: true", "")), rejects(/Discord autocomplete handlers do not match/));
+  await assert.rejects(attempt([{}], edit("src/manifest.ts", "autocomplete: true", "autocomplete: \"yes\"")), rejects(/Invalid Discord command option/));
+  const options = (...list: object[]) => () => createModuleRegistry([{ ...attendanceModule, discordCommands: [{ name: "example", type: 1, description: "Example", options: list.map((option, index) => ({ name: `option-${index}`, description: "Option", ...option })) }] } as never]);
+  for (const good of [{ type: 3, min_length: 0, max_length: 6000 }, { type: 3, choices: [{ name: "A", value: "a" }], autocomplete: false }, { type: 4, min_value: -5, max_value: 5 }, { type: 4, choices: [{ name: "Zero", value: 0 }] }, { type: 5 }, { type: 6 }, { type: 7, channel_types: [0, 5] }, { type: 8 }, { type: 10, min_value: 0.5 }, { type: 3, min_value: undefined }]) assert.doesNotThrow(options(good), JSON.stringify(good));
+  for (const bad of [{ type: 1 }, { type: 9 }, { type: 11 }, { type: "3" }, { type: 4, autocomplete: true }, { type: 3, autocomplete: true, choices: [{ name: "A", value: "a" }] }, { type: 3, choices: [] }, { type: 3, choices: [{ name: "A", value: 1 }] }, { type: 4, choices: [{ name: "A", value: 1.5 }] }, { type: 3, choices: [{ name: "A", value: "a" }, { name: "A", value: "b" }] }, { type: 3, choices: [{ name: "A", value: "a" }, { name: "B", value: "a" }] },
+    { type: 3, choices: Array.from({ length: 26 }, (_, index) => ({ name: `${index}`, value: `${index}` })) }, { type: 4, min_value: 2, max_value: 1 }, { type: 4, min_value: 0.5 }, { type: 4, max_value: 2 ** 53 }, { type: 3, min_value: 1 }, { type: 3, max_length: 0 }, { type: 3, max_length: 6001 }, { type: 5, choices: [] }, { type: 7, channel_types: [] }, { type: 7, channel_types: [0, 0] }, { type: 6, channel_types: [0] }]) assert.throws(options(bad), /Invalid Discord command option/, JSON.stringify(bad));
+  assert.throws(() => createModuleRegistry([{ ...attendanceModule, discordCommands: [{ name: "example", type: 1, description: "Example", slow: "update" }] } as never]), /Invalid or duplicate Discord command/, "a command has no message to update");
+  assert.throws(options({ type: 5 }, { type: 5, required: true }), /required ones first/); assert.doesNotThrow(options({ type: 5, required: true }, { type: 5 }));
+  await assert.rejects(attempt([{}], edit("src/manifest.ts", "{ id: \"choose\", kind: \"dropdown\" }", "{ id: \"other\", kind: \"dropdown\" }")), rejects(/Discord action handlers do not match/));
+  await assert.rejects(attempt([{}], edit("src/manifest.ts", "kind: \"dropdown\"", "kind: \"modal\"")), rejects(/Invalid or duplicate Discord action/));
+  // Inspection reads the manifest as JSON, which drops an undefined field; the Worker's registry must accept it too.
+  assert.doesNotThrow(() => createModuleRegistry([{ ...attendanceModule, discordActions: [{ id: "close", kind: "button", other: undefined }] } as never]));
+  await assert.rejects(attempt([{}], edit("src/manifest.ts", "kind: \"button\"", "kind: \"button\", slow: \"later\"")), rejects(/Invalid or duplicate Discord action/));
+  await assert.rejects(attempt([{}], edit("src/manifest.ts", "id: \"close\", kind", "id: \"close-the-example-item-now\", kind")), rejects(/Invalid or duplicate Discord action/));
   await assert.rejects(attempt([{ id: "attendance" }]), rejects(/first-party module/));
   // A plugin with a dashboard entry needs a Core that has the dashboard module contract.
   const bare = outputRoot(t, false);

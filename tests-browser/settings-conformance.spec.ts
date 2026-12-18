@@ -1292,6 +1292,128 @@ for (const view of [{ width: 1280, height: 900, theme: "light" }, { width: 390, 
   await page.screenshot({ path: test.info().outputPath(`access-${view.width}-${view.theme}.png`), fullPage: true });
 });
 
+test("Admin resets another account's password from Access", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const writes = await useAccessAccounts(page); let fail = false;
+  await page.route("**/admin/users/operator-b", (route) => fail ? route.fulfill({ status: 503, json: { error: "Try again shortly." } }) : route.fallback());
+  await page.goto("/settings/access");
+  const card = page.locator(".user-section");
+  // A Google-only account has no password to set, and an inactive account cannot sign in.
+  await card.getByRole("button", { name: "Edit test.admin.z@example.test access" }).click();
+  await expect(card.locator(".access-edit-panel")).toBeVisible(); await expect(card.locator(".access-password-section")).toHaveCount(0);
+  await card.getByText("Inactive accounts (1)", { exact: true }).click();
+  await card.getByRole("button", { name: "Edit test.operator.c access" }).click();
+  await expect(card.locator(".access-edit-panel")).toBeVisible(); await expect(card.locator(".access-password-section")).toHaveCount(0);
+
+  await card.getByRole("button", { name: "Edit Test Student B access" }).click();
+  const panel = card.getByRole("form", { name: "Edit Test Student B" });
+  const reset = panel.getByRole("button", { name: "Reset password for Test Student B", exact: true });
+  await reset.click();
+  const password = panel.getByLabel("New password", { exact: true }); const confirmation = panel.getByLabel("Confirm new password", { exact: true });
+  await expect(password).toBeFocused(); await expect(panel.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await panel.getByRole("button", { name: "Cancel reset", exact: true }).click(); await expect(reset).toBeFocused(); await reset.click();
+  await password.fill("too short"); await password.press("Enter");
+  await expect(panel.getByRole("alert")).toHaveText("Enter a password of at least 12 characters."); await expect(password).toBeFocused();
+  await password.fill("synthetic horse battery"); await confirmation.fill("synthetic horse"); await confirmation.press("Enter");
+  await expect(panel.getByRole("alert")).toHaveText("Passwords do not match."); await expect(confirmation).toBeFocused(); expect(writes).toEqual([]);
+  await confirmation.fill("synthetic horse battery"); fail = true;
+  await panel.getByRole("button", { name: "Set new password", exact: true }).click();
+  await expect(panel.getByRole("alert")).toHaveText("Try again shortly."); await expect(password).toHaveValue("synthetic horse battery");
+  await expectResponsiveFit(page, responsiveFit);
+  await page.screenshot({ path: test.info().outputPath("access-password-reset-390.png"), fullPage: true });
+  fail = false; await panel.getByRole("button", { name: "Set new password", exact: true }).click();
+  const done = panel.getByRole("status").filter({ hasText: "Password changed. Test Student B was signed out everywhere." });
+  await expect(done).toBeVisible(); await expect(done).toBeFocused(); await expect(password).toHaveCount(0);
+  // Only a salt and the derived key leave the browser.
+  expect(writes).toEqual([{ url: expect.stringContaining("/admin/users/operator-b"), method: "PATCH", body: { localPasswordKey: { salt: expect.any(String), key: expect.any(String) } } }]);
+  expect(JSON.stringify(writes)).not.toContain("synthetic horse battery");
+  await expect(panel.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+});
+
+test("Admin who changes their own password is returned to sign-in", async ({ page }) => {
+  const writes = await useAccessAccounts(page); await mockSession(page, "admin", { id: "admin-a", debugMode: false });
+  let loggedOut = 0; await page.route("**/auth/logout", (route) => { loggedOut += 1; return route.fulfill({ json: { ok: true } }); });
+  await page.goto("/settings/access");
+  await page.getByRole("button", { name: "Edit Test Student A access" }).click();
+  await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await expect(page.getByText("You will be signed out everywhere, including here.")).toBeVisible();
+  await page.getByLabel("New password", { exact: true }).fill("synthetic horse battery"); await page.getByLabel("Confirm new password", { exact: true }).fill("synthetic horse battery");
+  await page.getByRole("button", { name: "Set password and sign out", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Password changed. Sign in" })).toBeVisible();
+  // The password change already ended the session, so a logout that could arrive after the next sign-in is not sent.
+  expect(writes).toHaveLength(1); expect(loggedOut).toBe(0);
+});
+
+test("a password reset that fails after its panel was left reports what is known, and a retry clears it", async ({ page }) => {
+  await useAccessAccounts(page); let release!: () => void; const held = new Promise<void>((resolve) => { release = resolve; }); let drop = true;
+  await page.route("**/admin/users/operator-b", async (route) => { if (!drop) return route.fallback(); await held; return route.abort("connectionreset"); });
+  await page.goto("/settings/access");
+  const card = page.locator(".user-section"); const panel = card.getByRole("form", { name: "Edit Test Student B" });
+  const submit = async () => {
+    await card.getByRole("button", { name: "Edit Test Student B access" }).click();
+    await panel.getByRole("button", { name: "Reset password for Test Student B", exact: true }).click();
+    await panel.getByLabel("New password", { exact: true }).fill("synthetic horse battery"); await panel.getByLabel("Confirm new password", { exact: true }).fill("synthetic horse battery");
+    await panel.getByRole("button", { name: "Set new password", exact: true }).click();
+  };
+  const sent = page.waitForRequest("**/admin/users/operator-b"); await submit(); await sent;
+  await card.getByRole("button", { name: "Edit Test Student A access" }).click(); release();
+  const lost = card.getByText("Test Student B: The connection was lost, so the password may or may not have changed. Set it again to be sure.", { exact: true });
+  await expect(lost).toBeVisible(); await expect(card.getByLabel("New password", { exact: true })).toHaveCount(0);
+  drop = false; await submit();
+  await expect(panel.getByRole("status").filter({ hasText: "Password changed." })).toBeVisible(); await expect(lost).toHaveCount(0);
+});
+
+test("a save that finishes after another account was opened leaves that account's panel alone", async ({ page }) => {
+  const writes = await useAccessAccounts(page); let release!: () => void; let held = new Promise<void>((resolve) => { release = resolve; }); let fail = false;
+  await page.route("**/admin/users/operator-b", async (route) => { await held; return fail ? route.fulfill({ status: 409, json: { error: "That roster member already has access." } }) : route.fallback(); });
+  await page.goto("/settings/access");
+  const card = page.locator(".user-section"); const other = card.getByRole("form", { name: "Edit Test Student A" });
+  const saveThenLeave = async () => {
+    await card.getByRole("button", { name: "Edit Test Student B access" }).click();
+    const panel = card.getByRole("form", { name: "Edit Test Student B" }); await panel.getByRole("combobox", { name: /role/i }).selectOption("admin");
+    const sent = page.waitForRequest("**/admin/users/operator-b"); await panel.getByRole("button", { name: "Save", exact: true }).click(); await sent;
+    await card.getByRole("button", { name: "Edit Test Student A access" }).click(); release();
+  };
+  await saveThenLeave();
+  await expect(other.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+  await expect(other.getByRole("textbox", { name: /^Google email/ })).toHaveValue("test.student.a@example.test");
+  await expect(card.getByText("Changes to Test Student B were saved.", { exact: true })).toBeVisible();
+  await expect(other.getByText("Saved", { exact: true })).toHaveCount(0);
+  await other.getByRole("button", { name: "Save", exact: true }).click(); await expect(other.getByText("No changes to save.", { exact: true })).toBeVisible();
+  expect(writes.map((write) => write.body)).toEqual([{ role: "admin" }]);
+  held = new Promise<void>((resolve) => { release = resolve; }); fail = true; await saveThenLeave();
+  await expect(card.getByText("Test Student B: That roster member already has access.", { exact: true })).toBeVisible();
+  await expect(other.getByRole("alert")).toHaveCount(0);
+});
+
+test("a deactivation that finishes after another account was opened leaves that account's panel open", async ({ page }) => {
+  await useAccessAccounts(page); let release!: () => void; let held = new Promise<void>((resolve) => { release = resolve; }); let fail = false;
+  await page.route("**/admin/users/operator-b", async (route) => { await held; return fail ? route.fulfill({ status: 503, json: { error: "Try again shortly." } }) : route.fallback(); });
+  await page.goto("/settings/access");
+  const card = page.locator(".user-section"); const other = card.getByRole("form", { name: "Edit Test Student A" });
+  const deactivateThenLeave = async () => {
+    await card.getByRole("button", { name: "Edit Test Student B access" }).click();
+    const panel = card.getByRole("form", { name: "Edit Test Student B" }); await panel.getByRole("button", { name: "Deactivate account", exact: true }).click();
+    const sent = page.waitForRequest("**/admin/users/operator-b"); await panel.getByRole("button", { name: "Confirm deactivate", exact: true }).click(); await sent;
+    await card.getByRole("button", { name: "Edit Test Student A access" }).click(); release();
+  };
+  await deactivateThenLeave();
+  await expect(card.getByText(/^Test Student B.* was deactivated and signed out\.$/)).toBeVisible();
+  await expect(other).toBeVisible(); await expect(other.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+  held = new Promise<void>((resolve) => { release = resolve; }); fail = true; await deactivateThenLeave();
+  await expect(card.getByText("Test Student B: Try again shortly.", { exact: true })).toBeVisible();
+  await expect(other).toBeVisible(); await expect(other.getByRole("alert")).toHaveCount(0);
+});
+
+test("password copy fits an installation where Google is the only sign-in method", async ({ page }) => {
+  await useAccessAccounts(page); await mockSession(page, "admin", { id: "admin-a", debugMode: false });
+  await mockSetupStatus(page, { settings, installation: { authMode: "google" } });
+  await page.goto("/settings/access");
+  await page.getByRole("button", { name: "Edit Test Student A access" }).click(); await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await expect(page.getByText("Password sign-in is off, so sign in again with Google.")).toBeVisible();
+});
+
 test("module assignments are read only for active Operators; other accounts get a plain explanation", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await useSettingsContext(page);

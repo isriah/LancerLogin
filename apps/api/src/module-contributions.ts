@@ -3,7 +3,8 @@ import { externalModuleManifests } from "../../../packages/shared/src/generated/
 import type { D1Database, D1Statement } from "./d1-usage.ts";
 import type { ModuleCredentials } from "./integration-crypto.ts";
 import type { CleanupStep } from "./module-cleanup.ts";
-import type { DiscordModuleInteractionHandler } from "./module-discord.ts";
+import type { DiscordModuleActionHandler, DiscordModuleAutocompleteHandler, DiscordModuleInteractionHandler } from "./module-discord.ts";
+import type { DiscordMessageBody, DiscordMessageContent } from "./module-discord-message.ts";
 import type { FirstDataService } from "./first-data.ts";
 import type { NotionService } from "./module-notion.ts";
 import type { NotionJson } from "./notion-client.ts";
@@ -34,6 +35,12 @@ export type CoreModuleServices = {
     providerStatus(error: unknown): number | undefined;
     /** Milliseconds Discord asked to wait after a rate limit, or undefined for any other error (SDK 1.3.0). */
     retryAfterMs(error: unknown): number | undefined;
+    /**
+     * The body for a message the module posts or edits through `client().request` (SDK 1.17.0), with buttons and dropdowns
+     * that run its `discordActions`. Throws for a message Discord would refuse. It pings nobody; replace
+     * `allowed_mentions` to ping.
+     */
+    message(message: DiscordMessageContent): DiscordMessageBody;
   };
   /** One message at a time through the installation's verified Resend connection. Core keeps the API key and From address. */
   readonly email: {
@@ -226,6 +233,10 @@ export type ApiModuleContribution<Environment> = {
   readonly reportFilters?: Readonly<Record<string, ModuleReportFilterHandler>>;
   readonly rosterReferences?: ModuleRosterReferences;
   readonly discord?: Readonly<Record<string, DiscordModuleInteractionHandler>>;
+  /** Suggestion handlers (SDK 1.16.0), one for each declared command that has an option with `autocomplete`. */
+  readonly discordAutocomplete?: Readonly<Record<string, DiscordModuleAutocompleteHandler>>;
+  /** Handlers for buttons, dropdowns and forms (SDK 1.17.0), one for each action the manifest declares in `discordActions`. */
+  readonly discordActions?: Readonly<Record<string, DiscordModuleActionHandler>>;
   /** Handlers for every operation of every interface the manifest declares in `interfaces`, keyed by interface ID then operation ID. */
   readonly interfaces?: Readonly<Record<string, Readonly<Record<string, ModuleInterfaceHandler>>>>;
   readonly cleanup: {
@@ -292,6 +303,8 @@ export function createApiModuleSet<Environment>(registry: Registry, contribution
     const references = contribution.rosterReferences;
     if (references && (typeof references.label !== "string" || !references.label.trim() || references.label.length > 40 || !Array.isArray(references.columns) || !references.columns.length || references.columns.some((item) => !module.persistence.tables.includes(item.table) || !safeName.test(item.column)))) throw new Error(`Module ${module.id} roster references must name its own tables`);
     if (!sameKeys(Object.keys(contribution.discord ?? {}), module.discordCommands.map((command) => command.name))) throw new Error(`Module ${module.id} Discord handlers do not match declared commands`);
+    if (!sameKeys(Object.keys(contribution.discordAutocomplete ?? {}), module.discordCommands.filter((command) => command.options?.some((option) => option.type === 3 && option.autocomplete)).map((command) => command.name)) || Object.values(contribution.discordAutocomplete ?? {}).some((handler) => typeof handler !== "function")) throw new Error(`Module ${module.id} Discord autocomplete handlers do not match the commands with autocomplete options`);
+    if (!sameKeys(Object.keys(contribution.discordActions ?? {}), (module.discordActions ?? []).map((action) => action.id)) || Object.values(contribution.discordActions ?? {}).some((handler) => typeof handler !== "function")) throw new Error(`Module ${module.id} Discord action handlers do not match declared actions`);
     const interfaces = contribution.interfaces ?? {};
     if (!sameKeys(Object.keys(interfaces), (module.interfaces ?? []).map((definition) => definition.id)) || (module.interfaces ?? []).some((definition) => {
       const handlers = interfaces[definition.id];

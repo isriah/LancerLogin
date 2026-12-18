@@ -11,6 +11,12 @@ export async function activeRosterIdentity(db: D1Database, installationId: strin
   return db.prepare("SELECT id,external_id AS externalId,first_name AS firstName,last_name AS lastName,email FROM members WHERE installation_id=? AND id=? AND active=1").bind(installationId, memberId).first<{ id: string; externalId: string; firstName: string; lastName: string; email: string | null }>();
 }
 
+/** The active member a Discord account is linked to, or null. A Discord account is linked to one member at most. */
+export async function activeRosterIdentityForDiscord(db: D1Database, installationId: string, discordUserId: string) {
+  if (!/^\d{10,24}$/.test(discordUserId)) return null;
+  return db.prepare("SELECT id,external_id AS externalId,first_name AS firstName,last_name AS lastName FROM members WHERE installation_id=? AND discord_user_id=? AND active=1").bind(installationId, discordUserId).first<{ id: string; externalId: string; firstName: string; lastName: string }>();
+}
+
 /**
  * One roster label (SDK 1.11.0). `active` is false for a label an Admin archived: it keeps its history but is not offered.
  * `color` (SDK 1.14.0) is the linked Discord role's color as `#rrggbb`, or null when the label has no linked role or the

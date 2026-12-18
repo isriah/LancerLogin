@@ -9,7 +9,8 @@ import { outreachCatalogRoute, outreachSetupRoute } from "@lancerlogin-test/outr
 import { outreachEntryRoute } from "@lancerlogin-test/outreach/src/api/outreach-entries.ts";
 import worker, { type Env } from "../../apps/api/src/index.ts";
 import { createSessionCodec } from "../../apps/api/src/runtime-security.ts";
-import { dispatchModuleDiscordCommand } from "../../apps/api/src/module-discord.ts";
+import { dispatchModuleDiscordCommand, prepareModuleDiscordAction } from "../../apps/api/src/module-discord.ts";
+import { discordReplyBody } from "../../apps/api/src/module-discord-message.ts";
 import { outreachPublicationRoute, type OutreachPublicationProviders } from "@lancerlogin-test/outreach/src/api/outreach-publication.ts";
 import { readModuleSetup, updateModuleSetup } from "../../apps/api/src/module-platform.ts";
 import { outreachReportHandlers } from "@lancerlogin-test/outreach/src/api/outreach-reporting.ts";
@@ -144,13 +145,21 @@ test("linked Discord commands share Outreach submission and correction authority
     database.sqlite.exec("UPDATE platform_modules SET setup_complete=1 WHERE module_id='hour-tracking'; UPDATE members SET discord_user_id='323456789012345678' WHERE id='member'");
     await outreachCatalogRoute(database, "admin", request("/admin/hours/activities", "POST"), { mode: "event", serviceDate: "2026-09-28", teamId: null, title: "Discord service day", description: "", location: "Library", impactRelevant: true, archived: false });
     const now = Date.parse("2026-09-28T18:00:00Z"); const interaction = { id: "423456789012345678", type: 2, data: { name: "outreach-submit", options: [{ name: "activity", value: "Discord service day" }, { name: "start", value: "09:00" }, { name: "end", value: "10:00" }, { name: "notes", value: "Sorted supplies" }] }, member: { user: { id: "323456789012345678" } } };
-    const message = await dispatchModuleDiscordCommand(database, interaction, now);
-    assert.match(String(message), /Participation recorded: 60 minutes/); const receipt = String(message).match(/Receipt: ([0-9a-f-]+)/)?.[1]; assert.ok(receipt);
-    assert.match(String(await dispatchModuleDiscordCommand(database, interaction, now)), /already recorded/);
+    // Outreach answers with text or, from its version for module SDK 1.17.0, a card: either must be one Discord accepts.
+    const outreach = bundledModuleRegistry.get("hour-tracking")!; const run = async (value: object, at: number) => JSON.stringify(discordReplyBody(outreach, await dispatchModuleDiscordCommand(database, value, at) ?? "", false));
+    assert.match(await run(interaction, now), /Participation recorded: 60 minutes|Hours logged.*1\.00 hours/);
+    const saved = database.sqlite.prepare("SELECT id FROM hours_entries").all() as { id: string }[]; assert.equal(saved.length, 1); const receipt = saved[0]!.id;
+    assert.match(await run(interaction, now), /already (recorded|logged)/); assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS count FROM hours_entries").get()?.count, 1);
+    assert.match(await run({ ...interaction, id: "623456789012345678", data: { name: "outreach-report" } }, now), /1\.00 hours/);
+    if (outreach.discordActions?.length) {
+      // The versions with buttons: the command alone and the receipt's button both open a form Discord accepts.
+      assert.match(await run({ ...interaction, id: "723456789012345678", data: { name: "outreach-submit" } }, now), /^\{"type":9,.*"custom_id":"m1:hour-tracking:log:"/);
+      const clicked = prepareModuleDiscordAction({ id: "823456789012345678", type: 3, data: { custom_id: `m1:hour-tracking:correct:${receipt}`, component_type: 2 }, member: interaction.member });
+      assert.match(JSON.stringify(discordReplyBody(outreach, await clicked.run(database, now), true)), /^\{"type":9,.*Discord service day, Sep 28, 9:00 AM to 10:00 AM/);
+    }
     assert.equal(database.sqlite.prepare("SELECT channel FROM hours_entries WHERE id=?").get(receipt)?.channel, "discord");
     const correction = { id: "523456789012345678", type: 2, data: { name: "outreach-correction", options: [{ name: "message", value: "I stayed longer." }, { name: "receipt", value: receipt }] }, member: { user: { id: "323456789012345678" } } };
-    const correctionMessage = await dispatchModuleDiscordCommand(database, correction, now + 60_000);
-    assert.match(String(correctionMessage), /Correction request received/);
+    assert.match(await run(correction, now + 60_000), /Correction request received/);
     assert.equal(database.sqlite.prepare("SELECT channel FROM hours_correction_requests WHERE entry_id=?").get(receipt)?.channel, "discord");
   } finally { database.close(); }
 });

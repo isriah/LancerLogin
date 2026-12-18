@@ -4,6 +4,7 @@
 // an existing installation's data, and historical backups that predate its plugin section.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 // The Worker loads first, as in a composed build, so the plugin modules it imports initialize in build order.
@@ -56,18 +57,24 @@ test("the plugin keeps the identity, lifecycle and cleanup it had as a first-par
   assert.equal(manifest.setup.version, 1);
   assert.deepEqual(manifest.setup.steps.map((step) => step.id), ["rules", "catalog"]);
   assert.deepEqual(manifest.capabilities, [{ id: "hours.manage", label: "Manage Outreach Participation", operator: true }]);
-  assert.deepEqual(manifest.persistence.tables, extracted.catalogDefinition.tables);
-  assert.deepEqual(manifest.deletedData, extracted.catalogDefinition.deletedData);
-  // Interrupted deletions resume at a persisted cursor, so the steps must be identical and in the same order.
-  assert.deepEqual(JSON.parse(JSON.stringify(api.cleanup.steps)), extracted.catalogDefinition.cleanup);
+  // The plugin may add tables of its own, but never drops or reorders what an installation already has.
+  const historical = extracted.catalogDefinition; const added = manifest.persistence.tables.slice(historical.tables.length);
+  assert.deepEqual(manifest.persistence.tables.slice(0, historical.tables.length), historical.tables);
+  for (const text of historical.deletedData) assert.ok(manifest.deletedData.includes(text), text);
+  // Interrupted deletions resume at a persisted cursor, so the historical steps stay identical and in the same order, and
+  // each added table has a step of its own after them.
+  const steps = JSON.parse(JSON.stringify(api.cleanup.steps)) as typeof historical.cleanup;
+  assert.deepEqual(steps.slice(0, historical.cleanup.length), historical.cleanup);
+  assert.deepEqual(steps.slice(historical.cleanup.length).map((step) => "table" in step ? step.table : step.kind).sort(), [...added].sort());
   assert.deepEqual(manifest.persistence.transientAuthority, extracted.transientAuthority);
   assert.deepEqual(Object.keys(api.backup!.tables), [...manifest.backup.tables]);
   // The plugin restores parent tables first in its own order; Core's historical section listed the same tables in its order.
-  assert.deepEqual(Object.keys(api.backup!.tables).sort(), extracted.tables.map((table) => table.name).sort());
+  assert.deepEqual(Object.keys(api.backup!.tables).filter((table) => !added.includes(table)).sort(), extracted.tables.map((table) => table.name).sort());
   // Plugin sections start at module backup version 3 and follow the composed plugin's manifest from there; version 2 is
   // only ever Core's historical section.
   assert.equal(api.backup!.version, manifest.backup.version); assert.ok(api.backup!.version >= 3); assert.equal(extracted.backupVersion, 2);
-  assert.deepEqual(api.rosterReferences, extracted.rosterReferences);
+  assert.equal(api.rosterReferences?.label, extracted.rosterReferences?.label);
+  assert.deepEqual(api.rosterReferences?.columns.filter((column) => !added.includes(column.table)), extracted.rosterReferences?.columns);
   assert.deepEqual(api.privateResponseRoutes, ["/public/hours"]);
   assert.equal(installedApiModule("hour-tracking"), api);
 });
@@ -103,7 +110,12 @@ test("raw Outreach dashboard controls remain in the reviewed UI inventory", asyn
   // that mirrors Core's meeting import (close, Choose File, Download template, Cancel, Preview activities, Back and the
   // import button; a hidden file input; the Skip all / Update all radios; one Skip/Update select per matching row; the
   // paste textarea). Every new button uses ui-button, the textarea ui-control and the row select ui-native-select.
+  // Reviewed for Discord check-in (Outreach #26): the setting has two checkbox-field switches, a ui-native-select channel
+  // and a Save button; the Open check-ins list has Enter end time and Discard, and their dialog close, Cancel and confirm.
+  // Every button uses ui-button. Absent from Outreach versions without check-in.
+  const checkIn: Record<string, Counts> = existsSync(join(root, "src/dashboard/outreach-check-in.tsx")) ? { "outreach-check-in.tsx": { button: 6, input: 2, select: 1 } } : {};
   const reviewed: Record<string, Counts> = {
+    ...checkIn,
     "outreach-activity-import-dialog.tsx": { button: 7, input: 2, select: 1, textarea: 1 },
     "outreach-activity-publication.tsx": { button: 7, input: 2, select: 1 },
     "outreach-clock.tsx": { button: 9, select: 1 },

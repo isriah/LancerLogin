@@ -6,7 +6,7 @@ import { pairedViews } from "./paired-views";
 import { calendarDay, expectCalendarDaySelected, selectCalendarDay } from "./meeting-calendar-fixture";
 
 test.use({ timezoneId: "America/New_York" });
-async function calendarPresentation(page: Page, day: Locator, title: string, detail: string, width: number, opensOnDesktop = false) {
+async function calendarPresentation(page: Page, day: Locator, title: string, detail: string, width: number, opensOnDesktop?: RegExp) {
   const summary = day.locator(".calendar-day-summaries"), dot = day.locator(".calendar-day-indicator");
   await expect(summary).toContainText(title); await expect(summary).toContainText(detail);
   await expect(day).toHaveAccessibleDescription(new RegExp(title));
@@ -17,8 +17,8 @@ async function calendarPresentation(page: Page, day: Locator, title: string, det
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
   await day.focus(); await page.keyboard.press("Enter");
-  // A desktop day with exactly one meeting opens it directly instead of selecting the day.
-  if (opensOnDesktop && width > 900) { await expect(page).toHaveURL(/\/meetings\/active-meeting$/); await page.goBack(); }
+  // A desktop day with exactly one meeting or activity opens it directly instead of selecting the day.
+  if (opensOnDesktop && width > 900) { await expect(page).toHaveURL(opensOnDesktop); await page.goBack(); }
   await expectCalendarDaySelected(day);
 }
 
@@ -84,7 +84,7 @@ for (const { theme, width } of pairedViews) test(`Dashboard selected day survive
   await meetingRoutes(page, { ...overnight, startsAt: "2026-09-09T17:00:00Z", endsAt: "2026-09-09T18:00:00Z" });
   await page.goto("/dashboard"); await page.getByRole("button", { name: "Previous month of meetings", exact: true }).click();
   const selected = calendarDay(page, "September 9, 2026", 1); await selectCalendarDay(page, selected, "2026-09-09");
-  await setDashboardTheme(page, theme); await calendarPresentation(page, selected, overnight.title, "1:00 PM - 2:00 PM", width, true);
+  await setDashboardTheme(page, theme); await calendarPresentation(page, selected, overnight.title, "1:00 PM - 2:00 PM", width, /\/meetings\/active-meeting$/);
   if (theme === "light") await page.screenshot({ path: test.info().outputPath("meeting-calendar.png"), fullPage: true });
   await page.getByRole("radio", { name: "Table", exact: true }).check(); await page.getByRole("radio", { name: "Calendar", exact: true }).check();
   await expectCalendarDaySelected(selected);
@@ -108,15 +108,15 @@ for (const { theme, width } of pairedViews) test(`Outreach retains selected day 
     return route.fulfill({ json: { items: [], nextCursor: null } });
   });
   await page.goto("/hours"); await page.getByRole("button", { name: "Previous month of activities", exact: true }).click();
-  const selected = page.getByRole("button", { name: "September 9, 2026, 1 activity", exact: true }); await selected.click();
-  await setDashboardTheme(page, theme); await calendarPresentation(page, selected, activity.title, "All day", width);
+  const selected = calendarDay(page, "September 9, 2026", 1, "activity"); await selectCalendarDay(page, selected, "2026-09-09", "lancerlogin-outreach-calendar");
+  await setDashboardTheme(page, theme); await calendarPresentation(page, selected, activity.title, "All day", width, /\/hours\/activities\/synthetic-all-day$/);
   if (theme === "light") await page.screenshot({ path: test.info().outputPath("outreach-calendar.png"), fullPage: true });
   await expect(page.locator(".calendar-selected-record")).toContainText("All day");
   await page.getByRole("button", { name: `Open activity ${activity.title}`, exact: true }).click(); await expect(page.locator(".outreach-activity-summary")).toContainText("All day");
-  await page.getByRole("link", { name: "← Outreach", exact: true }).click(); await expect(selected).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("link", { name: "← Outreach", exact: true }).click(); await expectCalendarDaySelected(selected);
   await page.getByRole("radio", { name: "Table", exact: true }).check();
   const row = page.getByRole("row").filter({ hasText: activity.title }); await expect(row).toContainText("All day"); await expect(row).not.toContainText("Not scheduled");
   if (width === 390) await expect(row.locator(".meeting-mobile-details")).toContainText("ScheduleAll day");
-  await page.getByRole("radio", { name: "Calendar", exact: true }).check(); await expect(selected).toHaveAttribute("aria-pressed", "true");
-  await page.reload(); await expect(selected).toHaveAttribute("aria-pressed", "true"); await expect(page.locator(".compact-month-navigation > strong")).toHaveText("September 2026");
+  await page.getByRole("radio", { name: "Calendar", exact: true }).check(); await expectCalendarDaySelected(selected);
+  await page.reload(); await expectCalendarDaySelected(selected); await expect(page.locator(".compact-month-navigation > strong")).toHaveText("September 2026");
 });

@@ -142,9 +142,8 @@ export function AttendanceWorkspace({ meetingId, role, readIntegrations }: { mee
     window.setTimeout(() => setMemberNotices((current) => { const next = { ...current }; delete next[memberId]; return next; }), 5000);
   }
   async function correct(row: AttendanceRow, disposition: "present" | "absent" | "excused") {
-    const reason = window.prompt(disposition === "present" ? `Optional note for marking ${row.firstName} present:` : `Reason for marking ${row.firstName} ${disposition}:`);
+    const reason = window.prompt(`Optional note for marking ${row.firstName} ${disposition}:`);
     if (reason === null) return;
-    if (disposition !== "present" && !reason.trim()) { memberNotice(row.memberId, "A reason is required for this change."); return; }
     try {
       await api("/attendance/corrections", { method: "POST", body: JSON.stringify({ memberId: row.memberId, meetingId, disposition, reason }) });
       await refreshAttendance();

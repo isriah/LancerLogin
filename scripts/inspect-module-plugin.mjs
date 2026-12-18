@@ -27,7 +27,7 @@ const manifest = (await import(pathToFileURL(manifestPath).href)).default;
 const api = (await import(pathToFileURL(apiPath).href)).default;
 if (!manifest || typeof manifest !== "object") throw new Error("The manifest entry must default-export a module definition");
 if (!api || typeof api !== "object") throw new Error("The api entry must default-export an API module contribution");
-const known = new Set(["moduleId", "routes", "coreRoutes", "privateResponseRoutes", "setup", "jobs", "reports", "reportFilters", "discord", "interfaces", "rosterReferences", "cleanup", "installationSeed", "freshEnable", "backup", "kiosk"]);
+const known = new Set(["moduleId", "routes", "coreRoutes", "privateResponseRoutes", "setup", "jobs", "reports", "reportFilters", "discord", "discordAutocomplete", "discordActions", "interfaces", "rosterReferences", "cleanup", "installationSeed", "freshEnable", "backup", "kiosk"]);
 const unknown = Object.keys(api).filter((key) => !known.has(key));
 if (unknown.length) throw new Error(`API contribution has unknown fields: ${unknown.join(", ")}`);
 if (!api.setup || typeof api.setup.stepValid !== "function") throw new Error("API contribution setup.stepValid must be a function");
@@ -70,6 +70,8 @@ process.stdout.write(JSON.stringify({
     jobs: handlerNames(api.jobs, "jobs"),
     reports: handlerNames(api.reports, "reports"),
     discord: handlerNames(api.discord, "discord"),
+    discordAutocomplete: handlerNames(api.discordAutocomplete, "discordAutocomplete"),
+    discordActions: handlerNames(api.discordActions, "discordActions"),
     kiosk: kioskHooks,
     interfaces: interfaceOperations,
     cleanup: { steps: JSON.parse(JSON.stringify(api.cleanup.steps)), blocker: blocker ? { sql: blocker.sql, recordFailure: blocker.recordFailure } : undefined },

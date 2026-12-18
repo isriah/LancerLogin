@@ -326,7 +326,7 @@ test("configured Discord integrations reconcile commands without resetting legac
       assert.equal((await worker.fetch(request("/admin/integrations/discord/commands/reconcile", {}, { method: "POST", cookie: await sessionCookie("operator") }), env)).status, 403);
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const result = await worker.fetch(request("/admin/integrations/discord/commands/reconcile", {}, { method: "POST", cookie: await sessionCookie("admin") }), env);
-        assert.equal(result.status, 200); assert.deepEqual(await result.json(), { provider: "discord", reconciled: true, commands: managedDiscordCommandNames });
+        assert.equal(result.status, 200); assert.deepEqual(await result.json(), { provider: "discord", reconciled: true, commands: managedDiscordCommandNames, removed: [] });
       }
       // Each attempt lists the commands before and after; only the first attempt creates them.
       assert.equal(outbound.filter(({ input }) => input.endsWith("/commands")).length, managedDiscordCommandCount + 4);
@@ -397,7 +397,7 @@ test("opening Integrations runs the guarded Discord command reconcile only while
     const body = await first.json() as { commandStatus: string; commandsUpdatedAt?: string };
     assert.equal(body.commandStatus, "ready"); assert.ok(body.commandsUpdatedAt);
     assert.equal(outbound.filter((url) => url.endsWith("/commands")).length, managedDiscordCommandCount + 2);
-    assert.equal(pending.database.calls.filter((call) => call.sql.includes("discord.commands_auto_reconciled")).length, 1);
+    assert.equal(pending.database.calls.filter((call) => call.sql.includes("INSERT INTO audit_log") && call.sql.includes("discord.commands_auto_reconciled")).length, 1);
     // Ready commands are not reconciled again when the page is opened later.
     assert.deepEqual(await (await check(pending.env)).json(), body);
     assert.equal(outbound.filter((url) => url.endsWith("/commands")).length, managedDiscordCommandCount + 2);

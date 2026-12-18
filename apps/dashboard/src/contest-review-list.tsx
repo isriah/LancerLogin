@@ -94,8 +94,8 @@ export function ContestReviewList({ contests, admin = false, onResolved, onBulkR
 
   async function resolve(contest: Contest, resolution: "approved" | "rejected" | "reviewed") {
     if (busyRef.current) return;
+    // The review note is optional, so each decision is one click.
     const key = contestKey(contest); const reviewNote = notes[key]?.trim() ?? "";
-    if (!reviewNote) { setErrors((current) => ({ ...current, [key]: "A review reason is required before resolving this contest." })); return; }
     setErrors((current) => ({ ...current, [key]: "" })); setBusy(key); busyRef.current = true;
     try {
       await api("/discord/contests/resolve", { method: "POST", body: JSON.stringify({ meetingId: contest.meetingId, memberId: contest.memberId, createdAt: contest.createdAt, resolution, reviewNote }) });
@@ -114,7 +114,6 @@ export function ContestReviewList({ contests, admin = false, onResolved, onBulkR
     const items = [...selectedVisible];
     if (!items.length) return;
     const reviewNote = bulkReason.trim();
-    if (!reviewNote) { setBulkError(`A shared review reason is required before ${action}ing these contests.`); return; }
     busyRef.current = true; setBusy(`bulk-${action}`); setBulkNotice(""); setBulkError("");
     let accepted = 0;
     try {
@@ -152,7 +151,7 @@ export function ContestReviewList({ contests, admin = false, onResolved, onBulkR
       <label className="ui-checkbox"><input className="ui-checkbox" ref={selectAll} type="checkbox" checked={allSelected} disabled={Boolean(busy) || !visible.length} onChange={(event) => setSelected(event.target.checked ? visible.map(contestKey) : [])} />Select all {visible.length} filtered contests</label>
       {visible.length > 1 && <p className="field-help">Shift-click a checkbox to select every contest between it and the last one you clicked.</p>}
       {selectedVisible.length > 0 && <form className="contest-bulk-form ui-form" onSubmit={(event) => { event.preventDefault(); void resolveSelected("approved"); }}>
-        <label>Shared review reason<textarea className="ui-control" value={bulkReason} maxLength={500} disabled={Boolean(busy)} aria-invalid={Boolean(bulkError)} aria-describedby={bulkError ? "contest-bulk-error" : undefined} onChange={(event) => { setBulkReason(event.target.value); setBulkError(""); }} /></label>
+        <label>Shared review note (optional)<textarea className="ui-control" value={bulkReason} maxLength={500} disabled={Boolean(busy)} aria-invalid={Boolean(bulkError)} aria-describedby={bulkError ? "contest-bulk-error" : undefined} onChange={(event) => { setBulkReason(event.target.value); setBulkError(""); }} /></label>
         <div className="ui-action-row"><button className="ui-button ui-button--primary" type="submit" disabled={Boolean(busy)}>{busy === "bulk-accept" ? "Accepting..." : `Accept ${selectedVisible.length} selected contest${selectedVisible.length === 1 ? "" : "s"}`}</button><button className="ui-button ui-button--danger" type="button" disabled={Boolean(busy)} onClick={() => void resolveSelected("rejected")}>{busy === "bulk-reject" ? "Rejecting..." : `Reject ${selectedVisible.length} selected contest${selectedVisible.length === 1 ? "" : "s"}`}</button><button className="ui-button" type="button" disabled={Boolean(busy)} onClick={() => setSelected([])}>Clear selection</button></div>
       </form>}
       {bulkError && <p className="ui-status" data-tone="error" id="contest-bulk-error" role="alert">{bulkError}</p>}
@@ -168,7 +167,7 @@ export function ContestReviewList({ contests, admin = false, onResolved, onBulkR
           <dl className="contest-context"><div><dt>Submitted contests</dt><dd>{contest.lifetimeContestCount}</dd></div><div><dt>Meeting scans</dt><dd>{rawScanLabel(contest.rawScanStatus)}</dd></div></dl>
         </div>
         {Boolean(contest.priorReviews?.length) && <details><summary>Previous reviews ({contest.priorReviews!.length})</summary><ol>{contest.priorReviews!.map((review, index) => <li key={index}>{review.status} on {new Date(review.resolvedAt ?? review.createdAt).toLocaleString()}: {review.reviewNote || "No review note"}</li>)}</ol></details>}
-        <label htmlFor={`contest-review-reason-${key}`}>Review reason<textarea id={`contest-review-reason-${key}`} value={notes[key] ?? ""} maxLength={500} required disabled={itemBusy} aria-invalid={Boolean(error)} aria-describedby={error ? `contest-review-error-${key}` : undefined} onChange={(event) => { const value = event.target.value; setNotes((current) => ({ ...current, [key]: value })); setErrors((current) => ({ ...current, [key]: "" })); }} /></label>
+        <label htmlFor={`contest-review-reason-${key}`}>Review note (optional)<textarea id={`contest-review-reason-${key}`} value={notes[key] ?? ""} maxLength={500} disabled={itemBusy} aria-invalid={Boolean(error)} aria-describedby={error ? `contest-review-error-${key}` : undefined} onChange={(event) => { const value = event.target.value; setNotes((current) => ({ ...current, [key]: value })); setErrors((current) => ({ ...current, [key]: "" })); }} /></label>
         {error && <p id={`contest-review-error-${key}`} className="inline-messages error" role="alert">{error}</p>}
         <div className="contest-actions"><button className="ui-button" type="button" disabled={itemBusy} onClick={() => void resolve(contest, "reviewed")}>Keep attendance</button><button className="ui-button" type="button" disabled={itemBusy} onClick={() => void resolve(contest, "rejected")}>Reject contest</button><button className="ui-button ui-button--primary" type="button" disabled={itemBusy} onClick={() => void resolve(contest, "approved")}>Approve and mark present</button></div>
       </article>;

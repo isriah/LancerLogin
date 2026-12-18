@@ -680,7 +680,7 @@ test("integration setup distinguishes saved credentials from verified connection
   assert.match(source, /During verification, LancerLogin creates or updates only the guild-scoped/);
   assert.match(source, /<code>\/attendance-report<\/code>/);
   assert.match(source, /<code>\/code<\/code>, and <code>\/label<\/code> commands, plus the commands each installed plugin declares/);
-  assert.match(source, /Outreach adds <code>\/outreach-submit<\/code>, <code>\/outreach-correction<\/code> and <code>\/outreach-report<\/code>/);
+  assert.match(source, /Outreach adds <code>\/outreach-submit<\/code>, <code>\/outreach-correction<\/code>, <code>\/outreach-report<\/code> and <code>\/outreach-checkin<\/code>/);
   assert.match(source, /Outreach commands remain unavailable until the Outreach module is enabled and ready/);
   assert.match(source, /server's Core and Outreach commands/);
   assert.match(source, /Verify with Google/);

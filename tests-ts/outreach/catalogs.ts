@@ -159,7 +159,18 @@ test("linked Discord commands share Outreach submission and correction authority
     }
     assert.equal(database.sqlite.prepare("SELECT channel FROM hours_entries WHERE id=?").get(receipt)?.channel, "discord");
     const correction = { id: "523456789012345678", type: 2, data: { name: "outreach-correction", options: [{ name: "message", value: "I stayed longer." }, { name: "receipt", value: receipt }] }, member: { user: { id: "323456789012345678" } } };
-    assert.match(await run(correction, now + 60_000), /Correction request received/);
+    if (outreach.discordCommands.find((command) => command.name === "outreach-correction")?.options?.length) {
+      assert.match(await run(correction, now + 60_000), /Correction request received/);
+    } else {
+      // From the version whose requests carry the change itself, the command takes no options: it lists the member's own
+      // entries, and sending the chosen entry's form records the request.
+      assert.match(await run({ ...correction, data: { name: "outreach-correction" } }, now + 60_000), new RegExp(`"custom_id":"m1:hour-tracking:correct-entry:".*"value":"${receipt}"`));
+      const sent = prepareModuleDiscordAction({ id: "923456789012345678", type: 5, data: { custom_id: `m1:hour-tracking:send-correction:${receipt}`, components: [
+        { type: 18, component: { type: 3, custom_id: "change", values: ["change"] } },
+        { type: 18, component: { type: 4, custom_id: "start", value: "9:00 AM" } }, { type: 18, component: { type: 4, custom_id: "end", value: "10:30 AM" } },
+      ] }, member: interaction.member });
+      assert.match(JSON.stringify(discordReplyBody(outreach, await sent.run(database, now + 60_000), true)), /Correction requested/);
+    }
     assert.equal(database.sqlite.prepare("SELECT channel FROM hours_correction_requests WHERE entry_id=?").get(receipt)?.channel, "discord");
   } finally { database.close(); }
 });

@@ -82,7 +82,7 @@ test("Staff selects the affected submission for an event-only correction", async
   const writes: Record<string, unknown>[] = []; const state = { corrections: [{ id: "correction-1", activityId: activity.id, channel: "public", memberName: "Avery Synthetic", externalId: "SYN-001", entryId: null, entryRevision: null, entryStatus: null, entryMemberId: null, entryActivityId: null, startLocal: null, endLocal: null, status: "open", revision: 0, activityTitle: activity.title, message: "The second submission ended at 10:30.", createdAt: "2026-10-10T12:00:00Z" }], candidateWrites: writes }; await fixture(page, state); await page.goto("/hours");
   await page.getByRole("button", { name: /Corrections 1/ }).click(); await page.getByRole("button", { name: "Review in activity" }).click();
   await page.getByLabel("Participation entry to correct").selectOption("entry-2"); await expect(page.getByLabel("Decision")).toHaveValue("corrected"); await expect(page.getByRole("combobox", { name: "Member", exact: true })).toBeDisabled();
-  await page.getByLabel("Staff review note").fill("Verified the second submission with the activity lead."); await page.getByRole("button", { name: "Resolve correction" }).click();
+  await page.getByLabel("Staff note (optional)").fill("Verified the second submission with the activity lead."); await page.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByText("Correction applied as one immutable entry revision.")).toBeVisible(); expect(writes[0]).toMatchObject({ entryId: "entry-2", entryRevision: 2, memberId: "member-1", activityId: activity.id, action: "corrected" });
 });
 

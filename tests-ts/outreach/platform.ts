@@ -114,6 +114,11 @@ test("raw Outreach dashboard controls remain in the reviewed UI inventory", asyn
   // and a Save button; the Open check-ins list has Enter end time and Discard, and their dialog close, Cancel and confirm.
   // Every button uses ui-button. Absent from Outreach versions without check-in.
   const checkIn: Record<string, Counts> = existsSync(join(root, "src/dashboard/outreach-check-in.tsx")) ? { "outreach-check-in.tsx": { button: 6, input: 2, select: 1 } } : {};
+  // Reviewed for corrections that carry the change (Outreach #27): each item in the Corrections list has Approve, Reject
+  // and a third button that opens the activity, with an optional Staff note field; the review panel inside an activity has
+  // Approve and Reject. The public correction form chooses what to change with a ui-native-select and takes two time
+  // fields or a new total in ui-control inputs. Every button uses ui-button. Absent from Outreach versions without them.
+  const proposals = existsSync(join(root, "migrations/0004_correction_proposals.sql"));
   const reviewed: Record<string, Counts> = {
     ...checkIn,
     "outreach-activity-import-dialog.tsx": { button: 7, input: 2, select: 1, textarea: 1 },
@@ -122,8 +127,8 @@ test("raw Outreach dashboard controls remain in the reviewed UI inventory", asyn
     "outreach-setup-workspace.tsx": { button: 2, input: 3, select: 1 },
     "outreach-entry-edit.tsx": { button: 3, input: 1, select: 2, textarea: 2 },
     "outreach-settings.tsx": { button: 14, input: 4, select: 3 },
-    "outreach-workspace.tsx": { button: 25, input: 13, select: 10, textarea: 6, summary: 3 },
-    "public-outreach-form.tsx": { button: 10, input: 8, select: 4, textarea: 2 },
+    "outreach-workspace.tsx": proposals ? { button: 28, input: 14, select: 10, textarea: 6, summary: 3 } : { button: 25, input: 13, select: 10, textarea: 6, summary: 3 },
+    "public-outreach-form.tsx": proposals ? { button: 10, input: 11, select: 5, textarea: 2 } : { button: 10, input: 8, select: 4, textarea: 2 },
     "outreach-public-settings.tsx": { button: 1, select: 1 },
   };
   const actual: Record<string, Counts> = {};

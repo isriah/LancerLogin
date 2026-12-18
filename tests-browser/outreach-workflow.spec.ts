@@ -448,10 +448,10 @@ test("Staff handles activity-scoped reporting, corrections, and Event publicatio
   await expect(page.getByLabel("Window length in hours")).toHaveCount(0); await expect(page.getByRole("button", { name: "Revoke reporting window" })).toHaveCount(0);
 
   await expect(page.getByText("I stayed until 10:30.")).toBeVisible();
-  const staffReviewNote = page.getByLabel("Staff review note");
+  const staffReviewNote = page.getByLabel("Staff note (optional)");
   await expectSurfaceControl(page, staffReviewNote);
   await staffReviewNote.fill("Verified against the event lead's sign-out sheet.");
-  const resolveCorrection = page.getByRole("button", { name: "Resolve correction" });
+  const resolveCorrection = page.getByRole("button", { name: "Approve", exact: true });
   await expectPrimaryControl(page, resolveCorrection);
   await resolveCorrection.click();
   await expect(page.getByText("Correction applied as one immutable entry revision.")).toBeVisible();
@@ -556,8 +556,9 @@ test("Member records participation publicly and can retry the exact uncertain su
   await expect(page.getByRole("heading", { level: 1, name: "Request an Outreach correction" })).toBeVisible();
   await expect(page.getByLabel("Outreach activity")).toHaveValue("activity-1");
   await expect(page.getByLabel("Participation receipt reference")).toHaveCount(0);
-  const correctionMessage = page.getByLabel("What should Staff review?");
+  const correctionMessage = page.getByLabel("Note for Staff (optional)");
   expect((await controlAppearance(correctionMessage)).background).toBe(lightSurface);
+  await page.getByLabel("Start time", { exact: true }).fill("09:00"); await page.getByLabel("End time", { exact: true }).fill("10:30");
   await correctionMessage.fill("I stayed until 10:30.");
   await page.getByRole("button", { name: "Send correction request" }).click();
   await expect(page.getByRole("alert")).toContainText("retry the exact request");
@@ -565,6 +566,6 @@ test("Member records participation publicly and can retry the exact uncertain su
   await expect(page.getByRole("heading", { level: 1, name: "Correction request received" })).toBeVisible();
   expect(corrections).toHaveLength(2);
   expect(corrections[1]).toEqual(corrections[0]);
-  expect(corrections[0]?.activityId).toBe("activity-1");
+  expect(corrections[0]).toMatchObject({ activityId: "activity-1", kind: "change", startLocal: "09:00", endLocal: "10:30", note: "I stayed until 10:30." });
   expect(corrections[0]).not.toHaveProperty("receiptId");
 });

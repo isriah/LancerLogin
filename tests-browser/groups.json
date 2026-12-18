@@ -111,6 +111,11 @@
       "area": "Walkthroughs",
       "seconds": 34
     },
+    "deleted-meetings.spec.ts": {
+      "group": "core",
+      "area": "Meetings and attendance",
+      "seconds": 12
+    },
     "displaced-meeting-utilities.spec.ts": {
       "group": "core",
       "area": "Meetings and attendance",
@@ -201,11 +206,6 @@
       "area": "Meetings and attendance",
       "seconds": 47
     },
-    "deleted-meetings.spec.ts": {
-      "group": "core",
-      "area": "Meetings and attendance",
-      "seconds": 12
-    },
     "meeting-data-deletion.spec.ts": {
       "group": "core",
       "area": "Meetings and attendance",
@@ -290,6 +290,11 @@
       "group": "plugin",
       "area": "Outreach plugin",
       "seconds": 14
+    },
+    "outreach-check-in.spec.ts": {
+      "group": "plugin",
+      "area": "Outreach plugin",
+      "seconds": 12
     },
     "outreach-event-form.spec.ts": {
       "group": "plugin",

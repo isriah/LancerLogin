@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import {
-  CompositionError, checkImportSpecifier, composeModules, defaultGeneratedContent, fetchPinnedPlugin, generatedFiles, gitEnvironment, importSpecifiers, inspectPlugin,
+  CompositionError, checkImportSpecifier, composeModules, followReleasesNow, parseFollowedList, defaultGeneratedContent, fetchPinnedPlugin, generatedFiles, gitEnvironment, importSpecifiers, inspectPlugin,
   installPluginDependencies, moduleDataContent, moduleDataFile, parseModuleSelection, restoreModuleDefaults, runCommand, satisfiesCoreRange, scanPluginSources, validateModuleSet, validatePluginPackage, verifyPinnedCheckout,
   checkPeerDependencies, coreProvidedPackages, effectiveSelection, enforceSourceAllowlist, ownSetupProgressStep, parseSelectionFile, satisfiesPeerRange,
   compositionEnvironment, inspectionEnvironment, pluginTokenHosts,
@@ -738,4 +738,85 @@ test("the official default selection composes Core's pinned plugins unless an in
   assert.equal(byDefault.status, 0, byDefault.stderr); assert.match(byDefault.stdout, /Composed module example/);
   const excluded = cli("--no-official-modules", "--selection", missingSelection, "--output-root", outputRoot(t), "--work-directory", join(temporary(t, "work-cli-off"), "plugins"));
   assert.equal(excluded.status, 0, excluded.stderr); assert.match(excluded.stdout, /composing first-party modules only/);
+});
+
+test("a followed selection entry composes the release it is given and records the commit it starts from; a held entry never moves", async (t) => {
+  const repository = pluginRepository(t);
+  // A later commit of the same repository stands in for the module's newer release.
+  writeFileSync(join(repository.directory, "RELEASE.md"), "Synthetic newer release\n");
+  git(repository.directory, "add", "-A"); git(repository.directory, "commit", "--quiet", "-m", "Synthetic newer release");
+  const newer = git(repository.directory, "rev-parse", "HEAD");
+  const held = { id: "example", source: repository.source, commit: repository.commit };
+  const follows = { id: "example", source: repository.source, follow: "stable", commit: repository.commit };
+  const release = { id: "example", source: repository.source, commit: newer };
+  const lines: string[] = []; const log = (line: string) => lines.push(line);
+
+  // The selection alone: a followed entry is composed at the commit it starts from.
+  assert.deepEqual(effectiveSelection({ selection: { modules: [follows] }, official: undefined, log }), [{ ...follows, floor: repository.commit }]);
+  assert.match(lines.at(-1)!, /follows its releases: composing the commit lancerlogin\.modules\.json starts it from/);
+  // Given its release: that commit, with the entry's own commit kept as the floor.
+  assert.deepEqual(effectiveSelection({ selection: { modules: [follows] }, official: undefined, followed: [release], log }), [{ ...follows, commit: newer, floor: repository.commit }]);
+  // A held entry is never moved by a release, and neither is a followed entry by a release of another source or module.
+  assert.deepEqual(effectiveSelection({ selection: { modules: [held] }, official: undefined, followed: [release], log }), [held]);
+  assert.deepEqual(effectiveSelection({ selection: { modules: [follows] }, official: undefined, followed: [{ ...release, source: "https://github.com/other/fork.git" }], log }), [{ ...follows, floor: repository.commit }]);
+  assert.deepEqual(effectiveSelection({ selection: { modules: [follows] }, official: undefined, followed: [{ ...release, id: "other" }], log }), [{ ...follows, floor: repository.commit }]);
+  // A followed entry for an official module replaces LancerLogin's pin and follows like any other entry.
+  assert.deepEqual(effectiveSelection({ selection: { modules: [follows] }, official: { modules: [{ ...held, commit: "9".repeat(40) }] }, followed: [release], log }), [{ ...follows, commit: newer, floor: repository.commit }]);
+  // The list of releases is strict.
+  assert.deepEqual(parseFollowedList(JSON.stringify([release])), [release]);
+  for (const bad of ["{", "{}", JSON.stringify([{ ...release, commit: "main" }]), JSON.stringify([{ ...release, tag: "v1.0.0" }]), JSON.stringify([{ id: "example", commit: newer }]), JSON.stringify(Array.from({ length: 33 }, () => release))]) assert.throws(() => parseFollowedList(bad), CompositionError, bad);
+
+  // Through composition: the newer commit is checked out and the Worker's module data says where the entry started.
+  const compose = async (modules: unknown[], followedModules?: unknown[]) => {
+    const output = outputRoot(t); const selectionPath = join(temporary(t, "follow-selection"), "lancerlogin.modules.json");
+    writeFileSync(selectionPath, JSON.stringify({ format: 1, modules }));
+    await composeModules({ selectionPath, outputRoot: output, allowFileSources: true, env: { ...process.env, LANCERLOGIN_PLUGIN_TOKEN: undefined }, log: () => {}, ...(followedModules ? { followedModules } : {}) });
+    const { externalModuleSources } = await import(`${pathToFileURL(join(output, moduleDataFile)).href}?${Math.random()}`);
+    return { checkout: git(join(output, ".provision/module-plugins/example"), "rev-parse", "HEAD"), sources: externalModuleSources };
+  };
+  const moved = await compose([follows], [release]);
+  assert.equal(moved.checkout, newer);
+  assert.deepEqual(moved.sources, { example: { source: repository.source, commit: newer, selected: true, floor: repository.commit } });
+  const started = await compose([follows]);
+  assert.equal(started.checkout, repository.commit);
+  assert.deepEqual(started.sources, { example: { source: repository.source, commit: repository.commit, selected: true, floor: repository.commit } });
+  const kept = await compose([held], [release]);
+  assert.equal(kept.checkout, repository.commit);
+  assert.deepEqual(kept.sources, { example: { source: repository.source, commit: repository.commit, selected: true } }, "a held entry is recorded exactly as before");
+  // The same list from a file, as the update controller passes it.
+  const list = join(temporary(t, "followed-list"), "followed-modules.resolved.json");
+  writeFileSync(list, JSON.stringify([release]));
+  const output = outputRoot(t); const selectionPath = join(temporary(t, "follow-selection"), "lancerlogin.modules.json");
+  writeFileSync(selectionPath, JSON.stringify({ format: 1, modules: [follows] }));
+  await composeModules({ selectionPath, outputRoot: output, allowFileSources: true, env: { ...process.env, LANCERLOGIN_PLUGIN_TOKEN: undefined }, log: () => {}, followedModulesPath: list });
+  assert.equal(git(join(output, ".provision/module-plugins/example"), "rev-parse", "HEAD"), newer);
+});
+
+test("the installation workflow follows the selection's followed entries, and a failed read leaves them where they start", async (t) => {
+  const source = "https://github.com/example/lancerlogin-example.git";
+  const start = "a".repeat(40); const newer = "b".repeat(40);
+  const selectionPath = join(temporary(t, "install-selection"), "lancerlogin.modules.json");
+  writeFileSync(selectionPath, JSON.stringify({ format: 1, modules: [{ id: "example", source, follow: "stable", commit: start }, { id: "held", source: "https://github.com/example/held.git", commit: start }] }));
+  const pkg = (version: string) => ({ encoding: "base64", content: Buffer.from(JSON.stringify({ version, lancerlogin: { moduleId: "example", contract: 1, core: ">=2.0.0-beta.1 <9.0.0" } })).toString("base64") });
+  const calls: string[] = [];
+  const get = async (url: string) => {
+    calls.push(url); const { pathname, searchParams } = new URL(url);
+    assert.ok(pathname.startsWith("/repos/example/lancerlogin-example/"), "only the followed entry's repository is read");
+    if (pathname.endsWith("/releases")) return [{ tag_name: "v1.1.0", draft: false, prerelease: false, immutable: true }];
+    if (pathname.endsWith("/commits/v1.1.0")) return { sha: newer };
+    if (pathname.endsWith("/contents/package.json")) return pkg(searchParams.get("ref") === newer ? "1.1.0" : "1.0.0");
+    throw new Error(`unexpected ${pathname}`);
+  };
+  const options = { selectionPath, officialModules: false };
+  assert.deepEqual(await followReleasesNow(options, { get, log: () => {} }), { followedModules: [{ id: "example", source, commit: newer }] });
+  // GitHub not answering never stops an installation: the entry is composed at the commit it starts from.
+  const lines: string[] = [];
+  assert.deepEqual(await followReleasesNow(options, { get: async () => { throw new Error("provider_request_failed"); }, log: (line: string) => lines.push(line) }), { followedModules: [] });
+  assert.match(lines.join("\n"), /its releases could not be read/);
+  // A selection without followed entries reads nothing, and a given list is not replaced.
+  writeFileSync(selectionPath, JSON.stringify({ format: 1, modules: [{ id: "held", source: "https://github.com/example/held.git", commit: start }] }));
+  calls.length = 0;
+  assert.deepEqual(await followReleasesNow(options, { get, log: () => {} }), {});
+  assert.deepEqual(await followReleasesNow({ ...options, followedModulesPath: "given.json" }, { get, log: () => {} }), {});
+  assert.equal(calls.length, 0);
 });

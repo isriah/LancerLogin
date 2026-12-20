@@ -16,7 +16,7 @@ Changing tracks expires unstarted prepared web updates. Tracks cannot change dur
 
 ## Module plugin tracks
 
-Module plugins, such as the official Outreach plugin and the optional Carpool plugin, publish their own stable and beta releases under the same version rules. The dashboard offers each plugin's stable releases only. The installation's track does not change plugin pins; see [module plugins](MODULE-PLUGINS.md#plugin-releases-and-tracks).
+Module plugins, such as the official Outreach plugin and the optional Carpool plugin, publish their own stable and beta releases under the same version rules. The dashboard offers each plugin's stable releases only. Official plugins follow their own stable releases rather than a commit chosen by each LancerLogin release, and so does an optional plugin whose entry says `"follow": "stable"`, the default for a module added from the dashboard; an entry without it is held at its commit. The installation's track changes neither; see [module plugins](MODULE-PLUGINS.md#plugin-releases-and-tracks).
 
 ## Upgrading from LancerLogin 1
 

@@ -668,11 +668,15 @@ jobs:
           # Official modules (scripts/official-modules.json) are always composed unless the selection sets "officialModules": false.
           # Composition enforces lancerlogin.plugin-sources.json beside the selection, when present.
           # Releases before plugin support have no composer and build their built-in modules unchanged.
+          # Official plugins follow their own releases: a release that knows the flag composes each at its newest release
+          # that this LancerLogin can run, read from the plugin's public releases, and otherwise the commit it ships with.
+          follow=""
+          if [ -f scripts/official-module-releases.mjs ]; then follow="--follow-official-releases"; fi
           if [ -f scripts/compose-modules.mjs ]; then
             if [ -f ../deployment-control/lancerlogin.modules.json ]; then
-              node scripts/compose-modules.mjs --selection ../deployment-control/lancerlogin.modules.json
+              node scripts/compose-modules.mjs $follow --selection ../deployment-control/lancerlogin.modules.json
             else
-              node scripts/compose-modules.mjs
+              node scripts/compose-modules.mjs $follow
             fi
           else
             echo "This release predates module plugins; building its built-in modules without composition."

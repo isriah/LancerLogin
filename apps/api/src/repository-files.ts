@@ -15,9 +15,18 @@ export const refreshWorkflow = "refresh-web-update-credential.yml";
  * The adopter workflows and every script they run from the repository checkout, with the scripts' local imports.
  * upgrade-web.yml runs scripts/run-web-upgrade.mjs --validate from the repository before checking out the release, and
  * refresh-web-update-credential.yml falls back to its repository copy when the installed release cannot be resolved.
- * tests-ts/repository-files.test.ts keeps this list equal to what the workflows actually run.
+ * lancerlogin.yml is the launcher that replaces all three: it runs no script from this repository, only the release's
+ * own. tests-ts/repository-files.test.ts keeps this list equal to what the workflows actually run.
+ *
+ * Two modes. Retiring (a release that ships the launcher, on a Worker that can dispatch it): the repository should hold
+ * the release's launcher and none of the other files, so the proposal adds or updates the launcher and deletes the
+ * rest, and a repository that still has any of them is outdated. The earlier workflows run this repository's own
+ * scripts in jobs that receive the Cloudflare credential; with them gone, a token that can change the repository's
+ * files cannot reach that credential through them. Syncing (any other case): every file is kept at the release's
+ * version, as before the launcher.
  */
 export const repositoryFilePaths: readonly string[] = [
+  ".github/workflows/lancerlogin.yml",
   ".github/workflows/provision-template.yml",
   ".github/workflows/refresh-web-update-credential.yml",
   ".github/workflows/upgrade-web.yml",
@@ -30,6 +39,12 @@ export const repositoryFilePaths: readonly string[] = [
   "scripts/run-web-upgrade.mjs",
   "scripts/workflow-annotations.mjs",
 ];
+export const launcherPath = ".github/workflows/lancerlogin.yml";
+/** Everything the launcher replaces: the three earlier workflows and the scripts only they ran from the repository. */
+export const retiredRepositoryFilePaths: readonly string[] = repositoryFilePaths.filter((path) => path !== launcherPath);
+/** sha: the release blob to write, or null to delete the file. installed: the blob on main, which a deletion expects. */
+export type RepositoryFileChange = { path: string; sha: string | null; installed: string | null };
+export type RepositoryFileOptions = { /** Replace the earlier workflows with the launcher when the release ships it. */ retire?: boolean };
 const directories = [...new Set(repositoryFilePaths.map((path) => path.slice(0, path.lastIndexOf("/"))))];
 
 /** One GitHub API call with the dashboard update credential. Throws WebUpdateError for 401, 403, 429 and redirects. */
@@ -41,7 +56,11 @@ export type PullRequestLink = { number: number; url: string };
  * dashboard update credential cannot read the repository's contents. unknown: not checked (no credential, a development
  * build, or GitHub unavailable).
  */
-export type RepositoryFiles = { state: "current" | "outdated" | "permission_required" | "unknown"; release: string | null; outdated: string[]; pullRequest: PullRequestLink | null };
+export type RepositoryFiles = {
+  state: "current" | "outdated" | "permission_required" | "unknown"; release: string | null; outdated: string[]; pullRequest: PullRequestLink | null;
+  /** The outdated paths the proposal deletes because the launcher replaces them; absent when it deletes none. */
+  removed?: string[];
+};
 /**
  * The latest "Refresh web update credential" run. code is the fixed code from its error annotation (or the run conclusion
  * for a cancelled, timed out or skipped run). reason: coded when the code explains the failure, unexplained when the run
@@ -51,7 +70,7 @@ export type RefreshRun = {
   state: "none" | "running" | "succeeded" | "failed" | "unknown"; runUrl: string | null; finishedAt: string | null;
   code: string | null; reason: "coded" | "unexplained" | "unreadable" | null; failedStep: string | null;
 };
-export type RepositoryFilesProposal = { pullRequest: PullRequestLink; created: boolean; release: string; files: string[] };
+export type RepositoryFilesProposal = { pullRequest: PullRequestLink; created: boolean; release: string; files: string[]; removed?: string[] };
 
 const codePattern = /^[a-z][a-z0-9_]{2,80}$/;
 const shaPattern = /^[0-9a-f]{40}$/;
@@ -82,12 +101,24 @@ async function fileShas(call: GitHubCall, repo: string, ref: string): Promise<Ma
   const listed = new Map((await Promise.all(directories.map((directory) => listDirectory(call, repo, directory, ref)))).flat());
   return new Map(repositoryFilePaths.flatMap((path) => listed.has(path) ? [[path, listed.get(path)!] as [string, string]] : []));
 }
-/** The fixed files whose installed copy differs from, or lacks, the release's version. Files the release lacks are skipped. */
-export async function outdatedRepositoryFiles(call: GitHubCall, repo: string, tag: string): Promise<Array<{ path: string; sha: string }>> {
-  const [installation, release] = await Promise.all([fileShas(call, repo, "main"), fileShas(call, officialRepository, tag)]);
-  if (!release.size) throw new Error("repository_files_unavailable");
-  return repositoryFilePaths.flatMap((path) => { const sha = release.get(path); return sha && installation.get(path) !== sha ? [{ path, sha }] : []; });
+/** What the release's files ask of an installation's files (see the two modes above). Files the release lacks are skipped. */
+function fileChanges(installation: Map<string, string>, release: Map<string, string>, retire: boolean): RepositoryFileChange[] {
+  if (retire && release.has(launcherPath)) {
+    const launcher = release.get(launcherPath)!;
+    return [
+      ...(installation.get(launcherPath) === launcher ? [] : [{ path: launcherPath, sha: launcher, installed: installation.get(launcherPath) ?? null }]),
+      ...retiredRepositoryFilePaths.flatMap((path) => installation.has(path) ? [{ path, sha: null, installed: installation.get(path)! }] : []),
+    ];
+  }
+  return repositoryFilePaths.flatMap((path) => { const sha = release.get(path); return sha && installation.get(path) !== sha ? [{ path, sha, installed: installation.get(path) ?? null }] : []; });
 }
+/** The changes that bring the installation's fixed files at `ref` to what the release asks. */
+export async function outdatedRepositoryFiles(call: GitHubCall, repo: string, tag: string, { retire = false }: RepositoryFileOptions = {}, ref = "main", knownRelease?: Map<string, string>): Promise<{ changes: RepositoryFileChange[]; release: Map<string, string> }> {
+  const [installation, release] = await Promise.all([fileShas(call, repo, ref), knownRelease ?? fileShas(call, officialRepository, tag)]);
+  if (!release.size) throw new Error("repository_files_unavailable");
+  return { changes: fileChanges(installation, release, retire), release };
+}
+const removedPaths = (changes: RepositoryFileChange[]) => { const removed = changes.filter((change) => change.sha === null).map((change) => change.path); return removed.length ? { removed } : {}; };
 const pullRequestLink = (repo: string, value: unknown): PullRequestLink | null => {
   const number = (value as { number?: unknown } | undefined)?.number;
   return typeof number === "number" && Number.isSafeInteger(number) && number > 0 ? { number, url: `https://github.com/${repo}/pull/${number}` } : null;
@@ -101,14 +132,14 @@ async function openPullRequest(call: GitHubCall, repo: string, branch: string): 
 }
 
 /** Settings > Updates: whether the repository's release files match the installed release. Never throws. */
-export async function repositoryFilesStatus(call: GitHubCall, repo: string, version: string | undefined): Promise<RepositoryFiles> {
+export async function repositoryFilesStatus(call: GitHubCall, repo: string, version: string | undefined, options: RepositoryFileOptions = {}): Promise<RepositoryFiles> {
   const release = installedReleaseTag(version);
   if (!release) return unknownRepositoryFiles(version);
   try {
-    const outdated = await outdatedRepositoryFiles(call, repo, release);
-    if (!outdated.length) return { state: "current", release, outdated: [], pullRequest: null };
+    const { changes } = await outdatedRepositoryFiles(call, repo, release, options);
+    if (!changes.length) return { state: "current", release, outdated: [], pullRequest: null };
     const pullRequest = await openPullRequest(call, repo, syncBranch(release)).catch(() => null);
-    return { state: "outdated", release, outdated: outdated.map((file) => file.path), pullRequest };
+    return { state: "outdated", release, outdated: changes.map((file) => file.path), pullRequest, ...removedPaths(changes) };
   } catch (error) {
     return { state: permissionDenied(error) ? "permission_required" : "unknown", release, outdated: [], pullRequest: null };
   }
@@ -166,11 +197,13 @@ export const permissionCodes: Record<Permission, string> = { contents: "reposito
 const permissionNames: Record<Permission, string> = { contents: "Contents", workflows: "Workflows", pull_requests: "Pull requests" };
 
 /**
- * Creates the branch lancerlogin/update-files-<version> with the installed release's versions of the outdated fixed files
- * and opens a pull request for it, or returns the pull request that is already open. Needs the dashboard update credential
- * to have Contents, Pull requests and Workflows: Read and write; a refusal names the permission to add. Never merges.
+ * Creates the branch lancerlogin/update-files-<version> with the changes the installed release asks of the fixed files
+ * and opens a pull request for it, or returns the pull request that is already open. When retiring, that is the launcher
+ * added or updated and every earlier workflow and script deleted; each deletion is of the exact blob read on the commit
+ * the branch is built on. Needs the token to have Contents, Pull requests and Workflows: Read and write; a refusal names
+ * the permission to add. Never merges.
  */
-export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo: string, version: string | undefined): Promise<RepositoryFilesProposal> {
+export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo: string, version: string | undefined, options: RepositoryFileOptions = {}): Promise<RepositoryFilesProposal> {
   const release = installedReleaseTag(version) ?? fail(503, "release_unavailable", "Repository files can only be updated to an installed official release.");
   const missing = (permission: Permission): never => fail(403, permissionCodes[permission], `The dashboard update credential needs ${permissionNames[permission]}: Read and write on ${repo}.`);
   const step = async (permission: Permission, path: string, init?: RequestInit) => {
@@ -182,17 +215,18 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
   const unavailable = (): never => fail(503, "provider_unavailable", "GitHub did not complete the repository file update. Nothing was merged; try again later.");
   const post = (body: unknown, method = "POST"): RequestInit => ({ method, body: JSON.stringify(body) });
 
-  let outdated: Array<{ path: string; sha: string }>;
-  try { outdated = await outdatedRepositoryFiles(call, repo, release); }
+  let outdated: RepositoryFileChange[]; let releaseFiles: Map<string, string>;
+  try { const read = await outdatedRepositoryFiles(call, repo, release, options); outdated = read.changes; releaseFiles = read.release; }
   catch (error) { if (permissionDenied(error)) missing("contents"); if ((error as Error).message === "repository_files_unavailable") unavailable(); throw error; }
   if (!outdated.length) fail(409, "repository_files_current", `The repository's workflow files already match ${release}.`);
-  const files = outdated.map((file) => file.path);
+  const files = outdated.map((file) => file.path); const removed = removedPaths(outdated);
+  const retiring = Boolean(removed.removed);
   const branch = syncBranch(release);
 
   // Reading pull requests first finds a missing Pull requests permission before anything is written.
   let existing: PullRequestLink | null;
   try { existing = await openPullRequest(call, repo, branch); } catch (error) { if (permissionDenied(error)) missing("pull_requests"); throw error; }
-  if (existing) return { pullRequest: existing, created: false, release, files };
+  if (existing) return { pullRequest: existing, created: false, release, files, ...removed };
 
   const head = await json(await step("contents", `/repos/${repo}/git/ref/heads/main`)) as { object?: { sha?: unknown } } | undefined;
   const mainSha = head?.object?.sha;
@@ -201,8 +235,17 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
   const baseTree = commit?.tree?.sha;
   if (typeof baseTree !== "string" || !shaPattern.test(baseTree)) return unavailable();
 
-  const entries = [];
+  // A deletion is only of the blob it expects: read the same files again at the exact commit the branch is built on.
+  // If main moved in between and any of them differs, nothing is written; the next attempt reads the new state.
+  if (retiring) {
+    let pinned: RepositoryFileChange[];
+    try { pinned = (await outdatedRepositoryFiles(call, repo, release, options, mainSha, releaseFiles)).changes; }
+    catch (error) { if (permissionDenied(error)) missing("contents"); return unavailable(); }
+    if (JSON.stringify(pinned) !== JSON.stringify(outdated)) return unavailable();
+  }
+  const entries: Array<{ path: string; mode: "100644"; type: "blob"; content?: string; sha?: null }> = [];
   for (const file of outdated) {
+    if (file.sha === null) { entries.push({ path: file.path, mode: "100644", type: "blob", sha: null }); continue; }
     const response = await call(`/repos/${officialRepository}/git/blobs/${file.sha}`);
     const blob = response.ok ? await json(response) as { content?: unknown; encoding?: unknown } | undefined : undefined;
     if (typeof blob?.content !== "string" || blob.encoding !== "base64") return unavailable();
@@ -212,9 +255,10 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
     try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return unavailable(); }
     entries.push({ path: file.path, mode: "100644", type: "blob", content });
   }
+  const title = retiring ? `Replace the earlier LancerLogin workflows with the launcher (${release})` : `Update LancerLogin workflow files to ${release}`;
   const tree = await json(await step("contents", `/repos/${repo}/git/trees`, post({ base_tree: baseTree, tree: entries }))) as { sha?: unknown } | undefined;
   if (typeof tree?.sha !== "string" || !shaPattern.test(tree.sha)) return unavailable();
-  const created = await json(await step("contents", `/repos/${repo}/git/commits`, post({ message: `Update LancerLogin workflow files to ${release}`, tree: tree.sha, parents: [mainSha] }))) as { sha?: unknown } | undefined;
+  const created = await json(await step("contents", `/repos/${repo}/git/commits`, post({ message: title, tree: tree.sha, parents: [mainSha] }))) as { sha?: unknown } | undefined;
   if (typeof created?.sha !== "string" || !shaPattern.test(created.sha)) return unavailable();
 
   // Commits that change .github/workflows can only be put on a branch with Workflows: Read and write.
@@ -226,24 +270,40 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
   }
   if (!ref.ok) return /workflow/i.test(String(((await json(ref)) as { message?: unknown } | undefined)?.message ?? "")) ? missing("workflows") : unavailable();
 
-  const body = [
+  const list = (paths: string[]) => paths.map((path) => `- \`${path}\``);
+  const written = outdated.filter((file) => file.sha !== null).map((file) => file.path);
+  const body = (retiring ? [
+    `This pull request replaces this repository's earlier LancerLogin workflows with the launcher from ${release}, the release this installation runs.`,
+    "",
+    "Why: the launcher, `.github/workflows/lancerlogin.yml`, runs every install and update from the official release it checks out, so this repository no longer needs its own copies of the workflows and scripts. The earlier `upgrade-web.yml` and `refresh-web-update-credential.yml` ran scripts from this repository in jobs that receive the Cloudflare credential. Removing them means a token that can change this repository's files can no longer reach that credential through them, and nothing here needs updating when a release changes.",
+    "",
+    ...(written.length ? ["Added or updated (the official release's exact version):", ...list(written), ""] : []),
+    "Removed:",
+    ...list(removed.removed!),
+    "",
+    "After merging: install, resume and upgrade with the \"LancerLogin\" workflow instead of \"Install or upgrade LancerLogin\". \"Refresh web update credential\" is gone: to set or renew the GitHub token, paste it under Setup in Settings > Updates. Dashboard updates then run through the launcher.",
+    "",
+    "lancerlogin.modules.json, other installation files and secrets are not changed.",
+    "",
+    "Opened from Settings > Updates in the LancerLogin dashboard. Review the changes, then merge this pull request. LancerLogin never merges it.",
+  ] : [
     `This pull request updates the deployment repository's LancerLogin workflow files to ${release}, the release this installation runs.`,
     "",
     "Dashboard web updates deploy new releases but never change this repository, so these files stay at the version the repository was created from until they are updated here.",
     "",
     "Files:",
-    ...files.map((path) => `- \`${path}\``),
+    ...list(files),
     "",
     "Each file is the official release's exact version. lancerlogin.modules.json, other installation files and secrets are not changed.",
     "",
     "Opened from Settings > Updates in the LancerLogin dashboard. Review the changes, then merge this pull request.",
-  ].join("\n");
-  const pull = await step("pull_requests", `/repos/${repo}/pulls`, post({ title: `Update LancerLogin workflow files to ${release}`, head: branch, base: "main", body }));
+  ]).join("\n");
+  const pull = await step("pull_requests", `/repos/${repo}/pulls`, post({ title, head: branch, base: "main", body }));
   if (pull.status === 422) {
     const open = await openPullRequest(call, repo, branch).catch(() => null);
-    if (open) return { pullRequest: open, created: false, release, files };
+    if (open) return { pullRequest: open, created: false, release, files, ...removed };
     return unavailable();
   }
   const link = pull.ok ? pullRequestLink(repo, await json(pull)) : null;
-  return link ? { pullRequest: link, created: true, release, files } : unavailable();
+  return link ? { pullRequest: link, created: true, release, files, ...removed } : unavailable();
 }

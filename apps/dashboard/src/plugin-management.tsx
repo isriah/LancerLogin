@@ -3,7 +3,7 @@ import { apiBaseUrl } from "./dashboard-api";
 import { readDashboardReleaseState, type DashboardReleaseState } from "./dashboard-release";
 import { useModalFocus } from "./modal-focus";
 import { WebUpdateCard } from "./web-update-card";
-import { canReloadPluginChanges, diagnosticUrl, type WebUpdateResponse } from "./web-update";
+import { canReloadPluginChanges, deferredModulesText, diagnosticUrl, type WebUpdateResponse } from "./web-update";
 import { passwordProof, type PasswordParams } from "./password-hashing";
 import { incompatibleCommitRefused } from "./plugin-commit-rule";
 import { attachPendingEnableRequest, pageLoadedAt, prunePendingEnables, rememberPendingEnable } from "./pending-module-enable";
@@ -11,11 +11,13 @@ import { attachPendingEnableRequest, pageLoadedAt, prunePendingEnables, remember
 type Phase = "disabled" | "enabled" | "retained" | "deleting" | "deleted" | null;
 type Pending = { kind: "add" | "upgrade" | "remove" | "revert"; id: string; source?: string; commit?: string; installedCommit?: string; version?: string | null; installedVersion?: string | null };
 type LatestRelease = { tag: string; kind: "stable" | "beta"; commit: string | null };
+/** A newer release this installation is not offered, with the reason its module gives. */
+type SkippedRelease = { tag: string; reason: string };
 export type PluginState = {
   releaseVersion: string; repository: string | null;
   credential: { state: "ready" | "missing" | "expired"; expiresAt: string | null };
-  selection: { sha: string; present: boolean; officialModules: boolean; modules: Array<{ id: string; source: string; commit: string; phase: Phase }> } | null;
-  installed: Array<{ id: string; source: string; commit: string; official: boolean; selected: boolean; phase: Phase; version?: string | null; latest?: LatestRelease | null; latestUnavailable?: boolean; updateAvailable?: boolean; releasePinVersion?: string | null }>;
+  selection: { sha: string; present: boolean; officialModules: boolean; modules: Array<{ id: string; source: string; commit: string; follow?: "stable" | null; phase: Phase }> } | null;
+  installed: Array<{ id: string; source: string; commit: string; official: boolean; selected: boolean; follows?: boolean; phase: Phase; version?: string | null; latest?: LatestRelease | null; latestUnavailable?: boolean; updateAvailable?: boolean; skipped?: SkippedRelease; releasePinVersion?: string | null }>;
   pending: Pending[];
   allowlist: { state: "none" | "configured" | "invalid" | "unknown"; sources?: string[] };
   activeUpdate: { requestId: string; mode: string; state: string } | null;
@@ -27,22 +29,30 @@ export type ModuleUpdateFailure = { moduleId: string; code: string; message: str
 /** How the signed-in Admin can confirm their identity again. Only module access grants ask for it. */
 export type IdentityOptions = { freshUntil: number | null; password: boolean; google: boolean };
 type Action = "add" | "upgrade" | "remove";
-/** A change to look up and review. label, installedVersion and installedCommit only describe it in the panel. */
-type Draft = { action: Action; id: string; source: string; commit: string; label?: string; installedVersion?: string | null; installedCommit?: string };
-type ChangeBody = { action: Action; id?: string; source?: string; commit?: string };
+/** Follow the module's stable releases from the commit, or hold it at exactly that commit. */
+type FollowChoice = "stable" | "hold";
+/**
+ * A change to look up and review. label, installedVersion and installedCommit only describe it in the panel. follow is
+ * the choice an addition makes (following is the default) and the one a mode change makes; an update leaves it out, so
+ * the entry keeps what it says. mode marks a change that only switches a module between following and held.
+ */
+type Draft = { action: Action; id: string; source: string; commit: string; label?: string; installedVersion?: string | null; installedCommit?: string; follow?: FollowChoice; mode?: "follow" | "hold" };
+type ChangeBody = { action: Action; id?: string; source?: string; commit?: string; follow?: FollowChoice };
 type Review = {
   action: Action; id: string; label?: string; trustRequired?: boolean; source: string | null; commit: string | null; previousCommit: string | null; official: boolean; selectionSha: string; reviewToken?: string;
+  /** following: the entry would follow the module's releases. follow: whether this source's releases can be followed. */
+  following?: boolean; follow?: { available: boolean; reason?: string }; followStatement?: string;
   metadata: { state: "compatible" | "incompatible" | "unknown"; reason?: string; version?: string; contract?: number; core?: string; tablePrefix?: string; migrations?: string[]; adoptedCoreMigrations?: number; upgradeRequiresMigrations?: string[] } | null;
   declaredNote: string; trustStatement: string; allowlist: string;
 };
-type ReleaseLookup = { release: { tag: string; kind: "stable" | "beta"; commit: string; url: string | null } | null; reason?: string };
+type ReleaseLookup = { release: { tag: string; kind: "stable" | "beta"; commit: string; url: string | null } | null; reason?: string; skipped?: SkippedRelease };
 /** A committed change. startUpdate: start the update card's backup step for it now. */
 export type Committed = { message: string; saved: string; action: Action; id: string; commit?: string; label: string; startUpdate: boolean };
-/** Whether the form still describes the reviewed change: source, module ID (when one was entered) and commit. */
+/** Whether the form still describes the reviewed change: source, module ID (when one was entered), commit and follow choice. */
 function reviewMatches(form: Draft, change: ChangeBody): boolean {
   if (change.action === "remove") return form.id === change.id;
   const id = form.id.trim();
-  return form.source.trim() === change.source && form.commit.trim().toLowerCase() === change.commit
+  return form.source.trim() === change.source && form.commit.trim().toLowerCase() === change.commit && form.follow === change.follow
     && (id ? id === change.id : form.action === "add");
 }
 export class RequestError extends Error { constructor(message: string, readonly code?: string) { super(message); } }
@@ -96,7 +106,9 @@ const removalBlocked = (phase: Phase) => phase === "enabled" ? "Turn this module
  * asked only when the Worker's review says it is required: adding a module, or a change of source.
  */
 function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { draft: Draft; state: PluginState; startsUpdate: boolean; onClose: () => void; onCommitted: (result: Committed) => void }) {
-  const [form, setForm] = useState<Draft>(draft);
+  // Adding a module follows its releases unless the Admin chooses to hold it, or its releases cannot be followed.
+  const [form, setForm] = useState<Draft>(() => draft.action === "add" && !draft.follow ? { ...draft, follow: "stable" } : draft);
+  const [followBlocked, setFollowBlocked] = useState("");
   const [review, setReview] = useState<Review>();
   // The request the review answered. Commit posts this, never the live form, so the commit that is pinned is the one
   // the Admin was shown, whatever happens to the form afterwards.
@@ -115,7 +127,7 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
   const busy = phase !== "";
   const adding = draft.action === "add"; const removing = draft.action === "remove";
   const body = (value: Draft): ChangeBody => value.action === "remove" ? { action: "remove", id: value.id }
-    : { action: value.action, ...(value.action !== "add" || value.id.trim() ? { id: value.id.trim() } : {}), source: value.source.trim(), commit: value.commit.trim().toLowerCase() };
+    : { action: value.action, ...(value.action !== "add" || value.id.trim() ? { id: value.id.trim() } : {}), source: value.source.trim(), commit: value.commit.trim().toLowerCase(), ...(value.follow ? { follow: value.follow } : {}) };
   /** Looks up the newest stable release (lookup) and reviews it, or reviews the form's commit. Later runs win. */
   async function check(value: Draft, lookup: boolean) {
     const current = ++checkRun.current;
@@ -134,9 +146,18 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
       }
       if (next.action !== "remove" && !commitPattern.test(next.commit.trim().toLowerCase())) return;
       setPhase("review");
-      const change = body(next);
-      const result = await request<Review>("/admin/plugins/review", change);
+      let change = body(next);
+      let result = await request<Review>("/admin/plugins/review", change);
       if (current !== checkRun.current) return;
+      // Releases that cannot be read cannot be followed: an addition is then held at the exact commit, reviewed as such,
+      // and the dialog says why. A change that only asks to follow keeps its review, which shows the reason.
+      if (next.action === "add" && change.follow === "stable" && result.follow && !result.follow.available) {
+        setFollowBlocked(result.follow.reason ?? "This module's releases cannot be followed.");
+        setForm((latest) => ({ ...latest, follow: "hold" }));
+        change = { ...change, follow: "hold" };
+        result = await request<Review>("/admin/plugins/review", change);
+        if (current !== checkRun.current) return;
+      } else if (next.action === "add" && result.follow?.available) setFollowBlocked("");
       setReviewedChange({ ...change, id: result.id }); setReview(result);
     } catch (cause) {
       if (current !== checkRun.current) return;
@@ -152,13 +173,14 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
   }, []);
   /** A repository URL: looked up and checked a moment after it looks complete. */
   function changeSource(source: string) {
-    const next = { ...form, source, commit: "", ...(idNeeded ? {} : { id: "" }) };
+    // Another repository is another question: following is the default again until its releases prove unreadable.
+    const next = { ...form, source, commit: "", ...(idNeeded ? {} : { id: "" }), ...(followBlocked ? { follow: "stable" as const } : {}) };
     checkRun.current++; window.clearTimeout(sourceTimer.current);
-    setForm(next); setReview(undefined); setReviewedChange(undefined); setRelease(undefined); setError(undefined); setPhase("");
+    setFollowBlocked(""); setForm(next); setReview(undefined); setReviewedChange(undefined); setRelease(undefined); setError(undefined); setPhase("");
     if (repositoryPattern.test(source.trim())) sourceTimer.current = window.setTimeout(() => void check(next, true), 400);
   }
   /**
-   * The Commit SHA or Module ID under Details. The review no longer describes the form, so it and the trust tick are
+   * The Commit SHA, Module ID or follow choice under Details. The review no longer describes the form, so it and the trust tick are
    * withdrawn at once (the install button is disabled with them), and the new values are checked a moment after a typed
    * commit looks complete, or with Check this commit.
    */
@@ -185,11 +207,14 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
       return;
     }
     const label = review.label ?? draft.label ?? change.id;
-    const startUpdate = startsUpdate && change.action !== "remove";
-    const message = change.action === "remove" ? `Removed ${change.id} in the private deployment repository. Select Apply changes to deploy it.`
+    const startUpdate = startsUpdate && change.action !== "remove" && !draft.mode;
+    const at = versionOr(draft.installedVersion, change.commit);
+    const message = draft.mode === "follow" ? `${label} now follows its own releases. Each update installs its newest release that this LancerLogin can run.`
+      : draft.mode === "hold" ? `${label} is held at ${at}. It stays there until you update it or follow its releases again.`
+      : change.action === "remove" ? `Removed ${change.id} in the private deployment repository. Select Apply changes to deploy it.`
       : startUpdate ? `${change.action === "add" ? `Added ${label}` : `Updating ${label} to ${target ?? short(change.commit)}`}. Save the backup below, then confirm to install it.${change.action === "add" ? ` ${label} turns on once the update is verified.` : ""}`
       : `${change.action === "add" ? "Added" : "Pinned"} ${change.id} in the private deployment repository. Select Apply changes to deploy it.`;
-    const saved = change.action === "add" ? `Added ${label}` : `Committed the update of ${label} to ${target ?? short(change.commit)}`;
+    const saved = draft.mode ? message : change.action === "add" ? `Added ${label}` : `Committed the update of ${label} to ${target ?? short(change.commit)}`;
     onCommitted({ message, saved, action: change.action, id: change.id, commit: change.commit, label, startUpdate });
   }
   const name = review?.label ?? draft.label ?? review?.id ?? draft.id;
@@ -199,8 +224,14 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
   const notesUrl = diagnosticUrl(offered?.url);
   const refused = Boolean(review && incompatibleCommitRefused(review, state));
   const trustAsked = Boolean(review && review.action !== "remove" && review.trustRequired !== false);
-  const title = adding ? "Add module" : removing ? "Remove module" : `Update ${draft.label ?? draft.id}`;
-  const primary = adding ? review ? `Add ${name}` : "Add module" : removing ? "Commit removal" : `Update ${name}`;
+  const following = Boolean(review?.following);
+  const heldAt = versionOr(draft.installedVersion, draft.commit);
+  // A change that only asks to follow releases that cannot be followed is refused, with the reason.
+  const followRefused = draft.mode === "follow" && review?.follow?.available === false;
+  const title = draft.mode === "follow" ? `Follow releases of ${draft.label ?? draft.id}` : draft.mode === "hold" ? `Hold ${draft.label ?? draft.id} at ${heldAt}` : adding ? "Add module" : removing ? "Remove module" : `Update ${draft.label ?? draft.id}`;
+  const primary = draft.mode === "follow" ? "Follow releases" : draft.mode === "hold" ? `Hold at ${heldAt}` : adding ? review ? `Add ${name}` : "Add module" : removing ? "Commit removal" : `Update ${name}`;
+  const followText = "Follows its own releases: each update installs the module's newest stable release that this LancerLogin can run, without a review of each commit.";
+  const holdText = "Held at this commit: it stays exactly here until you update it yourself.";
   const statusText = phase === "lookup" ? "Looking up the newest Stable release…"
     : phase === "review" ? `Checking ${offered?.tag ?? "the commit"}…`
     : phase === "commit" ? "Committing…"
@@ -212,7 +243,8 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
   const commitRow = review?.commit && <div><dt>Commit</dt><dd><code title={review.commit}>{short(review.commit)}</code>{notesUrl && target && <> · <a href={notesUrl} target="_blank" rel="noreferrer">Release notes</a></>}</dd></div>;
   const commitValid = commitPattern.test(form.commit.trim().toLowerCase());
   return <div className="dialog-backdrop"><section ref={dialog} className="ui-dialog plugin-change-dialog" role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} aria-describedby={`${id}-intro`} tabIndex={-1}>
-    <div className="dialog-heading"><div><h2 id={`${id}-title`}>{title}</h2><p id={`${id}-intro`}>{removing ? "The removal is committed to lancerlogin.modules.json in the private deployment repository. Nothing is deployed until you select Apply changes in Settings > Modules."
+    <div className="dialog-heading"><div><h2 id={`${id}-title`}>{title}</h2><p id={`${id}-intro`}>{draft.mode ? "The choice is committed to lancerlogin.modules.json in the private deployment repository. The installed module is unchanged, so there is nothing to install."
+      : removing ? "The removal is committed to lancerlogin.modules.json in the private deployment repository. Nothing is deployed until you select Apply changes in Settings > Modules."
       : startsUpdate ? `${adding ? "Adding" : "Updating"} commits the change to the private deployment repository, then backs up this installation. Nothing is installed until you confirm the backup.`
       : "The change is committed to lancerlogin.modules.json in the private deployment repository and installed by the next update."}</p></div><button type="button" className="ui-button" aria-label="Close module dialog" disabled={phase === "commit"} onClick={onClose}>×</button></div>
     {adding && <form className="ui-form plugin-change-form" onSubmit={(event: FormEvent) => { event.preventDefault(); if (!busy && repositoryPattern.test(form.source.trim())) void check(form, !commitValid); }}>
@@ -223,7 +255,7 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
     {error && <p className="ui-status" data-tone="error" role="alert">{error.message}</p>}
     {error && !review && !busy && !removing && (form.source.trim() || form.commit) && <div className="module-actions"><button className="ui-button" type="button" onClick={() => void check(form, !commitValid)}>Check again</button></div>}
     {review && <div className="plugin-review" aria-labelledby={`${id}-review-title`} role="group">
-      <h3 id={`${id}-review-title`}>{removing ? `Remove ${review.id}` : adding ? `${name}${name !== review.id ? ` (${review.id})` : ""}` : `${name}: ${versionOr(draft.installedVersion, draft.installedCommit ?? review.previousCommit)} → ${target ?? short(review.commit)}`}</h3>
+      <h3 id={`${id}-review-title`}>{draft.mode ? `${name}: ${draft.mode === "follow" ? "follow releases" : `hold at ${heldAt}`}` : removing ? `Remove ${review.id}` : adding ? `${name}${name !== review.id ? ` (${review.id})` : ""}` : `${name}: ${versionOr(draft.installedVersion, draft.installedCommit ?? review.previousCommit)} → ${target ?? short(review.commit)}`}</h3>
       <dl className="plugin-review-details">
         {removing ? <>
           <div><dt>Source</dt><dd>{review.source ?? "Unknown"}</dd></div>
@@ -231,20 +263,27 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
         </> : adding ? <>
           <div><dt>Version</dt><dd>{target ?? review.metadata?.version ?? "Unreleased commit"}</dd></div>
           <div><dt>Source</dt><dd>{review.source ?? "Unknown"}</dd></div>
+          <div><dt>Releases</dt><dd>{following ? followText : holdText}</dd></div>
           {commitRow}{compatibilityRow}
           {review.metadata && <div><dt>Tables</dt><dd>{review.metadata.tablePrefix ? `Tables named ${review.metadata.tablePrefix}*.` : "Not determined here."}{review.metadata.migrations ? ` ${review.metadata.migrations.length ? `Migrations: ${review.metadata.migrations.join(", ")}.` : "No migrations."}` : ""}{review.metadata.adoptedCoreMigrations ? ` Adopts ${review.metadata.adoptedCoreMigrations} historical LancerLogin migrations.` : ""}{review.metadata.upgradeRequiresMigrations?.length ? ` Installations upgrading to it must already have applied ${review.metadata.upgradeRequiresMigrations.join(", ")}; this one can install it.` : ""}</dd></div>}
           {review.metadata && <div><dt>Routes, jobs and Discord commands</dt><dd>{review.declaredNote}</dd></div>}
+        </> : draft.mode ? <>
+          <div><dt>Source</dt><dd>{review.source ?? "Unknown"}</dd></div>
+          <div><dt>Releases</dt><dd>{draft.mode === "follow" ? `${followText} It starts from ${heldAt} and never goes below it.` : `Held at ${heldAt}, the version installed now. Updates stop moving it until you update it yourself or follow its releases again.`}</dd></div>
+          {commitRow}
         </> : <>
           <div><dt>Source</dt><dd>{review.trustRequired === false ? "Same source as installed: " : "Changed source: "}{review.source ?? "Unknown"}</dd></div>
           {commitRow}{compatibilityRow}
         </>}
       </dl>
+      {release?.skipped && release.release && <p className="ui-status plugin-release-skipped" role="status">{release.skipped.tag} is newer but is not offered yet. {release.skipped.reason}</p>}
+      {followRefused && <p className="ui-status plugin-refusal" data-tone="error" role="status">{name} can't follow its releases. {review.follow?.reason}</p>}
       {refused && <p className="ui-status plugin-refusal" data-tone="error" role="status">{name} can't be {adding ? "added" : "updated"} to this commit: {review.metadata?.reason ?? "it is incompatible with this installation."}</p>}
-      {removing && <p>{review.official ? "The installation returns to the commit LancerLogin pins for this module." : "The module's code is removed when the change is applied. It is already turned off with no retained data."}</p>}
-      {trustAsked && <><p className="settings-callout plugin-trust">{review.trustStatement}</p>
-        <label className="module-choice"><input type="checkbox" className="ui-checkbox" checked={trusted} disabled={busy} onChange={(event) => setTrusted(event.target.checked)} /><span>I trust this source and reviewed this exact commit.</span></label></>}
+      {removing && <p>{review.official ? "The module follows its own releases again: the next update installs its newest release that this LancerLogin can run." : "The module's code is removed when the change is applied. It is already turned off with no retained data."}</p>}
+      {trustAsked && <><p className="settings-callout plugin-trust">{review.trustStatement}{following && review.followStatement ? ` ${review.followStatement}` : ""}</p>
+        <label className="module-choice"><input type="checkbox" className="ui-checkbox" checked={trusted} disabled={busy} onChange={(event) => setTrusted(event.target.checked)} /><span>{following ? "I trust this source, and its later releases can be installed without my review of each commit." : "I trust this source and reviewed this exact commit."}</span></label></>}
     </div>}
-    {!removing && <details className="settings-disclosure plugin-change-details" open={detailsOpen} onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
+    {!removing && !draft.mode && <details className="settings-disclosure plugin-change-details" open={detailsOpen} onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>
       <summary>Details</summary>
       <div className="plugin-change-form">
         {adding && idNeeded && <><label>Module ID<input className="ui-control" value={form.id} autoComplete="off" spellCheck={false} aria-describedby={`${id}-id-help`} disabled={busy} onChange={(event) => editDetails({ id: event.target.value })} /></label>
@@ -252,16 +291,22 @@ function ChangeDialog({ draft, state, startsUpdate, onClose, onCommitted }: { dr
         <label>Commit SHA<input className="ui-control" value={form.commit} autoComplete="off" spellCheck={false} pattern="[0-9a-fA-F]{40}" aria-describedby={`${id}-commit-help`} disabled={busy} onChange={(event) => editDetails({ commit: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); if (!busy && commitValid) void check(form, false); } }} /></label>
         <p id={`${id}-commit-help`} className="field-help">Filled in from the newest release. To pin another commit, enter its full 40 characters; branches, tags and shortened SHAs are not accepted.</p>
         <div className="plugin-release-lookup"><button className="ui-button" type="button" disabled={busy || !commitValid || !form.source.trim()} onClick={() => void check(form, false)}>Check this commit</button><button className="ui-button" type="button" disabled={busy || !form.source.trim()} onClick={() => void check(form, true)}>Find newest release</button></div>
+        {adding && <fieldset className="plugin-follow-choice" aria-describedby={followBlocked ? `${id}-follow-blocked` : undefined}>
+          <legend>After this version</legend>
+          <label className="module-choice"><input type="radio" name={`${id}-follow`} checked={form.follow !== "hold"} disabled={busy || Boolean(followBlocked)} onChange={() => editDetails({ follow: "stable" })} /><span><strong>Follow releases</strong><small>Each update installs the module's newest stable release that this LancerLogin can run. The commit above is where it starts, and it never goes below it.</small></span></label>
+          <label className="module-choice"><input type="radio" name={`${id}-follow`} checked={form.follow === "hold"} disabled={busy} onChange={() => editDetails({ follow: "hold" })} /><span><strong>Hold at this commit</strong><small>The module stays at exactly the commit above until you update it yourself.</small></span></label>
+          {followBlocked && <p id={`${id}-follow-blocked`} className="field-help plugin-follow-blocked" role="status">{followBlocked}</p>}
+        </fieldset>}
       </div>
     </details>}
     <div className="module-actions">
-      <button className={`ui-button ui-button--primary primary-button${removing ? " ui-button--danger" : ""}`} type="button" disabled={busy || !review || !reviewedChange || !reviewMatches(form, reviewedChange) || refused || trustAsked && !trusted} onClick={() => void commit()}>{phase === "commit" ? "Committing…" : primary}</button>
+      <button className={`ui-button ui-button--primary primary-button${removing ? " ui-button--danger" : ""}`} type="button" disabled={busy || !review || !reviewedChange || !reviewMatches(form, reviewedChange) || refused || followRefused || trustAsked && !trusted} onClick={() => void commit()}>{phase === "commit" ? "Committing…" : primary}</button>
       <button className="ui-button" type="button" disabled={phase === "commit"} onClick={onClose}>Cancel</button>
     </div>
   </section></div>;
 }
 
-type Row = { id: string; source: string; commit: string; official: boolean; selected: boolean; phase: Phase; version?: string | null; latest?: LatestRelease | null; latestUnavailable?: boolean; updateAvailable?: boolean; releasePinVersion?: string | null; notInstalled?: boolean };
+type Row = { id: string; source: string; commit: string; official: boolean; selected: boolean; follows?: boolean; phase: Phase; version?: string | null; latest?: LatestRelease | null; latestUnavailable?: boolean; updateAvailable?: boolean; skipped?: SkippedRelease; releasePinVersion?: string | null; notInstalled?: boolean };
 type Notice = { tone: "success" | "warning" | "error"; text: string };
 /**
  * Settings > Modules: the modules this installation runs from git repositories, read from the private deployment repository.
@@ -282,6 +327,12 @@ export type ModulePackages = {
   updatingAll: string;
   open: (draft: Draft) => void; close: () => void; committed: (result: Committed) => void; setUpdateActive: (active: boolean) => void;
   setCardStatus: (status: WebUpdateResponse) => void; updateAll: (label: (id: string) => string) => Promise<void>;
+  /** Install a newer release of a module that follows its own releases (an official module, or one the installation chose to follow): starts the module update, with no change to the private repository. `what` names it, such as "Outreach v1.6.0". */
+  updateOfficial: (what: string) => void;
+  /** What an update of modules that follow their releases, started here, installs, while it is being installed. */
+  officialUpdate: string;
+  /** The prepared update did not look up these modules' releases: the notice that said they were being updated is corrected. */
+  deferred: (modules: ReadonlyArray<{ id: string; label?: string }>) => void;
   /** The update card acted on a start signal (see WebUpdateCard's onSignal). */
   signalOutcome: (outcome: "started" | "dropped") => void;
   /** The update card in this tab began a request; startedHere says whether this tab began one. */
@@ -299,6 +350,7 @@ export function useModulePackages(enabled: boolean): ModulePackages {
   const [focusRequest, setFocusRequest] = useState(0);
   const [cardStatus, setCardStatus] = useState<WebUpdateResponse>();
   const [updatingAll, setUpdatingAll] = useState("");
+  const [officialUpdate, setOfficialUpdate] = useState("");
   async function load(): Promise<PluginState | undefined> {
     try {
       const [value, releaseState] = await Promise.all([request<PluginState>("/admin/plugins"), readDashboardReleaseState().catch(() => undefined)]);
@@ -330,7 +382,18 @@ export function useModulePackages(enabled: boolean): ModulePackages {
   }
   function signalOutcome(outcome: "started" | "dropped") {
     if (outcome === "started") { setFlow(true); setFocusRequest((value) => value + 1); }
-    else { setFlow(false); setNotice({ tone: "warning", text: droppedText.current }); }
+    else { setFlow(false); setOfficialUpdate(""); setNotice({ tone: "warning", text: droppedText.current }); }
+  }
+  /**
+   * A module that follows its own releases needs no commit to the private repository for a newer one: the module
+   * update looks the release up when it is prepared and installs it after the same backup and confirmation.
+   */
+  function updateOfficial(what: string) {
+    if (!state || state.activeUpdate || updateActive) return;
+    setNotice({ tone: "success", text: `Updating ${what}. Save the backup below, then confirm to install it.` });
+    droppedText.current = `The update to ${what} did not start. Select Update again.`;
+    setOfficialUpdate(what);
+    setStartSignal((value) => value + 1);
   }
   const ready = state?.credential.state === "ready" && Boolean(state.repository) && Boolean(state.selection) && !state.error;
   const locked = Boolean(state?.activeUpdate) || updateActive;
@@ -341,8 +404,8 @@ export function useModulePackages(enabled: boolean): ModulePackages {
    */
   async function updateAll(label: (id: string) => string) {
     if (!state || updatingAll) return;
-    const targets = updatableRows(state);
-    const done: string[] = [];
+    const targets = updatableRows(state, Boolean(ready));
+    const done: string[] = []; let committed = 0;
     setNotice(undefined);
     try {
       for (const [index, row] of targets.entries()) {
@@ -351,6 +414,8 @@ export function useModulePackages(enabled: boolean): ModulePackages {
         try {
           const entry = state.selection?.modules.find((item) => item.id === row.id);
           const source = entry?.source ?? row.source;
+          // A module that follows its releases needs no commit: the update installs its newest release.
+          if (followsReleases(state, row)) { done.push(`${name} ${row.latest?.tag ?? ""}`.trim()); continue; }
           const lookup = await request<ReleaseLookup>("/admin/plugins/release", { id: row.id, source });
           if (!lookup.release) throw new Error(lookup.reason ?? "No stable release was found.");
           const change: ChangeBody = { action: "upgrade", id: row.id, source, commit: lookup.release.commit };
@@ -359,21 +424,23 @@ export function useModulePackages(enabled: boolean): ModulePackages {
           if (review.trustRequired !== false) throw new Error("This update changes the module's source. Update it on its own to review the new source.");
           if (incompatibleCommitRefused(review, state)) throw new Error(review.metadata?.reason ?? "It is incompatible with this installation.");
           await request("/admin/plugins/change", { ...change, selectionSha: review.selectionSha, reviewToken: review.reviewToken });
-          done.push(`${name} ${lookup.release.tag}`);
+          done.push(`${name} ${lookup.release.tag}`); committed++;
         } catch (cause) {
-          const committed = done.length ? `Committed ${done.join(" and ")}; ${done.length === 1 ? "it is" : "they are"} listed under Pending changes, and Apply changes installs ${done.length === 1 ? "it" : "them"}.` : "Nothing was changed.";
-          setNotice({ tone: "error", text: `Update all stopped: ${name} could not be updated. ${(cause as Error).message} ${committed}` });
+          const committedText = committed ? `Committed ${done.join(" and ")}; ${done.length === 1 ? "it is" : "they are"} listed under Pending changes, and Apply changes installs ${done.length === 1 ? "it" : "them"}.` : "Nothing was changed.";
+          setNotice({ tone: "error", text: `Update all stopped: ${name} could not be updated. ${(cause as Error).message} ${committedText}` });
           await load();
           return;
         }
       }
       setNotice({ tone: "success", text: `Updating ${done.join(" and ")}. Save the backup below, then confirm to install ${done.length === 1 ? "it" : "them"}.` });
-      await startAfterCommit(`Committed ${done.join(" and ")}`);
+      if (committed) { setOfficialUpdate(""); await startAfterCommit(`Committed ${done.join(" and ")}`); }
+      else updateOfficial(done.join(" and "));
     } finally { setUpdatingAll(""); }
   }
   return {
-    state, release, error, notice, draft, updateActive, setUpdateActive, startSignal, flow, focusRequest, cardStatus, setCardStatus, updatingAll, updateAll, signalOutcome,
+    state, release, error, notice, draft, updateActive, setUpdateActive, startSignal, flow, focusRequest, cardStatus, setCardStatus, updatingAll, updateAll, signalOutcome, updateOfficial, officialUpdate,
     began: (requestId) => { startedRequests.current.add(requestId); }, startedHere: (requestId) => startedRequests.current.has(requestId),
+    deferred: (modules) => { setOfficialUpdate(""); setNotice({ tone: "warning", text: deferredModulesText(modules) }); },
     ready, locked,
     open: (next) => { setNotice(undefined); setDraft(next); },
     close: () => setDraft(undefined),
@@ -393,8 +460,20 @@ export function moduleRepositoryRows(packages: ModulePackages): Row[] {
 }
 const pendingFor = (packages: ModulePackages, id: string) => packages.state?.pending.find((change) => change.id === id);
 /** Installed modules with a newer stable release and no committed change waiting: what Update all updates. */
-function updatableRows(state: PluginState): Row[] {
-  return state.installed.filter((row) => versionStatus(row) === "update" && !state.pending.some((change) => change.id === row.id));
+function updatableRows(state: PluginState, ready: boolean): Row[] {
+  // Without the module management credential only modules that follow their own releases can be updated.
+  return state.installed.filter((row) => versionStatus(row) === "update" && !state.pending.some((change) => change.id === row.id) && (ready || followsReleases(state, row)));
+}
+/**
+ * A module that follows its own releases, so an update installs the newest with no change to the private repository:
+ * one whose entry in the installation's selection says so, or an official module the installation does not list. A
+ * held entry never does. Without a readable selection, what the installed build was composed from decides.
+ */
+function followsReleases(state: PluginState, row: Row): boolean {
+  if (row.notInstalled) return false;
+  const entry = state.selection?.modules.find((item) => item.id === row.id);
+  if (entry) return entry.follow === "stable";
+  return row.official && !row.selected || !state.selection && Boolean(row.follows);
 }
 /** Row attributes for a module from a git repository: its pending change and version status. */
 export function moduleRowAttributes(packages: ModulePackages, id: string): Record<string, string | undefined> {
@@ -426,7 +505,7 @@ export function ModuleSourceDetails({ packages, id, part = "all" }: { packages: 
   if (!state || !row) return null;
   const entry = state.selection?.modules.find((item) => item.id === id);
   // Unpinned included modules follow LancerLogin's pin; without the selection that is unknown.
-  const pinText = !entry && row.official && state.selection ? " · Pinned by LancerLogin" : "";
+  const pinText = followsReleases(state, row) ? " · Follows its own releases" : "";
   // Versions come from the module's published releases; without one, the short commit stands in for the version.
   const status = versionStatus(row);
   const installed = versionOr(row.version, row.commit);
@@ -437,8 +516,8 @@ export function ModuleSourceDetails({ packages, id, part = "all" }: { packages: 
       <summary>Details</summary>
       <div className="module-source-details-body">
         <small className="module-source">{row.source}</small>
-        <small>Commit <code>{short(row.commit)}</code>{row.official ? " · Included with LancerLogin" : ""}{row.selected ? " · Pinned by this installation" : ""}{pinText}</small>
-        {status !== "unavailable" && <small>Latest on Stable: {row.latest?.tag ?? "no published release"}</small>}
+        <small>Commit <code>{short(row.commit)}</code>{row.official ? " · Included with LancerLogin" : ""}{row.selected && !pinText ? " · Pinned by this installation" : ""}{pinText}</small>
+        {status !== "unavailable" && <small>Latest on Stable: {row.skipped ? `${row.skipped.tag} (not offered here)` : row.latest?.tag ?? "no published release"}</small>}
         {row.releasePinVersion && !shipsDifferent && <small>Included with LancerLogin {state.releaseVersion}: {row.releasePinVersion}</small>}
       </div>
     </details>;
@@ -446,6 +525,7 @@ export function ModuleSourceDetails({ packages, id, part = "all" }: { packages: 
   return <>
     {row.notInstalled ? <small>Added but not deployed yet. Apply changes to install it.</small> : <small className="plugin-version">{installed} · <span className="plugin-version-status">{statusText}</span></small>}
     {!row.notInstalled && shipsDifferent && <small className="plugin-release-pin">LancerLogin {state.releaseVersion} ships {row.releasePinVersion}.</small>}
+    {!row.notInstalled && row.skipped && <small className="plugin-release-skipped">{row.skipped.tag} is not offered yet. {row.skipped.reason}</small>}
     {blocked && <small>{blocked}</small>}
     {part === "all" && details}
   </>;
@@ -482,9 +562,21 @@ export function ModuleRepositoryActions({ packages, id, label }: { packages: Mod
   const blocked = entry && !row.official ? removalBlocked(row.phase) : "";
   const target = updateTarget(row);
   const busy = Boolean(packages.updatingAll);
-  const update = !row.notInstalled && <button className={`ui-button${versionStatus(row) === "update" ? " ui-button--primary primary-button" : ""}`} type="button" disabled={!ready || locked || busy} aria-label={target ? `Update ${label} to ${target}` : `Update ${label}`} onClick={() => packages.open({ action: "upgrade", id, source: entry?.source ?? row.source, commit: "", label, installedVersion: row.version, installedCommit: row.commit })}>{target ? `Update to ${target}` : "Update"}</button>;
-  const remove = entry && <button className="ui-button" type="button" disabled={!ready || locked || busy || Boolean(blocked)} aria-label={row.notInstalled ? `Remove pending ${label}` : row.official ? `Use LancerLogin's pin for ${label}` : `Remove ${label}`} onClick={() => packages.open({ action: "remove", id, source: "", commit: "", label })}>{row.official ? "Use LancerLogin's pin" : "Remove"}</button>;
-  return update || remove ? <div className="module-actions module-row-actions">{update}{remove}</div> : null;
+  const follows = followsReleases(state, row);
+  // A module that follows its releases is updated without a change to the private repository, so without the module
+  // management credential; with nothing newer there is nothing to do.
+  const update = follows ? target && <button className="ui-button ui-button--primary primary-button" type="button" disabled={locked || busy || !state.repository} aria-label={`Update ${label} to ${target}`} onClick={() => packages.updateOfficial(`${label} to ${target}`)}>{`Update to ${target}`}</button>
+    : !row.notInstalled && <button className={`ui-button${versionStatus(row) === "update" ? " ui-button--primary primary-button" : ""}`} type="button" disabled={!ready || locked || busy} aria-label={target ? `Update ${label} to ${target}` : `Update ${label}`} onClick={() => packages.open({ action: "upgrade", id, source: entry?.source ?? row.source, commit: "", label, installedVersion: row.version, installedCommit: row.commit })}>{target ? `Update to ${target}` : "Update"}</button>;
+  // Following or holding is the installation's choice for its own entry, committed like any other change. An official
+  // module's entry is a pin of LancerLogin's own choice instead: removing it (below) follows releases again.
+  const installed = versionOr(row.version, row.commit);
+  // Holding names the commit this build runs, which belongs to the source it runs: not offered while the selection
+  // points the module at another source that is not installed yet.
+  const mode = entry && !row.notInstalled && (follows
+    ? entry.source === row.source && <button className="ui-button" type="button" disabled={!ready || locked || busy} aria-label={`Hold ${label} at ${installed}`} onClick={() => packages.open({ action: "upgrade", id, source: entry.source, commit: row.commit, label, installedVersion: row.version, installedCommit: row.commit, follow: "hold", mode: "hold" })}>Hold at this version</button>
+    : !row.official && <button className="ui-button" type="button" disabled={!ready || locked || busy} aria-label={`Follow releases of ${label}`} onClick={() => packages.open({ action: "upgrade", id, source: entry.source, commit: entry.commit, label, installedVersion: entry.commit === row.commit ? row.version : undefined, installedCommit: row.commit, follow: "stable", mode: "follow" })}>Follow releases</button>);
+  const remove = entry && <button className="ui-button" type="button" disabled={!ready || locked || busy || Boolean(blocked)} aria-label={row.notInstalled ? `Remove pending ${label}` : row.official ? follows ? `Use the version of ${label} included with LancerLogin` : `Follow releases of ${label}` : `Remove ${label}`} onClick={() => packages.open({ action: "remove", id, source: "", commit: "", label })}>{row.official ? follows ? "Use included version" : "Follow releases" : "Remove"}</button>;
+  return update || mode || remove ? <div className="module-actions module-row-actions">{update}{mode}{remove}</div> : null;
 }
 
 export function AddModuleButton({ packages }: { packages: ModulePackages }) {
@@ -495,17 +587,17 @@ export function AddModuleButton({ packages }: { packages: ModulePackages }) {
 export function UpdateAllButton({ packages, label }: { packages: ModulePackages; label: (id: string) => string }) {
   const { state, ready, locked, updatingAll } = packages;
   if (!state) return null;
-  const count = updatableRows(state).length;
+  const count = updatableRows(state, Boolean(ready)).length;
   if (count < 2 && !updatingAll) return null;
-  return <button className="ui-button" type="button" disabled={!ready || locked || Boolean(updatingAll)} aria-describedby="module-update-all-help" onClick={() => void packages.updateAll(label)}>{updatingAll ? "Updating…" : `Update all (${count})`}</button>;
+  return <button className="ui-button" type="button" disabled={locked || Boolean(updatingAll)} aria-describedby="module-update-all-help" onClick={() => void packages.updateAll(label)}>{updatingAll ? "Updating…" : `Update all (${count})`}</button>;
 }
 
 /** Whether modules can be added, updated and removed from the dashboard, and the result of the last change. */
 export function ModuleRepositoryStatus({ packages }: { packages: ModulePackages }) {
   const { state, error, notice, ready, locked, updatingAll } = packages;
-  const credentialText = !state ? "" : state.credential.state === "missing" ? "Adding, updating and removing modules from the dashboard is not set up yet. Settings > Updates shows how to add the module management credential." : state.credential.state === "expired" ? "The module management credential (LANCERLOGIN_MODULE_SELECTION_TOKEN) has expired. Replace the production environment secret with a new token, then run the \"Refresh web update credential\" workflow." : !state.repository ? "The private deployment repository is not configured." : `Module changes are committed to ${state.repository}. ${state.credential.expiresAt ? `Credential valid until ${new Date(state.credential.expiresAt).toLocaleDateString()}.` : "The credential has no expiry."}`;
+  const credentialText = !state ? "" : state.credential.state === "missing" ? "Adding, updating and removing modules from the dashboard is not set up yet. Settings > Updates shows how to add the GitHub token." : state.credential.state === "expired" ? "The GitHub token has expired. Create a new one and paste it under Settings > Updates > Setup." : !state.repository ? "The private deployment repository is not configured." : `Module changes are committed to ${state.repository}. ${state.credential.expiresAt ? `Credential valid until ${new Date(state.credential.expiresAt).toLocaleDateString()}.` : "The credential has no expiry."}`;
   // The selection credential is optional: without it the installation works and the selection is edited in the repository.
-  const optionalCredentialText = "Reading and changing the module selection from the dashboard needs the optional module management token, LANCERLOGIN_MODULE_SELECTION_TOKEN. Without it, installed modules keep working; edit lancerlogin.modules.json in the private deployment repository instead. See \"Module management credential\" in docs/MODULE-PLUGINS.md.";
+  const optionalCredentialText = "Reading and changing the module selection from the dashboard needs the optional GitHub token with Actions and Contents: Read and write, pasted under Settings > Updates > Setup. Without it, installed modules keep working; edit lancerlogin.modules.json in the private deployment repository instead. See \"Module management credential\" in docs/MODULE-PLUGINS.md.";
   if (!state && !error && !notice) return null;
   return <div className="module-repository-status">
     {notice && <p className="ui-status settings-notice" data-tone={notice.tone} role={notice.tone === "error" ? "alert" : "status"}>{notice.text}</p>}
@@ -528,7 +620,7 @@ export function ModuleRepositoryStatus({ packages }: { packages: ModulePackages 
  * repository file). Otherwise it stays mounted but hidden, so a committed change can start it.
  */
 export function PendingModuleChanges({ packages }: { packages: ModulePackages }) {
-  const { state, release, ready, updateActive, flow, startSignal, focusRequest, cardStatus } = packages;
+  const { state, release, ready, updateActive, flow, startSignal, focusRequest, cardStatus, officialUpdate } = packages;
   const id = useId();
   const section = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -541,12 +633,15 @@ export function PendingModuleChanges({ packages }: { packages: ModulePackages })
   const ownRequest = cardStatus?.activeRequest?.mode === "modules";
   const reloadable = canReloadPluginChanges(cardStatus?.latestCompletedRequest ?? undefined, pageLoadedAt);
   const recovery = state.pending.length > 0 && !flow;
+  // A newer release of a module that follows its releases can be installed without the module management credential.
+  const officialOffered = updatableRows(state, false).length > 0;
   const visible = recovery || flow || applying || ownRequest || reloadable;
   return <section ref={section} className="plugin-pending" data-state={recovery ? "pending" : "updating"} hidden={!visible} tabIndex={-1} aria-labelledby={`${id}-pending-title`}>
     <h3 id={`${id}-pending-title`}>{recovery ? <>Pending changes <span className="plugin-pending-badge">Not deployed</span></> : "Installing module changes"}</h3>
     {state.pending.length > 0 && <><p className="field-help">{recovery ? "Committed in the private deployment repository and waiting for Apply changes. Installed modules are unchanged until then." : "Back up this installation, then confirm to install:"}</p>
       <ul className="plugin-list">{state.pending.map((change) => <li key={`${change.kind}:${change.id}`} className="plugin-row" data-pending={change.kind}><div><strong>{pendingText[change.kind](change)}</strong>{change.source && <small>{change.source}</small>}</div></li>)}</ul></>}
-    {release && (state.selection || applying) && <WebUpdateCard mode="modules" current={release.worker || state.releaseVersion} served={release.served} running={release.running} converged={release.converged} reloadAvailable={false} available={ready && state.pending.length > 0 && !state.activeUpdate} workflowUrl={release.workflowUrl} startSignal={startSignal} onSignal={packages.signalOutcome} onBegin={packages.began} onStatus={(status: WebUpdateResponse) => { packages.setCardStatus(status); attachPendingEnableRequest(status, state.pending, packages.startedHere); packages.setUpdateActive(Boolean(status.activeRequest && status.activeRequest.state !== "prepared")); }} />}
+    {!state.pending.length && officialUpdate && !recovery && <p className="field-help">Back up this installation, then confirm to install {officialUpdate}.</p>}
+    {release && (state.selection || applying || officialOffered || flow) && <WebUpdateCard mode="modules" current={release.worker || state.releaseVersion} served={release.served} running={release.running} converged={release.converged} reloadAvailable={false} available={(Boolean(ready) && state.pending.length > 0 || officialOffered) && !state.activeUpdate} workflowUrl={release.workflowUrl} startSignal={startSignal} onSignal={packages.signalOutcome} onBegin={packages.began} onStatus={(status: WebUpdateResponse) => { packages.setCardStatus(status); if (status.deferredModules?.length) packages.deferred(status.deferredModules); attachPendingEnableRequest(status, state.pending, packages.startedHere); packages.setUpdateActive(Boolean(status.activeRequest && status.activeRequest.state !== "prepared")); }} />}
   </section>;
 }
 
@@ -579,7 +674,7 @@ export function ModuleMigrationNotice({ onRequired }: { onRequired?: (required: 
     {required.map((module) => <div key={module.id} className="settings-callout module-migration" role="group" aria-labelledby={`migration-${module.id}`}>
       <p id={`migration-${module.id}`}><strong>{module.label} is in use and is now a separate module.</strong></p>
       <p>{module.label} is now installed from its own repository, and updating without it would stop {module.label}. Keep it by adding the module, which carries its data and settings over unchanged, or remove it: turn it off in Settings &gt; Modules, where its data is retained for seven days.</p>
-      {!ready && state && <p className="field-help">{state.credential.state !== "ready" ? "Adding a module from the dashboard needs the module management credential, LANCERLOGIN_MODULE_SELECTION_TOKEN; Setup below shows how to add it. You can instead add the module to lancerlogin.modules.json in the private deployment repository." : "Module changes are locked while a web update is in progress."}</p>}
+      {!ready && state && <p className="field-help">{state.credential.state !== "ready" ? "Adding a module from the dashboard needs the GitHub token; Setup below shows how to add it. You can instead add the module to lancerlogin.modules.json in the private deployment repository." : "Module changes are locked while a web update is in progress."}</p>}
       <div className="module-actions">
         <button className="ui-button ui-button--primary primary-button" type="button" disabled={!ready || !module.plugin} onClick={() => { setNotice(""); setDraft({ action: "add", id: module.id, source: module.plugin!.source, commit: module.plugin!.commit, label: module.label }); }}>Keep {module.label} (add module)</button>
         <a className="ui-button" href="/settings/modules">Remove {module.label}</a>

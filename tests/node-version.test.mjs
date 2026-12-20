@@ -7,7 +7,10 @@ import test from "node:test";
 // node-version-file because adopters copy provision-template.yml, upgrade-web.yml and refresh-web-update-credential.yml
 // into deployment repositories, and several workflows check out their tools under a subdirectory, where a version file
 // path would not resolve.
+// The launcher (lancerlogin.yml) is the one exception. It is copied once and never changes, so it cannot name a version:
+// it reads .node-version from the LancerLogin checkout it is about to run, which this test pins like every other use.
 const workflowDirectory = ".github/workflows";
+const releaseVersionFiles = { "lancerlogin.yml": ["lancerlogin-resolver/.node-version", "lancerlogin-source/.node-version"] };
 
 async function agreedVersion() {
   const version = (await readFile(".node-version", "utf8")).trim();
@@ -30,7 +33,8 @@ function setupNodeSteps(workflow) {
     steps.push({
       line: index + 1,
       versions: [...body.matchAll(/\bnode-version:\s*["']?([^\s,"'}]+)/g)].map((match) => match[1]),
-      versionFile: /\bnode-version-file:/.test(body)
+      versionFile: /\bnode-version-file:/.test(body),
+      versionFiles: [...body.matchAll(/\bnode-version-file:\s*(\S+)/g)].map((match) => match[1])
     });
   }
   return steps;
@@ -46,6 +50,13 @@ test("every workflow setup-node step pins the agreed exact Node version", async 
     assert.equal(steps.length, (workflow.match(/actions\/setup-node@/g) ?? []).length, `${name}: every setup-node use is a parsed step`);
     for (const step of steps) {
       const where = `${name}:${step.line}`;
+      if (releaseVersionFiles[name]) {
+        assert.deepEqual(step.versions, [], `${where}: the launcher names no version of its own`);
+        assert.equal(step.versionFiles.length, 1, where);
+        assert.ok(releaseVersionFiles[name].includes(step.versionFiles[0]), `${where}: reads the version file of a LancerLogin checkout`);
+        checked++;
+        continue;
+      }
       assert.equal(step.versionFile, false, `${where}: use a literal node-version, not node-version-file`);
       assert.deepEqual(step.versions, [version], `${where}: node-version must be exactly ${version}`);
       checked++;
@@ -87,9 +98,9 @@ test("the step parser reports unpinned, floating and file-based versions", () =>
     "          cache: npm"
   ].join("\n");
   assert.deepEqual(setupNodeSteps(workflow), [
-    { line: 5, versions: ["24"], versionFile: false },
-    { line: 7, versions: [], versionFile: false },
-    { line: 8, versions: [], versionFile: true },
-    { line: 11, versions: ["24.22.1"], versionFile: false }
+    { line: 5, versions: ["24"], versionFile: false, versionFiles: [] },
+    { line: 7, versions: [], versionFile: false, versionFiles: [] },
+    { line: 8, versions: [], versionFile: true, versionFiles: [".node-version"] },
+    { line: 11, versions: ["24.22.1"], versionFile: false, versionFiles: [] }
   ]);
 });

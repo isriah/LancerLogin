@@ -92,7 +92,8 @@ function stopTree(child) {
 
 /** Launches scripts/virtual-kiosk.mjs on a port base and state folder, and hands each line it prints to onLine. */
 export function launchStack({ base, state, onLine }) {
-  const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "scripts/virtual-kiosk.mjs", "--reset", "--port-base", String(base), "--state", state], {
+  // Two kiosks: the scenarios use Virtual kiosk 1, and Update all kiosks (kiosk-bulk-update.spec.ts) needs a second.
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "scripts/virtual-kiosk.mjs", "--reset", "--kiosks", "2", "--port-base", String(base), "--state", state], {
     cwd: root, env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
   });
   for (const stream of [child.stdout, child.stderr]) {

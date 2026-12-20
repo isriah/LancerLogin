@@ -1,4 +1,5 @@
 import { KioskScanReviews } from "./kiosk-scan-reviews";
+import { kiosksToUpdate, runKioskUpdates } from "./kiosk-bulk-update";
 import { KioskFingerprintMatch } from "./kiosk-fingerprint-match";
 import { KioskDebugTools } from "./kiosk-debug-tools";
 import { OpenWebKioskOnThisDevice } from "./kiosk-debug-web-kiosk";
@@ -118,6 +119,7 @@ export function KiosksPage({ role, discordConfigured, walkthroughOpen = false, k
   const { path, navigate } = usePath();
   const managing = Boolean(kioskId);
   const [kiosks, setKiosks] = useState<Kiosk[]>([]);
+  const [bulkUpdating, setBulkUpdating] = useState(false);
   const [walkthroughReady, setWalkthroughReady] = useState(false);
   const [notice, setNotice] = useState<Notice>({ message: "Loading kiosk status…", tone: "neutral" });
   useDashboardLoadingOverlay(notice.message === "Loading kiosk status…", "Loading kiosk status…");
@@ -152,9 +154,13 @@ export function KiosksPage({ role, discordConfigured, walkthroughOpen = false, k
   const pinRequests = usePinRequestCounts();
   const latestRelease = formatVersion(release.release?.tag_name);
 
+  // The last notice Update all showed. The 30-second refresh leaves it on screen, so a run's progress and its result,
+  // which names the kiosks it did not start, stay visible however long the run takes; any other notice clears as before.
+  const bulkNotice = useRef("");
   async function load({ preserveNotice = false }: { preserveNotice?: boolean } = {}) {
     const hardware = await api<{ kiosks: Kiosk[] }>("/admin/kiosks");
-    setKiosks(hardware.kiosks); setWalkthroughReady(true); if (!preserveNotice) setNotice({ message: "", tone: "neutral" });
+    setKiosks(hardware.kiosks); setWalkthroughReady(true);
+    if (!preserveNotice) setNotice((current) => current.message && current.message === bulkNotice.current ? current : { message: "", tone: "neutral" });
   }
   useEffect(() => {
     setWalkthroughReady(false);
@@ -208,6 +214,29 @@ export function KiosksPage({ role, discordConfigured, walkthroughOpen = false, k
     catch (error) { setNotice({ message: (error as Error).message, tone: "error" }); }
     finally { setRenameBusy(false); }
   }
+  /** Update all kiosks: one at a time, each only once the one before reports the new release. */
+  const bulkTargets = role === "admin" && !example && release.fresh && !release.checking ? kiosksToUpdate(kiosks, (installed) => kioskUpdateTransition(release.release, installed)) : [];
+  async function updateAllKiosks() {
+    if (bulkUpdating || bulkTargets.length < 2) return;
+    const targets = bulkTargets;
+    if (!window.confirm(`Update ${targets.length} kiosks to ${latestRelease}, one at a time? Each kiosk restarts and cannot take attendance for a few minutes while it updates. Keep this page open until it finishes.`)) return;
+    const show = (next: Notice) => { bulkNotice.current = next.message; setNotice(next); };
+    setBulkUpdating(true);
+    try {
+      const result = await runKioskUpdates({
+        targets,
+        send: async (kiosk) => { await api(`/admin/kiosks/${encodeURIComponent(kiosk.id)}/commands`, { method: "POST", body: JSON.stringify({ command: "install_latest" }) }); },
+        read: async () => { const hardware = await api<{ kiosks: Kiosk[] }>("/admin/kiosks"); setKiosks(hardware.kiosks); return hardware.kiosks; },
+        done: (kiosk) => kioskUpdateTransition(release.release, kiosk.releaseVersion ?? "") === "current",
+        onProgress: (index, kiosk) => show({ message: `Updating kiosk ${index + 1} of ${targets.length}: ${kiosk.name}. The next one starts when it is back on ${latestRelease}.`, tone: "neutral" }),
+      });
+      const done = result.updated.length ? `Updated ${result.updated.join(", ")}. ` : "";
+      show(result.stopped
+        ? { message: `${done}Update all stopped at ${result.stopped.name}: ${result.stopped.reason}${result.remaining.length ? ` Not started: ${result.remaining.join(", ")}.` : ""}`, tone: "error" }
+        : { message: `${done}Every kiosk is on ${latestRelease}.`, tone: "success" });
+      await load({ preserveNotice: true }).catch(() => undefined);
+    } finally { setBulkUpdating(false); }
+  }
   async function retire() { if (!active || example || !window.confirm(`Retire ${active.name}? Its credential will stop working, but its history will remain.`)) return; try { await api(`/admin/kiosks/${encodeURIComponent(active.id)}`, { method: "DELETE", body: JSON.stringify({ confirmation: "RETIRE KIOSK" }) }); setNotice({ message: "Kiosk retired. Other active kiosks continue working.", tone: "success" }); await load({ preserveNotice: true }); } catch (error) { setNotice({ message: (error as Error).message, tone: "error" }); } }
   async function command(type: KioskCommand, label: string, confirmation?: string) { if (!active || example || active.kind === "web" && !webKioskCommands.includes(type) || type === "install_latest" && (!release.fresh || release.checking || !["upgrade", "replace-development"].includes(kioskUpdateTransition(release.release, active.releaseVersion ?? ""))) || confirmation && !window.confirm(confirmation)) return; if (type === "install_latest" && kioskUpdateTransition(release.release, active.releaseVersion ?? "") === "replace-development" && !window.confirm(`Replace development build ${active.releaseVersion} with verified official release ${latestRelease}? Development-only changes may be removed.`)) return; try { await api(`/admin/kiosks/${encodeURIComponent(active.id)}/commands`, { method: "POST", body: JSON.stringify({ command: type, ...(type === "install_latest" && kioskUpdateTransition(release.release, active.releaseVersion ?? "") === "replace-development" ? { replaceDevelopmentBuild: true } : {}) }) }); setNotice({ message: `${label} queued. The kiosk normally receives it within ${active.kind === "web" ? "ten" : "five"} seconds.`, tone: "success" }); } catch (error) { /* A release check GitHub refused or could not answer is not a kiosk fault, so it is a warning. */ setNotice({ message: (error as Error).message, tone: error instanceof ApiError && error.code?.startsWith("kiosk_release_") ? "warning" : "error" }); } }
   async function saveAuthenticationMethod(event: FormEvent) { event.preventDefault(); if (!active || example || authenticationBusy) return; setAuthenticationBusy(true); try { await api(`/admin/kiosks/${encodeURIComponent(active.id)}/authentication-method`, { method: "PATCH", body: JSON.stringify({ authenticationMethod: web ? "member_id" : authenticationMethod, ...(authenticationMethod === "member_id" ? { memberLookup, requirePin, discordCode, ...(discordCode ? { discordCodeBackup } : {}) } : {}) }) }); setNotice({ message: `${methodLabel(authenticationMethod, memberLookup, discordCode)}${authenticationMethod === "member_id" && requirePin ? codeSelected ? " with Require PIN for the backup method" : " with Require PIN" : ""} selected for ${active.name}. It will use this method after its next sync.`, tone: "success" }); await load({ preserveNotice: true }); } catch (error) { setNotice({ message: (error as Error).message, tone: "error" }); } finally { setAuthenticationBusy(false); } }
@@ -235,7 +264,7 @@ export function KiosksPage({ role, discordConfigured, walkthroughOpen = false, k
     {notice.message && <p className="setup-status ui-status kiosk-notice" data-tone={notice.tone} role={notice.tone === "error" ? "alert" : "status"}>{notice.message}</p>}
     <div className="kiosk-grid">
       <article className="task-card kiosk-device-card">
-        {!managing && <div className="kiosk-card-heading" data-walkthrough="kiosk-pairing"><div><h2>Kiosks</h2>{activeKiosks.length > 0 && <p>{activeKiosks.length} active {activeKiosks.length === 1 ? "device" : "devices"}</p>}</div>{role === "admin" && <button className="primary-button" type="button" onClick={() => setPairing(true)}>Add kiosk</button>}</div>}
+        {!managing && <div className="kiosk-card-heading" data-walkthrough="kiosk-pairing"><div><h2>Kiosks</h2>{activeKiosks.length > 0 && <p>{activeKiosks.length} active {activeKiosks.length === 1 ? "device" : "devices"}</p>}</div>{role === "admin" && <div className="kiosk-heading-actions">{(bulkTargets.length > 1 || bulkUpdating) && <button className="ui-button" type="button" disabled={bulkUpdating} onClick={() => void updateAllKiosks()}>{bulkUpdating ? "Updating kiosks…" : `Update all kiosks (${bulkTargets.length})`}</button>}<button className="primary-button" type="button" onClick={() => setPairing(true)}>Add kiosk</button></div>}</div>}
         {example && <p className="ui-status" data-tone="neutral">Example kiosk for this walkthrough. No device is paired; these management controls are disabled.</p>}
         {active && !managing && <div className="kiosk-device-switcher" role="group" aria-label="Active kiosks">{(example ? [active] : activeKiosks).map((kiosk) => {
           const state = kioskHealth(kiosk);

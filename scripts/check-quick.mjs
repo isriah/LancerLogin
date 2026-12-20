@@ -57,7 +57,7 @@ export const deviceTests = new Set(["tests/kiosk-artifacts.test.mjs"]);
 // Plugin pins and composition: a change here also runs `verify:module -- fast <id>` for each affected plugin (which
 // requires the plugin, failing instead of skipping when it can't be fetched) and runs the composition suite.
 const compositionTest = "tests-ts/module-composition.test.ts";
-const compositionFiles = [/^scripts\/(?:official|known)-modules\.json$/, /^tests\/fixtures\/[^/]+\.modules\.json$/, /^module-tests\/[^/]+\.json$/, /^scripts\/(?:compose-modules|test-plugin-sources)\.mjs$/];
+const compositionFiles = [/^scripts\/(?:official|known)-modules\.json$/, /^tests\/fixtures\/[^/]+\.modules\.json$/, /^module-tests\/[^/]+\.json$/, /^scripts\/(?:compose-modules|test-plugin-sources|plugin-core-tests)\.mjs$/];
 export const isCompositionFile = (path) => compositionFiles.some((pattern) => pattern.test(path));
 // Plugin module IDs with the selection each composes (module-tests/<id>.json pluginSelection); main reads the manifests.
 export const pluginModules = { "hour-tracking": "tests/fixtures/official.modules.json", carpool: "tests/fixtures/carpool.modules.json" };

@@ -44,7 +44,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "kiosk-possible-wrong-matches.tsx": { button: 1 },
   "kiosk-reenroll-suggestions.tsx": { button: 1 },
   "kiosk-scan-reviews.tsx": { button: 8, input: 1, select: 3, textarea: 2, summary: 1 },
-  "kiosks-page.tsx": { button: 17, input: 5, select: 4, summary: 4 },
+  "kiosks-page.tsx": { button: 18, input: 5, select: 4, summary: 4 },
   "labels-page.tsx": { button: 22, input: 3, select: 2, summary: 2 },
   "mobile-calendar.tsx": { button: 4, input: 1 },
   "main.tsx": { button: 6, input: 12, select: 1 },
@@ -57,7 +57,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "member-label-controls.tsx": { button: 6, input: 2, textarea: 1 },
   "module-access-grants.tsx": { button: 5 },
   "module-controls.tsx": { button: 5, input: 1 },
-  "plugin-management.tsx": { button: 12, input: 5, summary: 2 },
+  "plugin-management.tsx": { button: 15, input: 7, summary: 2 },
   "module-setup-workspace.tsx": { button: 11, input: 8 },
   "pair-kiosk-dialog.tsx": { button: 6, input: 5 },
   "pin-request-indicator.tsx": { button: 2 },
@@ -79,7 +79,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "user-settings.tsx": { button: 11, input: 9, select: 4, summary: 1 },
   "web-kiosk-pairing.tsx": { button: 1, input: 1 },
   "web-update-card.tsx": { button: 8, summary: 2 },
-  "web-update-setup.tsx": { button: 7, summary: 1 },
+  "web-update-setup.tsx": { button: 8, input: 1, summary: 1 },
 };
 
 test("raw dashboard controls remain in the reviewed UI inventory", async () => {

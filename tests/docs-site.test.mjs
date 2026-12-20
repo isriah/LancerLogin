@@ -201,17 +201,20 @@ test("update guide gives one dashboard procedure and separate kiosk and plugin s
   assert.match(updates, /<strong>Cancel<\/strong> stops before anything changes/);
   assert.match(updates, /the dashboard reloads by itself\. If it does not, choose <strong>Reload updated dashboard<\/strong>/);
   assert.doesNotMatch(updates, /Back up and update to|Download entire-installation backup|I saved this update’s entire-installation backup|Start update to/, "the removed update buttons are not named");
-  // The redesigned Settings > Updates page: a Track menu in the header, a Setup card with one row per token, and the
-  // workflow checks under Diagnostics and manual recovery. The removed controls are not named.
+  // The redesigned Settings > Updates page: a Track menu in the header, a Setup card with one row for the one pasted
+  // GitHub token, and the workflow checks under Diagnostics and manual recovery. The removed controls are not named.
   assert.match(updates, /<strong>Track<\/strong> menu beside <strong>Check for updates<\/strong>/);
   assert.match(updates, /<strong>Switch to Beta<\/strong>/);
-  assert.match(updates, /<strong>Updates from this page<\/strong> \(<code>LANCERLOGIN_WEB_UPDATE_TOKEN<\/code>\) and <strong>Module changes from Settings › Modules<\/strong> \(<code>LANCERLOGIN_MODULE_SELECTION_TOKEN<\/code>\)/);
+  assert.match(updates, /The <strong>Setup<\/strong> card on <span class="ui-path">Settings <span>›<\/span> Updates<\/span> has one row, <strong>GitHub token<\/strong>/);
+  assert.match(updates, /paste the token under <strong>Setup<\/strong>, and choose <strong>Save<\/strong>/);
+  assert.doesNotMatch(updates, /Updates from this page|<strong>Manage<\/strong>/, "the two-row Setup card and its guide are gone");
   assert.match(updates, /<strong>Diagnostics and manual recovery<\/strong> on the <strong>Dashboard<\/strong> card/);
   assert.match(updates, /<strong>Update to v1\.5\.0<\/strong>/);
   assert.doesNotMatch(updates, /Back up and begin update|Save update track|Setup status|Updates <span>›<\/span> Update track|Latest on Stable|Dashboard updates are not set up yet/);
   assert.match(updates, /github\.com\/settings\/personal-access-tokens\/new/);
   assert.match(updates, /Only select repositories/);
-  assert.match(updates, /<strong>Actions<\/strong> to <strong>Read and write<\/strong>/);
+  assert.match(updates, /<strong>Actions<\/strong> and <strong>Contents<\/strong> to <strong>Read and write<\/strong>/);
+  assert.match(updates, /add <a href="setup\.html#production-environment">required reviewers<\/a>/);
   assert.match(updates, /Refresh web update credential/);
   assert.match(updates, /operation <code>upgrade<\/code>/);
   // The token is optional on both tracks: the installation workflow installs a beta too, for an installation on the Beta track.

@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { officialModuleList, overrideName, prepareTestComposition, readTestSelection } from "./test-plugin-sources.mjs";
+import { overlayLedger, restorePluginCoreTests } from "./plugin-core-tests.mjs";
 
 const modes = new Set(["fast", "acceptance"]);
 // Names people use for a module whose manifest ID differs: the Outreach plugin's ID is hour-tracking.
@@ -157,13 +158,38 @@ export function runModuleTests({ root = process.cwd(), mode, moduleId, execute =
   return 0;
 }
 
+/**
+ * Before a module's gate runs, overlay the core-tests/ its plugin carries (scripts/plugin-core-tests.mjs), so the gate runs
+ * the plugin commit's own Core-side tests and manifest rather than Core's copies. The plugin is the one the gate composes:
+ * an override (LANCERLOGIN_<NAME>_PLUGIN_SOURCE/COMMIT), the manifest's plugin selection or Core's official pin. A
+ * first-party module, or a plugin without core-tests/, overlays nothing.
+ */
+export function overlayModuleCoreTests({ root = process.cwd(), moduleId }) {
+  moduleId = moduleAliases[moduleId] ?? moduleId;
+  if (!/^[a-z0-9-]+$/.test(moduleId ?? "")) return;
+  const manifestPath = join(root, "module-tests", `${moduleId}.json`);
+  let pluginSelection;
+  try { pluginSelection = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")).pluginSelection : undefined; } catch { /* discovery reports it */ }
+  const args = [join(root, "scripts", "plugin-core-tests.mjs"), "overlay", "--module", moduleId, ...(typeof pluginSelection === "string" ? ["--compose-selection", pluginSelection] : [])];
+  run(root, `Overlay ${moduleId} plugin Core-side tests`, process.execPath, args);
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  let overlaid = false;
   try {
     const [mode, moduleId, ...extra] = process.argv.slice(2);
     if (extra.length || !mode || mode === "list" && process.argv.slice(2).length > 2 || mode !== "list" && process.argv.slice(2).length !== 2) throw new Error("Usage: node scripts/run-module-tests.mjs list [module] | fast <module> | acceptance <module>");
+    // Set before the overlay starts, so an overlay that fails part way is still undone.
+    overlaid = modes.has(mode);
+    if (overlaid) overlayModuleCoreTests({ moduleId });
     process.exitCode = runModuleTests({ mode, moduleId });
   } catch (error) {
     console.error(error instanceof Error ? error.message : "Module verification failed.");
     process.exitCode = 1;
+  } finally {
+    if (overlaid && existsSync(join(process.cwd(), overlayLedger))) {
+      const restored = restorePluginCoreTests({ root: process.cwd() });
+      console.log(`\nRestored Core's test files after ${restored.length} overlaid plugin file(s)`);
+    }
   }
 }

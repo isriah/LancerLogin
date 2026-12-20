@@ -11,6 +11,7 @@ Every release tag must have a matching `vX.Y.Z.md` or `vX.Y.Z-beta.N.md` file in
 
 ## LancerLogin 2 beta releases
 
+- [v2.1.0-beta.23](v2.1.0-beta.23.md) - Modules update on their own releases, one GitHub token pasted in Settings, one LancerLogin workflow, and Update all kiosks
 - [v2.1.0-beta.22](v2.1.0-beta.22.md) - Outreach 1.5.0: Discord forms, check-in and check-out, and corrections approved in one click
 - [v2.1.0-beta.21](v2.1.0-beta.21.md) - One-click contest review, password reset in Settings > Access, and Discord buttons, menus and forms for plugins
 - [v2.1.0-beta.20](v2.1.0-beta.20.md) - No visible changes; test updates that the next Outreach release is verified against

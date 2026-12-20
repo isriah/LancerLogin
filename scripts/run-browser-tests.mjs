@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { browserGroups, parsePart, partitionGroup, specsForGroup } from "./browser-groups.mjs";
 import { prepareTestComposition, readTestSelection } from "./test-plugin-sources.mjs";
+import { overlayComposedPlugins } from "./plugin-core-tests.mjs";
 
 const workspace = process.cwd();
 const seed = Number.parseInt(createHash("sha256").update(workspace).digest("hex").slice(0, 8), 16);
@@ -14,6 +15,7 @@ const playwrightCli = join(workspace, "node_modules", "playwright", "cli.js");
 
 // --compose-selection <file> composes a test plugin selection (file:// sources allowed) into this checkout before the run
 // and restores the plugin-free defaults afterwards, so specs exercise the dashboard exactly as a composed build serves it.
+// A composed plugin's core-tests/ is overlaid for the run, so its own versions of its specs run.
 // Public https pins are fetched anonymously; private ones need LANCERLOGIN_PLUGIN_TOKEN or a local plugin checkout (see test-plugin-sources.mjs).
 //
 // --group <core|plugin|integration> runs one release-gate group from tests-browser/groups.json (see browser-groups.mjs).
@@ -48,7 +50,6 @@ const groupSpecs = () => {
 // Vite dev server (the local default).
 const serverOption = takeOption(partOption.args, "--server");
 if (serverOption.value && !["build", "dev"].includes(serverOption.value)) throw new Error("--server needs build or dev");
-const playwrightArgs = group ? [...serverOption.args, ...groupSpecs()] : serverOption.args;
 const compose = (extra, env = process.env) => spawnSync(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", join(workspace, "scripts", "compose-modules.mjs"), ...extra], { stdio: "inherit", env });
 if (selection) {
   const { modules, officialModules } = readTestSelection(selection, workspace);
@@ -64,6 +65,23 @@ if (selection) {
     console.error("Module composition failed; no browser specs ran.");
     process.exit(1);
   }
+  // Composed plugins that carry core-tests/ replace Core's copies of their specs and fixtures (plugin-core-tests.mjs);
+  // the --restore above and below removes them again.
+  try {
+    overlayComposedPlugins({ root: workspace, log: (line) => console.log(line) });
+  } catch (error) {
+    compose(["--restore"]);
+    console.error(`Plugin Core-side tests could not be overlaid; no browser specs ran. ${error instanceof Error ? error.message : error}`);
+    process.exit(1);
+  }
+}
+// Group specs are read after the overlay, which may add a plugin's spec files.
+let playwrightArgs;
+try {
+  playwrightArgs = group ? [...serverOption.args, ...groupSpecs()] : serverOption.args;
+} catch (error) {
+  if (selection) compose(["--restore"]);
+  throw error;
 }
 
 const child = spawn(process.execPath, [playwrightCli, "test", ...playwrightArgs], {

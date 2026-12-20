@@ -2,8 +2,10 @@ import { attendanceDisableCalendar, attendanceDisableCalendarStatement, type Att
 import { createSessionCodec, passwordHashFromCredential } from "../runtime-security.ts";
 import { bootstrapClaimKey, clearFailedLogins, lockActive, recordFailedLogin, setupResetCookie, setupResetGrantKey } from "../auth-protection.ts";
 import { encryptIntegration } from "../integration-crypto.ts";
-import { WebUpdateError, prepareWebUpdate, startWebUpdate, webUpdateStatus, webUpdateMaintenance, updateRepositoryFiles, recheckUpdateSetup } from "../web-updates.ts";
-import { commitPluginChange, currentSelectionSha, freshUntil, lookupPluginRelease, pluginManagementState, requireNoModuleMigration, reviewPluginChange, selectionCredentialState } from "../plugin-selection.ts";
+import { WebUpdateError, prepareWebUpdate, startWebUpdate, webUpdateStatus, webUpdateMaintenance, updateRepositoryFiles, recheckUpdateSetup, updateWorkflowUrl } from "../web-updates.ts";
+import { CredentialSaveError, refreshContentsAccess, removeGitHubCredential, saveGitHubCredential, withGitHubCredentials } from "../github-credential-store.ts";
+import { credentialRejected } from "../github-credential.ts";
+import { commitPluginChange, currentSelectionSha, freshUntil, lookupPluginRelease, pluginManagementState, requireNoModuleMigration, readSelection, resolveReleasePins, reviewPluginChange, selectionCredentialState, type SelectionSnapshot } from "../plugin-selection.ts";
 import { discoveryForChannel } from "../release-discovery.ts";
 import { readUpdateChannel, changeUpdateChannel } from "../update-channel.ts";
 import { pinRequestCounts, type PinRequestCounts } from "../member-pins.ts";
@@ -171,14 +173,15 @@ export async function moduleSetup(request: Request, env: Env, moduleId: string):
 export async function updateInfo(request: Request, env: Env): Promise<Response> {
   await requireRole(request, env, ["admin"]);
   const repository = env.UPDATE_REPOSITORY && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(env.UPDATE_REPOSITORY) && env.UPDATE_REPOSITORY.toLowerCase() !== "isriah/lancerlogin" ? env.UPDATE_REPOSITORY : undefined;
-  const workflowUrl = repository ? `https://github.com/${repository}/actions/workflows/upgrade-web.yml` : env.UPDATE_WORKFLOW_URL;
+  const workflowUrl = repository ? updateWorkflowUrl(repository, env) : env.UPDATE_WORKFLOW_URL;
   // No workflow address is an ordinary answer: the dashboard reads this on every page to know the running release, and
   // Settings > Updates explains that dashboard updates are not set up.
   return response({ releaseVersion: env.RELEASE_VERSION ?? "development", ...(workflowUrl ? { workflowUrl } : {}) });
 }
-export async function discoverRelease(request: Request, env: Env): Promise<Response> {
-  await requireRole(request, env, ["admin"]);
-  const { channel } = await readUpdateChannel(env);
+export async function discoverRelease(request: Request, bare: Env): Promise<Response> {
+  await requireRole(request, bare, ["admin"]);
+  // Together, so the token's D1 read (at most once a minute per isolate) adds no round trip of its own.
+  const [env, { channel }] = await Promise.all([withGitHubCredentials(bare), readUpdateChannel(bare)]);
   // Settings > Updates > Check for updates asks for a GitHub read now; the discovery decides whether it may (see check).
   const force = new URL(request.url).searchParams.get("refresh") === "now";
   const discovery = discoveryForChannel(channel);
@@ -197,9 +200,18 @@ export async function updateChannel(request: Request, env: Env): Promise<Respons
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new HttpError(400, "Invalid update setting");
   return response(await changeUpdateChannel(env, input, principal.userId));
 }
-export async function webUpdates(request: Request, env: Env): Promise<Response> {
-  const principal = await requireRole(request, env, ["admin"]);
-  if (request.method === "GET") return response(await webUpdateStatus(env));
+/** Names each module release of an update request with the module's label, for the dashboard to show. */
+function withModuleLabels<T extends { request: unknown; activeRequest: unknown; latestCompletedRequest: unknown }>(view: T): T {
+  const label = (id: string) => bundledModuleRegistry.modules.find((module) => module.id === id)?.label ?? id;
+  const named = (request: unknown) => request && typeof request === "object" && Array.isArray((request as { moduleReleases?: unknown }).moduleReleases)
+    ? { ...request, moduleReleases: (request as { moduleReleases: Array<{ id: string; tag: string }> }).moduleReleases.map((plugin) => ({ ...plugin, label: label(plugin.id) })) } : request;
+  const deferred = (view as { deferredModules?: Array<{ id: string }> }).deferredModules;
+  return { ...view, request: named(view.request), activeRequest: named(view.activeRequest), latestCompletedRequest: named(view.latestCompletedRequest), ...(deferred ? { deferredModules: deferred.map((plugin) => ({ ...plugin, label: label(plugin.id) })) } : {}) };
+}
+export async function webUpdates(request: Request, bare: Env): Promise<Response> {
+  const principal = await requireRole(request, bare, ["admin"]);
+  const env = await withGitHubCredentials(bare, { fresh: true });
+  if (request.method === "GET") return response(withModuleLabels(await webUpdateStatus(env)));
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Web updates require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 2_048);
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new HttpError(400, "Invalid web update request");
@@ -209,18 +221,27 @@ export async function webUpdates(request: Request, env: Env): Promise<Response> 
     if (keys.length && (keys.length !== 1 || input.mode !== "modules")) throw new HttpError(400, "Prepare accepts no release or deployment parameters");
     const mode = input.mode === "modules" ? "modules" : "release";
     // Pin the plugin selection when the selection credential is available; plugin changes always require it.
-    const selectionSha = mode === "modules" || selectionCredentialState(env).state === "ready" ? () => currentSelectionSha(env) : undefined;
-    return response(await prepareWebUpdate(env, principal.userId, { mode, selectionSha, guard: () => requireNoModuleMigration(env) }));
+    // The selection is read from GitHub once and shared by the guard, the pinned blob and the followed entries.
+    let snapshot: Promise<SelectionSnapshot> | undefined;
+    // A failed read is not kept: the next caller in this preparation reads again, as each did before the read was shared.
+    const read = () => snapshot ??= readSelection(env).catch((error) => { snapshot = undefined; throw error; });
+    const readable = selectionCredentialState(env).state === "ready";
+    const selectionSha = mode === "modules" || readable ? () => currentSelectionSha(env, read) : undefined;
+    // Plugins that follow their own releases: official ones, and the selection's followed entries. Without a readable
+    // selection the followed entries are the ones this build was composed from.
+    const releasePins = async (targetVersion: string) => resolveReleasePins(env, targetVersion, undefined, readable ? (await read()).document : null);
+    return response(withModuleLabels(await prepareWebUpdate(env, principal.userId, { mode, selectionSha, guard: () => requireNoModuleMigration(env, undefined, read), releasePins })));
   }
-  return response(await startWebUpdate(env, input, principal.userId), 202);
+  return response(withModuleLabels(await startWebUpdate(env, input, principal.userId)), 202);
 }
 /**
  * Settings > Updates > Setup status: proposes the installed release's workflow files in a pull request in the deployment
  * repository. Like preparing a web update it needs an Admin and the dashboard origin. It needs no fresh re-authentication:
  * nothing changes until the installer reviews and merges the pull request on GitHub, which GitHub authenticates itself.
  */
-export async function repositoryFiles(request: Request, env: Env): Promise<Response> {
-  const principal = await requireRole(request, env, ["admin"]);
+export async function repositoryFiles(request: Request, bare: Env): Promise<Response> {
+  const principal = await requireRole(request, bare, ["admin"]);
+  const env = await withGitHubCredentials(bare, { fresh: true });
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Repository file updates require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 1_024);
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length) throw new HttpError(400, "Repository file updates accept no parameters");
@@ -234,19 +255,50 @@ export async function recheckSetup(request: Request, env: Env): Promise<Response
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Setup checks require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 1_024);
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length) throw new HttpError(400, "Setup checks accept no parameters");
-  return response({ setup: await recheckUpdateSetup(env) });
+  // A token saved without Contents may have been given it on GitHub since: ask again, so nothing needs pasting again.
+  await refreshContentsAccess(env, { force: true });
+  return response({ setup: await recheckUpdateSetup(await withGitHubCredentials(env, { fresh: true })) });
 }
-export async function pluginManagement(request: Request, env: Env, action: "state" | "review" | "change" | "reauthenticate" | "reauthenticate/params" | "release"): Promise<Response> {
-  const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
+/**
+ * Settings > Updates > Setup: PUT saves the pasted GitHub token, DELETE removes it. A signed-in Admin on the exact
+ * dashboard origin is enough, as for module changes; a JSON body is required so a cross-site form cannot send either.
+ * The token is verified against GitHub before it is stored and is never part of a response, a log line or the audit entry
+ * (the table's trigger records who saved or removed it and its expiry).
+ */
+export async function updateCredential(request: Request, env: Env): Promise<Response> {
+  const principal = await requireRole(request, env, ["admin"]);
+  if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Changing the GitHub token requires the dashboard origin");
+  const input = await parseJson<unknown>(request, 2_048);
+  try {
+    if (request.method === "DELETE") {
+      if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length) throw new HttpError(400, "Removing the GitHub token accepts no parameters");
+      return response({ removed: true, ...await removeGitHubCredential(env, principal.userId) });
+    }
+    return response({ saved: true, ...await saveGitHubCredential(env, input, principal.userId) });
+  } catch (error) { if (error instanceof CredentialSaveError) throw new WebUpdateError(error.status, error.code, error.message); throw error; }
+}
+export async function pluginManagement(request: Request, bare: Env, action: "state" | "review" | "change" | "reauthenticate" | "reauthenticate/params" | "release"): Promise<Response> {
+  const principal = await requireRole(request, bare, ["admin"]); const db = requireDatabase(bare);
+  // Re-authentication never reaches GitHub, so it does not read the token.
+  let env = action.startsWith("reauthenticate") ? bare : await withGitHubCredentials(bare, { fresh: true });
+  // A pasted token saved without Contents leaves module changes with the earlier module token. Before that token's
+  // absence, expiry or rejection fails a request, ask GitHub whether the pasted token has been given Contents since.
+  const unusable = (code?: string) => ["selection_credential_required", "selection_credential_expired", "selection_credential_rejected", "selection_credential_permission"].includes(code ?? "");
+  const pastedMayServe = async () => env.githubCredential?.source === "stored" && env.githubCredential.savedWithoutContents && await refreshContentsAccess(bare) ? (env = await withGitHubCredentials(bare, { fresh: true }), true) : false;
+  if (["state", "review", "change"].includes(action) && env.githubCredential?.savedWithoutContents && (env.githubCredential.selection !== "legacy" || selectionCredentialState(env).state !== "ready" || Boolean(env.MODULE_SELECTION_TOKEN && credentialRejected("selection", env.MODULE_SELECTION_TOKEN)))) await pastedMayServe();
+  const retried = async <T>(run: () => Promise<T>): Promise<T> => {
+    try { return await run(); }
+    catch (error) { if (error instanceof WebUpdateError && unusable(error.code) && await pastedMayServe()) return run(); throw error; }
+  };
   if (action === "state") return response(await pluginManagementState(env));
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Plugin changes require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 4_096);
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new HttpError(400, "Invalid plugin request");
-  if (action === "review") return response(await reviewPluginChange(env, input, undefined, principal));
+  if (action === "review") return response(await retried(() => reviewPluginChange(env, input, undefined, principal)));
   if (action === "release") return response(await lookupPluginRelease(input, env));
   if (action === "reauthenticate/params") return response(await reauthenticationParams(env, principal.userId, input));
   // A signed-in Admin on the dashboard origin commits a reviewed module change; no fresh re-authentication (2026-11-28).
-  if (action === "change") return response(await commitPluginChange(env, principal, input), 201);
+  if (action === "change") return response(await retried(() => commitPluginChange(env, principal, input)), 201);
   // Fresh re-authentication with the Admin's own local password replaces the session with a newly authenticated one.
   // Only module access grants in Settings > Modules need it now; `purpose` only labels the audit entry.
   // The browser proves the password with K from /admin/plugins/reauthenticate/params, plus the password once for a legacy row.

@@ -20,7 +20,8 @@ const productionTimers = process.env.LANCERLOGIN_VIRTUAL_TIMERS === "production"
 export const scanDebounceMs = productionTimers ? productionScanDebounceMs : virtualTiming.scanDebounceMs;
 
 export async function status(request: APIRequestContext): Promise<PanelStatus> { return (await request.get(`${panel()}/api/status`)).json(); }
-export async function kiosk(request: APIRequestContext) { return (await status(request)).kiosks[0]; }
+/** Virtual kiosk 1 by default; the stack runs two, and Virtual kiosk 2 (index 1) is used only by the Update all kiosks scenarios. */
+export async function kiosk(request: APIRequestContext, index = 0) { return (await status(request)).kiosks[index]!; }
 export async function panelPost(request: APIRequestContext, path: string, data: object = {}) {
   const response = await request.post(`${panel()}${path}`, { data });
   expect(response.ok(), await response.text()).toBe(true);
@@ -32,13 +33,13 @@ export async function panelPost(request: APIRequestContext, path: string, data: 
  * starts from a ready kiosk instead of failing on whatever the last one left behind. A kiosk that never becomes ready
  * fails the scenario here, naming the check that did not pass.
  */
-export async function kioskReady(request: APIRequestContext, timeoutMs = 30_000) {
+export async function kioskReady(request: APIRequestContext, timeoutMs = 30_000, index = 0) {
   const deadline = Date.now() + timeoutMs;
   let failing = "";
   do {
     // The panel reads the local Worker for its status, so a stalled Worker shows here instead of as a hung scenario.
     const response = await request.get(`${panel()}/api/status`, { timeout: 5_000 }).catch(() => undefined);
-    const current = response?.ok() ? ((await response.json()) as PanelStatus).kiosks[0] : undefined;
+    const current = response?.ok() ? ((await response.json()) as PanelStatus).kiosks[index] : undefined;
     failing = !current ? "the control panel, which reads the local Worker, did not answer within 5 s"
       : !current.running ? "its kiosk service is not running"
       : !current.serviceReachable ? `its kiosk service does not answer on its own port (${current.url})`
@@ -48,7 +49,7 @@ export async function kioskReady(request: APIRequestContext, timeoutMs = 30_000)
     if (!failing) return;
     await new Promise((resolveWait) => setTimeout(resolveWait, 500));
   } while (Date.now() < deadline);
-  throw new Error(`Virtual kiosk 1 was not ready within ${Math.round(timeoutMs / 1000)} s: ${failing}.`);
+  throw new Error(`Virtual kiosk ${index + 1} was not ready within ${Math.round(timeoutMs / 1000)} s: ${failing}.`);
 }
 
 // One Admin session for the whole run: the Worker allows 30 sign-ins per address in 10 minutes, and the suite calls
@@ -105,12 +106,12 @@ export const checkoutRelease = (JSON.parse(readFileSync("package.json", "utf8"))
  * (Require PIN is refused for a Pi kiosk that reports a release from before member PINs). Returns the release it
  * reported before. The virtual kiosk starts on an old release, and a virtual update moves it to the latest stable one.
  */
-export async function reportRelease(request: APIRequestContext, release: string) {
+export async function reportRelease(request: APIRequestContext, release: string, index = 0) {
   const api = await adminApi(request);
-  const { kioskId, starts, release: previous } = await kiosk(request);
-  await panelPost(request, "/api/kiosks/0/system", { release });
-  await panelPost(request, "/api/kiosks/0/restart");
-  await expect.poll(async () => { const current = await kiosk(request); return current.running && current.starts > starts; }, { timeout: 30_000 }).toBe(true);
+  const { kioskId, starts, release: previous } = await kiosk(request, index);
+  await panelPost(request, `/api/kiosks/${index}/system`, { release });
+  await panelPost(request, `/api/kiosks/${index}/restart`);
+  await expect.poll(async () => { const current = await kiosk(request, index); return current.running && current.starts > starts; }, { timeout: 30_000 }).toBe(true);
   await expect.poll(async () => (await api.get("/admin/kiosks")).kiosks.find((item: { id: string }) => item.id === kioskId)?.releaseVersion, { timeout: 60_000 }).toBe(release);
   return previous;
 }

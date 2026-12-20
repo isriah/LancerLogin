@@ -2433,6 +2433,8 @@ test("a report tab's × asks before unpinning, Cancel and Escape keep it, and no
   await expect(close).toBeFocused();
   expect(writes).toEqual([]);
   await page.keyboard.press("Enter");
+  // Tab moves on from Cancel only once the dialog has opened and taken focus.
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(dialog.getByRole("button", { name: "Unpin report" })).toBeFocused();
   await page.keyboard.press("Enter");

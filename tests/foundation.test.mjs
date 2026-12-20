@@ -336,7 +336,7 @@ test("provisioning workflow is adopter-gated and account-neutral", async () => {
 const maintainerGuard = String.raw`github\.repository == 'isriah\/LancerLogin'`;
 test("maintainer-only workflows are named as such and never run in an adopter repository", async () => {
   const { readdir } = await import("node:fs/promises");
-  const adopterWorkflows = { "provision-template.yml": "Install or upgrade LancerLogin", "upgrade-web.yml": "Upgrade LancerLogin web (update channels v2)", "refresh-web-update-credential.yml": "Refresh web update credential" };
+  const adopterWorkflows = { "lancerlogin.yml": "LancerLogin", "provision-template.yml": "Install or upgrade LancerLogin", "upgrade-web.yml": "Upgrade LancerLogin web (update channels v2)", "refresh-web-update-credential.yml": "Refresh web update credential" };
   const maintainerRepository = /github\.repository == 'isriah\/LancerLogin'/;
   for (const file of await readdir(".github/workflows")) {
     const workflow = (await readFile(`.github/workflows/${file}`, "utf8")).replace(/\r\n/g, "\n");

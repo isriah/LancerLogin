@@ -39,6 +39,8 @@ async function readRepositoryWith(token, repo, request, { rejected, denied }) {
   return { repository: await response.json(), expiresAt, get: async (path) => (await get(path)).json() };
 }
 
+/** The workflows the dashboard can start an update through, in the order it prefers them. */
+export const updateWorkflowFiles = Object.freeze(["lancerlogin.yml", "upgrade-web.yml"]);
 /** Returns the dispatch token's expiry (undefined when the token does not expire). */
 export async function verifyDispatchCredential(env, request = fetch) {
   const repo = env.LANCERLOGIN_UPDATE_REPOSITORY;
@@ -46,10 +48,15 @@ export async function verifyDispatchCredential(env, request = fetch) {
   if (!env.LANCERLOGIN_WEB_UPDATE_TOKEN) throw new Error("dispatch_credential_required");
   const { repository, expiresAt, get } = await readRepositoryWith(env.LANCERLOGIN_WEB_UPDATE_TOKEN, repo, request, { rejected: "dispatch_credential_rejected", denied: "dispatch_credential_access_denied" });
   if (repository.private !== true) throw new Error("private_repository_required");
-  const workflow = await get("/actions/workflows/upgrade-web.yml");
-  if (workflow.state !== "active" || workflow.path !== ".github/workflows/upgrade-web.yml") throw new Error("reviewed_workflow_required");
+  // The dashboard starts updates through the launcher (lancerlogin.yml) when it is active, otherwise through the earlier
+  // upgrade-web.yml. Either one is enough; a missing launcher is not an error.
   // GitHub read preflight cannot prove Actions write; the installer must grant that permission.
-  return { expiresAt };
+  for (const file of updateWorkflowFiles) {
+    let workflow;
+    try { workflow = await get(`/actions/workflows/${file}`); } catch (error) { if (file === updateWorkflowFiles.at(-1) || error.message === "dispatch_credential_rejected") throw error; continue; }
+    if (workflow.state === "active" && workflow.path === `.github/workflows/${file}`) return { expiresAt };
+  }
+  throw new Error("reviewed_workflow_required");
 }
 /**
  * The optional plugin selection credential lets the Worker commit lancerlogin.modules.json for dashboard plugin management.
@@ -108,7 +115,7 @@ export const credentialHelp = (env = {}) => ({
   dispatch_credential_required: `LANCERLOGIN_WEB_UPDATE_TOKEN is not set: create a fine-grained token scoped to this repository with Actions: Read and write, store it as the production environment secret LANCERLOGIN_WEB_UPDATE_TOKEN, then run Refresh web update credential (${secretsWorkflow(env)}).`,
   dispatch_credential_rejected: "The GitHub token for dashboard updates has expired or been revoked: create a new fine-grained token, replace LANCERLOGIN_WEB_UPDATE_TOKEN, then run Refresh web update credential.",
   dispatch_credential_access_denied: "LANCERLOGIN_WEB_UPDATE_TOKEN cannot read this repository: give the fine-grained token access to this repository with Actions: Read and write, then run this workflow again.",
-  reviewed_workflow_required: "The Upgrade LancerLogin web workflow (.github/workflows/upgrade-web.yml) is missing or disabled in this repository: restore and enable it on main, then run this workflow again.",
+  reviewed_workflow_required: "Neither update workflow is active in this repository: restore and enable .github/workflows/lancerlogin.yml (or the earlier .github/workflows/upgrade-web.yml) on main, then run this workflow again.",
   selection_credential_must_be_distinct: "LANCERLOGIN_MODULE_SELECTION_TOKEN must be a separate token from LANCERLOGIN_WEB_UPDATE_TOKEN: create a second fine-grained token with Contents: Read and write on only this repository.",
   selection_credential_rejected: "The GitHub token for plugin management has expired or been revoked: create a new fine-grained token, replace LANCERLOGIN_MODULE_SELECTION_TOKEN, then run Refresh web update credential.",
   selection_credential_access_denied: "LANCERLOGIN_MODULE_SELECTION_TOKEN cannot read this repository's main branch: give the fine-grained token access to this repository with Contents: Read and write, then run this workflow again.",

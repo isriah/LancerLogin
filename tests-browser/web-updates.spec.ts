@@ -404,109 +404,169 @@ test("an older completed update stays in history while current release notes and
 });
 
 const repository = "example/private-install";
-const readiness = (overrides: Partial<UpdateSetup> = {}): UpdateSetup => ({ repository, dispatchCredential: { state: "ready", expiresAt: null }, selectionCredential: { state: "ready", expiresAt: null }, controller: "current", ...overrides });
+type SetupToken = NonNullable<UpdateSetup["credential"]>;
+/** The one GitHub token as the Worker reports it: pasted, ready and without an expiry unless a test says otherwise. */
+const tokenState = (overrides: Partial<SetupToken> = {}): SetupToken => ({ state: "ready", expiresAt: null, source: "stored", verifiedAt: "2026-12-18T10:00:00.000Z", removed: false, unreadable: false, moduleChanges: "ready", ...overrides });
+const noToken = tokenState({ state: "missing", source: "none", verifiedAt: null, moduleChanges: "not_set_up" });
+const missing = { state: "missing" as const, expiresAt: null };
+const readiness = (overrides: Partial<UpdateSetup> = {}): UpdateSetup => ({ repository, credential: tokenState(), dispatchCredential: { state: "ready", expiresAt: null }, selectionCredential: { state: "ready", expiresAt: null }, controller: "current", ...overrides });
+const notSetUp = (overrides: Partial<UpdateSetup> = {}) => readiness({ credential: noToken, dispatchCredential: missing, selectionCredential: missing, ...overrides });
 const setupPanel = (page: Page) => page.getByRole("region", { name: "Setup", exact: true });
-const setupRow = (page: Page, name: string) => setupPanel(page).locator(".update-token-row").filter({ has: page.getByText(name, { exact: true }) });
-const updatesRow = "Updates from this page"; const modulesRow = "Module changes from Settings › Modules";
-const guide = (page: Page) => setupPanel(page).getByRole("group", { name: "Set up GitHub tokens" });
+const tokenRow = (page: Page) => setupPanel(page).locator(".update-token-row");
+const tokenBadge = (page: Page) => tokenRow(page).locator(".update-setup-badge");
+const setupPill = (page: Page) => setupPanel(page).locator(".update-setup-count");
+const tokenField = (page: Page) => setupPanel(page).locator("#update-token-field");
+const tokenLabel = (page: Page) => setupPanel(page).locator("label[for='update-token-field']");
+const tokenSteps = (page: Page) => setupPanel(page).getByRole("list", { name: "Steps to create the token" }).getByRole("listitem");
+const saveButton = (page: Page) => setupPanel(page).getByRole("button", { name: "Save", exact: true });
+const removeButton = (page: Page) => setupPanel(page).getByRole("button", { name: "Remove", exact: true });
 /** Workflow checks sit under Diagnostics and manual recovery. */
 const checksRow = (page: Page, name: string) => page.locator(".update-workflow-checks .update-setup-row").filter({ has: page.getByText(name, { exact: true }) });
+// Synthetic: shaped like a GitHub token, never a real one.
+const syntheticToken = "github_pat_SYNTHETIC0000000000000000000000paste";
 
-test("without the optional dashboard update credential, Updates points to Setup and the workflow instead of an error", async ({ page }) => {
-  const state = await setup(page); state.readiness = readiness({ dispatchCredential: { state: "missing", expiresAt: null }, selectionCredential: { state: "missing", expiresAt: null }, controller: "unknown" });
+test("without the optional GitHub token, Updates points to Setup and the workflow instead of an error", async ({ page }) => {
+  // A new installation: the launcher deployed its Worker, so it is known to be on the launcher before any token exists.
+  const state = await setup(page); state.readiness = notSetUp({ controller: "unknown", workflow: "launcher" });
   await page.goto("/settings/updates");
   const card = page.locator(".web-update-card");
   await expect(pill(page)).toHaveText("Update available");
   const pointer = card.locator(".update-not-set-up-pointer");
-  await expect(pointer).toHaveText(/To install it from this page, set up the dashboard update token under Setup, or run the "Install or upgrade LancerLogin" workflow with operation "upgrade" in the deployment repository\./);
-  await expect(pointer.getByRole("link", { name: "Run Install or upgrade LancerLogin" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/provision-template.yml`);
-  // No update action until the credential is set up; nothing is an error.
+  await expect(pointer).toHaveText(/To install it from this page, paste a GitHub token under Setup, or run the "LancerLogin" workflow with operation "upgrade" in the deployment repository\./);
+  await expect(pointer.getByRole("link", { name: "Run the LancerLogin workflow" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/lancerlogin.yml`);
+  await expect(page.getByText(/Install or upgrade LancerLogin|Refresh web update credential|upgrade-web\.yml/)).toHaveCount(0);
+  // No update action until the token is set up; nothing is an error.
   await expect(page.getByRole("button", { name: /^Update to / })).toHaveCount(0);
   await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
   await expect(page.locator(".settings-notice")).toHaveCount(0);
+  await expect(setupPanel(page)).toContainText("Required reviewers on the repository's production environment are the complete protection");
   await pointer.getByRole("link", { name: "Setup", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Setup", exact: true })).toBeFocused();
-  // Setup: one row per token, each with its pill and Set up.
-  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("0 of 2 set up");
-  await expect(setupPanel(page)).toContainText('Both are optional. Without them, run the "Install or upgrade LancerLogin" workflow for updates and edit lancerlogin.modules.json for modules.');
-  for (const name of [updatesRow, modulesRow]) { await expect(setupRow(page, name).locator(".update-setup-badge")).toHaveText("Not set up"); await expect(setupRow(page, name).getByRole("button", { name: "Set up" })).toBeVisible(); }
-  await expect(setupRow(page, updatesRow)).toContainText("Dashboard update token");
-  await expect(setupRow(page, modulesRow)).toContainText("Module management token");
-  // Set up opens one shared guide: six steps once, and a table of what differs.
-  const opener = setupRow(page, updatesRow).getByRole("button", { name: "Set up" });
-  await opener.click();
-  await expect(guide(page)).toHaveCount(1); await expect(guide(page).getByRole("heading", { name: "Set up GitHub tokens" })).toBeFocused();
-  await expect(opener).toHaveAttribute("aria-expanded", "true");
-  const steps = guide(page).getByRole("list", { name: "Steps to set up a GitHub token" }).getByRole("listitem");
-  await expect(steps).toHaveCount(6);
-  await expect(steps.nth(2)).toHaveText("Under Repository permissions, set the permission in the table to Read and write.");
-  await expect(steps.nth(4)).toContainText("In the deployment repository's production environment, add it as an environment secret with the name in the table.");
-  await expect(steps.nth(5)).toContainText("Run the \"Refresh web update credential\" workflow, then choose Check again here.");
-  await expect(guide(page).getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
-  await expect(guide(page).getByRole("link", { name: "Open the deployment repository's environments" })).toHaveAttribute("href", `https://github.com/${repository}/settings/environments`);
-  await expect(guide(page).getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
-  const table = guide(page).getByRole("table", { name: "How the two tokens differ" });
-  await expect(table.getByRole("row", { name: /Updates/ })).toContainText("Actions: Read and write");
-  await expect(table.getByRole("row", { name: /Updates/ })).toContainText("LANCERLOGIN_WEB_UPDATE_TOKEN");
-  await expect(table.getByRole("row", { name: /Modules/ })).toContainText("Contents: Read and write");
-  await expect(table.getByRole("row", { name: /Modules/ })).toContainText("LANCERLOGIN_MODULE_SELECTION_TOKEN");
-  await expect(guide(page)).toContainText("Use two separate tokens.");
-  // The other row's Set up shows the same guide, not a second one.
-  await setupRow(page, modulesRow).getByRole("button", { name: "Set up" }).click(); await expect(guide(page)).toHaveCount(1);
-  await setupRow(page, updatesRow).getByRole("button", { name: "Set up" }).click();
-  await guide(page).getByRole("button", { name: "Close" }).click();
-  await expect(guide(page)).toHaveCount(0); await expect(opener).toBeFocused();
-  // Workflow checks moved under Diagnostics, which stays closed while nothing fails.
+  // Setup: one row for the one token, its five steps and the field to paste it into.
+  await expect(setupPill(page)).toHaveText("Not set up"); await expect(setupPill(page)).toHaveAttribute("data-tone", "neutral");
+  await expect(tokenRow(page)).toHaveCount(1);
+  await expect(tokenRow(page)).toContainText("GitHub token"); await expect(tokenRow(page)).toContainText("Updates and module changes from the dashboard");
+  await expect(tokenBadge(page)).toHaveText("Not set up");
+  await expect(tokenRow(page)).toContainText('Optional. Without it, run the "LancerLogin" workflow for updates and edit lancerlogin.modules.json for modules.');
+  await expect(tokenSteps(page)).toHaveCount(5);
+  await expect(tokenSteps(page).nth(0).getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
+  await expect(tokenSteps(page).nth(1)).toHaveText("Set Resource owner to example. Under Repository access, choose Only select repositories and pick private-install.");
+  await expect(tokenSteps(page).nth(2)).toHaveText("Under Repository permissions, set Actions and Contents to Read and write.");
+  await expect(tokenSteps(page).nth(4)).toHaveText("Paste it below and choose Save.");
+  // No environment secret, second token or workflow run is part of setting it up.
+  await expect(setupPanel(page)).not.toContainText(/LANCERLOGIN_|environment secret|Refresh web update credential|two separate tokens/);
+  await expect(setupPanel(page).getByRole("table")).toHaveCount(0);
+  await expect(tokenLabel(page)).toHaveText("GitHub token"); await expect(tokenField(page)).toHaveAttribute("type", "password");
+  await expect(tokenField(page)).toHaveAttribute("autocomplete", "new-password");
+  // A read cannot prove a write permission, and the card says so.
+  await expect(setupPanel(page)).toContainText("GitHub shows a missing write permission only when an update starts or a module change is committed.");
+  await expect(saveButton(page)).toBeDisabled(); await expect(removeButton(page)).toHaveCount(0);
+  for (const link of await setupPanel(page).locator(".update-setup-steps a").all()) expect(await link.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+  // Workflow checks stay under Diagnostics, which stays closed while nothing fails.
   await expect(diagnostics(page)).not.toHaveAttribute("open", "");
   await openDiagnostics(page);
+  // Nothing is asked of GitHub without a token, and an installation on the launcher has no controller row to leave unchecked.
+  await expect(checksRow(page, "Update controller workflow")).toHaveCount(0);
+  // One still on the earlier workflows keeps the row, and its links name the earlier installation workflow.
+  // Which workflows the repository has is not known (an earlier Worker's deployment, no token to ask GitHub with): the
+  // text names both and the link opens the repository's Actions page, never a workflow file that may not exist.
+  state.readiness = notSetUp({ controller: "unknown", workflow: "unknown" }); await page.reload();
+  await expect(card.locator(".update-not-set-up-pointer")).toHaveText(/or run the installation workflow \("LancerLogin", or "Install or upgrade LancerLogin" in a repository created before it\) with operation "upgrade" in the deployment repository\./);
+  await expect(card.locator(".update-not-set-up-pointer").getByRole("link", { name: "Open the deployment repository's Actions" })).toHaveAttribute("href", `https://github.com/${repository}/actions`);
+  await expect(card.locator(".update-not-set-up-pointer a[href*='/actions/workflows/']")).toHaveCount(0);
+  state.readiness = notSetUp({ controller: "unknown", workflow: "legacy" }); await page.reload(); await openDiagnostics(page);
   await expect(checksRow(page, "Update controller workflow")).toContainText("Not checked");
+  await expect(card.locator(".update-not-set-up-pointer").getByRole("link", { name: "Run Install or upgrade LancerLogin" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/provision-template.yml`);
+  await expect(tokenRow(page)).toContainText('Optional. Without it, run the "Install or upgrade LancerLogin" workflow for updates');
   await expect(page.locator(".update-credential-banner")).toHaveCount(0);
   expect(state.prepares).toBe(0);
 });
 
-test("Check again in the token guide rereads setup, and a failure is shown in the guide", async ({ page }) => {
-  const state = await setup(page); state.readiness = readiness({ dispatchCredential: { state: "missing", expiresAt: null }, selectionCredential: { state: "missing", expiresAt: null } });
-  let reply: { status: number; json: object } = { status: 503, json: { code: "provider_unavailable" } }; let posts = 0;
-  await page.route("**/admin/web-updates/setup/recheck", (route) => { posts++; if (reply.status === 200) state.readiness = (reply.json as { setup: UpdateSetup }).setup; return route.fulfill(reply); });
+test("a pasted token is saved and never shown again, a refusal changes nothing, and Remove asks first", async ({ page }, testInfo) => {
+  const state = await setup(page); state.readiness = notSetUp();
+  const sent: Array<{ method: string; body: unknown }> = []; let rechecks = 0;
+  let reply: { status: number; json: object } = { status: 400, json: { code: "token_rejected", error: "GitHub rejected this token. It was mistyped, revoked or has expired. Nothing was saved." } };
+  let after: UpdateSetup = notSetUp();
+  await page.route("**/admin/web-updates/credential", (route) => { sent.push({ method: route.request().method(), body: route.request().postDataJSON() }); return route.fulfill(reply); });
+  await page.route("**/admin/web-updates/setup/recheck", (route) => { rechecks++; state.readiness = after; return route.fulfill({ json: { setup: after } }); });
   await page.goto("/settings/updates");
-  await setupRow(page, updatesRow).getByRole("button", { name: "Set up" }).click();
-  await guide(page).getByRole("button", { name: "Check again" }).click();
-  await expect(guide(page).getByRole("alert")).toBeVisible(); expect(posts).toBe(1);
-  reply = { status: 200, json: { setup: readiness({ selectionCredential: { state: "missing", expiresAt: null } }) } };
-  await guide(page).getByRole("button", { name: "Check again" }).click();
-  await expect(setupRow(page, updatesRow).locator(".update-setup-badge")).toHaveText("Ready");
-  await expect(setupRow(page, updatesRow).getByRole("button", { name: "Set up" })).toHaveCount(0);
-  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("1 of 2 set up");
-  await expect(guide(page).getByRole("alert")).toHaveCount(0);
-  // Once the updates token is ready, the Dashboard card offers the update instead of pointing to Setup.
+  // A token GitHub refuses: the reason is shown, nothing is saved and the row stays as it was.
+  await tokenField(page).fill(`  ${syntheticToken}  `);
+  await saveButton(page).click();
+  await expect(tokenRow(page).getByRole("alert")).toHaveText("GitHub rejected this token. It was mistyped, revoked or has expired. Nothing was saved.");
+  await expect(tokenBadge(page)).toHaveText("Not set up"); expect(rechecks).toBe(0);
+  expect(sent).toEqual([{ method: "PUT", body: { token: syntheticToken } }]);
+  // Saved: Ready with its expiry and what was checked. The field is empty again and the value is nowhere on the page.
+  const expiresAt = "2027-06-30T12:00:00.000Z";
+  reply = { status: 200, json: { saved: true, expiresAt, verifiedAt: "2026-12-19T10:00:00.000Z", workflow: "lancerlogin.yml", contents: "readable" } };
+  after = readiness({ credential: tokenState({ expiresAt, verifiedAt: "2026-12-19T10:00:00.000Z" }), dispatchCredential: { state: "ready", expiresAt }, selectionCredential: { state: "ready", expiresAt } });
+  await tokenField(page).press("Enter");
+  await expect(tokenBadge(page)).toHaveText("Ready"); await expect(tokenBadge(page)).toHaveAttribute("data-tone", "success");
+  await expect(setupPill(page)).toHaveText("Set up"); await expect(setupPill(page)).toHaveAttribute("data-tone", "success");
+  await expect(tokenRow(page).getByRole("status")).toHaveText("Token saved.");
+  // The shared notice style: padded and bordered, not bare text on a coloured strip.
+  expect(await tokenRow(page).getByRole("status").evaluate((element) => { const style = getComputedStyle(element); return parseFloat(style.paddingLeft) > 0 && parseFloat(style.paddingTop) > 0 && style.borderTopStyle !== "none"; })).toBe(true);
+  await expect(tokenRow(page)).toContainText(`${repository} is private and its update workflow is active. Saved encrypted; it is never shown again.`);
+  await expect(tokenRow(page)).toContainText(/Expires June 30, 2027\./);
+  await expect(tokenField(page)).toHaveValue(""); await expect(tokenField(page)).toBeFocused();
+  expect(await page.content()).not.toContain(syntheticToken);
+  await expect(tokenLabel(page)).toHaveText("Replace token");
+  await expect(tokenSteps(page)).toHaveCount(0);
+  expect(sent.length).toBe(2); expect(rechecks).toBe(1);
+  // Once the token is ready, the Dashboard card offers the update instead of pointing to Setup.
   await expect(page.locator(".update-not-set-up-pointer")).toHaveCount(0);
   await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    for (const control of [tokenField(page), saveButton(page), removeButton(page)]) expect(await control.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await setupPanel(page).screenshot({ path: testInfo.outputPath("setup-token-ready.png") });
+  // Remove asks first; Cancel changes nothing and returns focus to Remove.
+  await removeButton(page).click();
+  const confirm = setupPanel(page).getByRole("group", { name: /Remove the token\? Updates and module changes from the dashboard stop working/ });
+  await expect(confirm.getByRole("button", { name: "Remove token", exact: true })).toBeFocused();
+  await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(confirm).toHaveCount(0); await expect(removeButton(page)).toBeFocused(); expect(sent.length).toBe(2);
+  reply = { status: 200, json: { removed: true, moduleChanges: "removed" } };
+  after = notSetUp({ credential: { ...noToken, removed: true } });
+  await removeButton(page).click();
+  await confirm.getByRole("button", { name: "Remove token", exact: true }).click();
+  await expect(tokenBadge(page)).toHaveText("Not set up");
+  await expect(tokenRow(page)).toContainText("An Admin removed the token. Updates and module changes from the dashboard are off until a token is pasted.");
+  await expect(removeButton(page)).toHaveCount(0); await expect(tokenSteps(page)).toHaveCount(5);
+  expect(sent[2]).toEqual({ method: "DELETE", body: {} });
+  // While the repository still has the earlier update workflow, a token with Contents is refused, and the Worker's reason is shown whole.
+  const guard = "example/private-install still has the earlier update workflow, upgrade-web.yml. Use a token with Actions only. Required reviewers on the production environment are the complete protection either way. Nothing was saved.";
+  reply = { status: 409, json: { code: "token_contents_with_earlier_workflow", error: guard } };
+  await tokenField(page).fill(syntheticToken); await saveButton(page).click();
+  await expect(tokenRow(page).getByRole("alert")).toHaveText(guard);
+  await expect(tokenBadge(page)).toHaveText("Not set up");
 });
 
-test("an expiring credential shows a dismissible warning, a card notice and readiness rows in both themes and widths", async ({ page }, testInfo) => {
+test("an expiring token shows a dismissible warning, a card notice and its row in both themes and widths", async ({ page }, testInfo) => {
   const state = await setup(page);
   const expiresAt = new Date(Date.now() + 5 * 86_400_000).toISOString();
-  state.readiness = readiness({ dispatchCredential: { state: "expiring", expiresAt }, selectionCredential: { state: "rejected", expiresAt: null }, controller: "upgrade_required" });
+  state.readiness = readiness({ credential: tokenState({ state: "expiring", expiresAt }), dispatchCredential: { state: "expiring", expiresAt }, selectionCredential: { state: "expiring", expiresAt }, controller: "upgrade_required", workflow: "legacy" });
   for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
     await page.setViewportSize({ width, height: width === 1280 ? 900 : 844 }); await page.addInitScript((theme) => localStorage.setItem("lancerlogin-theme", theme), theme);
     await page.goto("/settings/updates"); await expect(page.locator(".app")).toHaveAttribute("data-theme", theme);
     const banner = page.locator(".update-credential-banner");
-    await expect(banner).toContainText("replace the production environment secret LANCERLOGIN_WEB_UPDATE_TOKEN");
+    await expect(banner).toContainText("create a new token and paste it under Setup below");
+    await expect(banner).not.toContainText(/LANCERLOGIN_|Refresh web update credential/);
     await expect(banner).toHaveAttribute("data-tone", "warning");
-    await expect(page.locator(".web-update-credential-notice")).toContainText("The dashboard update credential expires");
+    await expect(banner.getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
+    await expect(page.locator(".web-update-credential-notice")).toContainText("The GitHub token expires");
     await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
-    await expect(setupRow(page, updatesRow).locator(".update-setup-badge")).toHaveText("Expiring soon");
-    await expect(setupRow(page, updatesRow).locator(".update-setup-badge")).toHaveAttribute("data-tone", "warning");
-    await expect(setupRow(page, updatesRow).getByRole("button", { name: "Set up" })).toHaveCount(0);
+    await expect(tokenBadge(page)).toHaveText("Expiring soon");
+    await expect(tokenBadge(page)).toHaveAttribute("data-tone", "warning");
+    await expect(tokenRow(page)).toContainText("Paste a new token below before then.");
+    await expect(setupPill(page)).toHaveText("Set up"); await expect(setupPill(page)).toHaveAttribute("data-tone", "warning");
     // A failing workflow check opens Diagnostics by itself.
     await expect(diagnostics(page)).toHaveAttribute("open", "");
-    await expect(checksRow(page, "Update controller workflow")).toContainText("Beta updates need the current controller");
+    await expect(checksRow(page, "Update controller workflow")).toContainText("Beta updates need a newer update workflow: use Update repository files below, which replaces the earlier workflows with the LancerLogin workflow.");
     await expect(checksRow(page, "Update controller workflow").getByRole("link", { name: "Open the update controller workflow" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/upgrade-web.yml`);
-    await expect(setupRow(page, modulesRow).locator(".update-setup-badge")).toHaveAttribute("data-tone", "error");
-    await expect(setupRow(page, modulesRow)).toContainText("GitHub rejected LANCERLOGIN_MODULE_SELECTION_TOKEN");
-    await expect(setupRow(page, modulesRow).getByRole("button", { name: "Set up" })).toBeVisible();
-    await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("1 of 2 set up");
-    await expect(setupPanel(page).locator(".update-setup-count")).toHaveAttribute("data-tone", "error");
     const dismiss = banner.getByRole("button", { name: "Dismiss credential expiry warning" });
     const styles = await dismiss.evaluate((element) => { const style = getComputedStyle(element); const probe = document.createElement("span"); probe.style.borderRadius = "var(--radius-control)"; element.closest(".app")!.append(probe); const expectedRadius = getComputedStyle(probe).borderTopLeftRadius; probe.remove(); return { height: element.getBoundingClientRect().height, radius: style.borderTopLeftRadius, expectedRadius, background: style.backgroundColor }; });
     expect(styles.height).toBeGreaterThanOrEqual(44); expect(styles.radius).toBe(styles.expectedRadius); expect(styles.background).not.toBe("rgba(0, 0, 0, 0)");
@@ -519,31 +579,43 @@ test("an expiring credential shows a dismissible warning, a card notice and read
   await banner.getByRole("button", { name: "Dismiss credential expiry warning" }).focus(); await page.keyboard.press("Enter");
   await expect(banner).toHaveCount(0);
   await page.reload(); await expect(page.locator(".web-update-credential-notice")).toBeVisible(); await expect(banner).toHaveCount(0);
-  // A renewed credential with a new expiry warns again.
-  state.readiness = readiness({ dispatchCredential: { state: "expiring", expiresAt: new Date(Date.now() + 9 * 86_400_000).toISOString() } });
+  // A renewed token with a new expiry warns again.
+  const renewed = new Date(Date.now() + 9 * 86_400_000).toISOString();
+  state.readiness = readiness({ credential: tokenState({ state: "expiring", expiresAt: renewed }), dispatchCredential: { state: "expiring", expiresAt: renewed } });
   await page.reload(); await expect(banner).toBeVisible();
 });
 
-test("a rejected credential names the secret and workflow to fix, with links", async ({ page }) => {
+test("a rejected or expired token says to paste a new one, in the row and when an update is refused", async ({ page }) => {
   const state = await setup(page); state.readiness = readiness(); state.prepareError = "dispatch_credential_rejected";
   await page.goto("/settings/updates");
-  // Both tokens ready: Setup collapses to one line; Manage shows the rows again.
-  await expect(setupPanel(page)).toContainText("Updates and module changes from the dashboard are set up.");
-  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("Set up");
-  await expect(setupPanel(page).locator(".update-token-row")).toHaveCount(0);
-  await setupPanel(page).getByRole("button", { name: "Manage" }).click();
-  await expect(setupRow(page, updatesRow)).toContainText("No expiry.");
-  await expect(setupPanel(page).getByRole("button", { name: "Set up" })).toHaveCount(0);
+  await expect(setupPill(page)).toHaveText("Set up");
+  await expect(tokenRow(page)).toContainText("No expiry.");
+  await expect(tokenSteps(page)).toHaveCount(0);
   await page.getByRole("button", { name: updateLabel }).click();
-  await expect(webStatus(page)).toContainText("GitHub rejected the dashboard update credential (LANCERLOGIN_WEB_UPDATE_TOKEN)");
+  await expect(webStatus(page)).toContainText("GitHub rejected the GitHub token. It was revoked, regenerated or has expired. Create a new token and paste it under Settings > Updates > Setup.");
   await expect(pill(page)).toHaveText("Needs attention");
   const fixes = page.locator(".web-update-card").getByRole("list", { name: "Fix this update problem" });
-  await expect(fixes.getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
+  await expect(fixes.getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
+  await expect(fixes.getByRole("link", { name: "Run Refresh web update credential" })).toHaveCount(0);
   await page.getByRole("button", { name: "Refresh update status", exact: true }).click();
   await expect(fixes).toHaveCount(0);
+  // The row itself, once GitHub has rejected the token or it has expired: an error, the steps again and the field.
+  state.readiness = readiness({ credential: tokenState({ state: "rejected" }), dispatchCredential: { state: "rejected", expiresAt: null }, selectionCredential: { state: "rejected", expiresAt: null } });
+  await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Rejected by GitHub"); await expect(tokenBadge(page)).toHaveAttribute("data-tone", "error");
+  await expect(tokenRow(page)).toContainText("GitHub rejected this token: it was revoked, regenerated or has expired. Paste a new token below.");
+  await expect(setupPill(page)).toHaveText("Not set up"); await expect(setupPill(page)).toHaveAttribute("data-tone", "error");
+  await expect(tokenSteps(page)).toHaveCount(5); await expect(tokenField(page)).toBeVisible();
+  const expired = "2026-11-01T12:00:00.000Z";
+  state.readiness = readiness({ credential: tokenState({ state: "expired", expiresAt: expired }), dispatchCredential: { state: "expired", expiresAt: expired }, selectionCredential: { state: "expired", expiresAt: expired } });
+  await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Expired");
+  await expect(tokenRow(page)).toContainText(/Expired November 1, 2026\. Paste a new token below\./);
 });
 
-const filesFixture = (overrides: Partial<NonNullable<UpdateSetup["repositoryFiles"]>> = {}): NonNullable<UpdateSetup["repositoryFiles"]> => ({ state: "outdated", release: `v${bundledVersion}`, outdated: [".github/workflows/refresh-web-update-credential.yml", "scripts/refresh-web-update-credential.mjs"], pullRequest: null, ...overrides });
+// A repository created before the launcher: the pull request adds the launcher and removes the earlier files.
+const earlierFiles = [".github/workflows/refresh-web-update-credential.yml", ".github/workflows/upgrade-web.yml", "scripts/refresh-web-update-credential.mjs"];
+const filesFixture = (overrides: Partial<NonNullable<UpdateSetup["repositoryFiles"]>> = {}): NonNullable<UpdateSetup["repositoryFiles"]> => ({ state: "outdated", release: `v${bundledVersion}`, outdated: [".github/workflows/lancerlogin.yml", ...earlierFiles], removed: earlierFiles, pullRequest: null, ...overrides });
 const runFixture = (overrides: Partial<NonNullable<UpdateSetup["refreshRun"]>> = {}): NonNullable<UpdateSetup["refreshRun"]> => ({ state: "succeeded", runUrl: `https://github.com/${repository}/actions/runs/41`, finishedAt: "2026-10-28T10:00:00.000Z", code: null, reason: null, failedStep: null, ...overrides });
 const pullRequest = { number: 12, url: `https://github.com/${repository}/pull/12` };
 
@@ -563,28 +635,48 @@ test("the update track sits in the page header and the page is the Dashboard car
   }
 });
 
-test("the module management credential is set up from the shared guide, with each step linking its page", async ({ page }) => {
-  const state = await setup(page); state.readiness = readiness({ selectionCredential: { state: "missing", expiresAt: null } });
+test("the earlier two secrets keep working behind one row, and a token without Contents says what module changes need", async ({ page }) => {
+  // An installation that has not pasted a token: its two earlier secrets still work and are offered one replacement.
+  const state = await setup(page);
+  state.readiness = readiness({ credential: tokenState({ source: "legacy", verifiedAt: null, moduleChanges: "not_set_up" }), selectionCredential: missing });
   await page.goto("/settings/updates");
-  await expect(setupPanel(page).locator(".update-setup-count")).toHaveText("1 of 2 set up");
-  await expect(setupRow(page, updatesRow).getByRole("button", { name: "Set up" })).toHaveCount(0);
-  await setupRow(page, modulesRow).getByRole("button", { name: "Set up" }).click();
-  const steps = guide(page).getByRole("list", { name: "Steps to set up a GitHub token" }).getByRole("listitem");
-  await expect(steps).toHaveCount(6);
-  await expect(steps.nth(0).getByRole("link", { name: "Create a GitHub fine-grained token" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
-  await expect(steps.nth(1)).toHaveText("Set Resource owner to example. Under Repository access, choose Only select repositories and pick private-install.");
-  await expect(steps.nth(3)).toHaveText("Generate the token and copy it.");
-  await expect(steps.nth(4).getByRole("link", { name: "Open the deployment repository's environments" })).toHaveAttribute("href", `https://github.com/${repository}/settings/environments`);
-  await expect(steps.nth(5).getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
-  await expect(guide(page)).toContainText("The module management token must be a different token from the dashboard update token (LANCERLOGIN_WEB_UPDATE_TOKEN).");
-  for (const link of await guide(page).locator(".update-setup-steps a").all()) expect(await link.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+  await expect(tokenRow(page)).toHaveCount(1);
+  await expect(tokenBadge(page)).toHaveText("Ready"); await expect(setupPill(page)).toHaveText("Set up");
+  await expect(tokenRow(page)).toContainText("This installation still uses the tokens stored earlier as GitHub environment secrets: updates ready, no expiry; module changes not set up. They keep working. Paste one token with Actions and Contents: Read and write to replace both; you can then delete the two secrets on GitHub.");
+  await expect(tokenSteps(page)).toHaveCount(5);
+  await expect(tokenLabel(page)).toHaveText("Replace token"); await expect(removeButton(page)).toBeVisible();
+  await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
+  // A Worker older than the pasted token reports only the two earlier credentials; the row reads them the same way.
+  const { credential: _absent, ...older } = readiness();
+  state.readiness = older; await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Ready");
+  await expect(tokenRow(page)).toContainText("updates ready, no expiry; module changes ready, no expiry.");
+  // An Actions-only token beside an earlier module token: updates use the pasted one, module changes keep the earlier one.
+  state.readiness = readiness({ credential: tokenState({ selection: "legacy", savedWithoutContents: true }) }); await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Ready");
+  await expect(tokenRow(page)).toContainText("Module changes still use the module token stored earlier as a GitHub environment secret (ready, no expiry), because this token has no access to the repository's contents.");
+  await expect(tokenRow(page).locator(".update-token-note")).toHaveCount(0);
+  // The owner adds Contents on GitHub: Check again asks the Worker, and the pasted token takes over with nothing pasted.
+  let rechecks = 0; const tookOver = readiness({ credential: tokenState({ selection: "stored", savedWithoutContents: false }) });
+  await page.route("**/admin/web-updates/setup/recheck", (route) => { rechecks++; state.readiness = tookOver; return route.fulfill({ json: { setup: tookOver } }); });
+  await expect(tokenRow(page)).toContainText("If you add Contents: Read and write to it on GitHub, choose Check again and it takes over.");
+  await tokenRow(page).getByRole("button", { name: "Check again", exact: true }).click();
+  await expect(tokenRow(page)).not.toContainText("Module changes still use the module token stored earlier");
+  await expect(tokenRow(page).getByRole("button", { name: "Check again", exact: true })).toHaveCount(0);
+  expect(rechecks).toBe(1);
+  // After Remove, that earlier module token still works, and Remove is still offered for it.
+  state.readiness = readiness({ credential: { ...noToken, source: "legacy", removed: true, selection: "legacy" }, dispatchCredential: missing }); await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Not set up");
+  await expect(tokenRow(page)).toContainText("An Admin removed the token. Updates from this page are off until a token is pasted. Module changes still use the module token stored earlier as a GitHub environment secret (ready, no expiry); choose Remove again to remove that too.");
+  await expect(removeButton(page)).toBeVisible();
+  // One pasted token that GitHub refused the repository's contents: updates work, and the row says what modules need.
+  state.readiness = readiness({ credential: tokenState({ moduleChanges: "contents_refused" }) }); await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Ready");
+  await expect(setupPill(page)).toHaveAttribute("data-tone", "warning");
+  await expect(tokenRow(page).locator(".update-token-note")).toHaveText("Module changes need Contents: Read and write on this token. Edit the token on GitHub to add it; its value does not change, so there is nothing to paste again. Then choose Check again.");
+  await expect(tokenRow(page).getByRole("button", { name: "Check again", exact: true })).toBeVisible();
+  await expect(tokenRow(page).getByRole("link", { name: "Open your fine-grained tokens" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
-  // Both ready: no guide and no Set up, even after Manage.
-  state.readiness = readiness(); await page.reload();
-  await expect(guide(page)).toHaveCount(0);
-  await setupPanel(page).getByRole("button", { name: "Manage" }).click();
-  await expect(setupPanel(page).getByRole("button", { name: "Set up" })).toHaveCount(0);
-  await expect(setupRow(page, modulesRow).locator(".update-setup-badge")).toHaveText("Ready");
 });
 
 test("outdated repository workflow files open a pull request to review and merge on GitHub", async ({ page }) => {
@@ -597,13 +689,15 @@ test("outdated repository workflow files open a pull request to review and merge
   // Outdated files open Diagnostics by itself.
   await expect(diagnostics(page)).toHaveAttribute("open", "");
   await expect(row.locator(".update-setup-badge")).toHaveText("Update available");
-  await expect(row).toContainText(`Your repository's workflow files are older than v${bundledVersion}.`);
-  await row.getByText("Files to update").click();
-  await expect(row.getByRole("listitem").filter({ hasText: "scripts/refresh-web-update-credential.mjs" })).toBeVisible();
+  await expect(row).toContainText("Your repository still has the earlier update workflows, which the LancerLogin launcher replaces.");
+  await expect(row).toContainText(`adds v${bundledVersion}'s LancerLogin launcher workflow and removes 3 files it replaces`);
+  await row.getByText("Files to add and remove").click();
+  await expect(row.getByRole("listitem").filter({ hasText: "scripts/refresh-web-update-credential.mjs" })).toHaveText("scripts/refresh-web-update-credential.mjs (removed)");
+  await expect(row.getByRole("listitem").filter({ hasText: "lancerlogin.yml" })).toHaveText(".github/workflows/lancerlogin.yml");
   // Missing permission: the refusal names it and lists the steps to add it.
   reply = { status: 403, json: { code: "repository_files_workflows_permission", error: "The dashboard update credential needs Workflows: Read and write." } };
   await row.getByRole("button", { name: "Update repository files" }).click();
-  await expect(row.getByRole("alert")).toHaveText("The dashboard update credential needs Workflows: Read and write, because the updated files include workflows.");
+  await expect(row.getByRole("alert")).toHaveText("The GitHub token needs Workflows: Read and write, because the updated files include workflows.");
   const steps = row.getByRole("list", { name: "Add the missing permission" }).getByRole("listitem");
   await expect(steps.nth(0).getByRole("link", { name: "Open your fine-grained tokens" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens");
   await expect(steps.nth(1)).toContainText("set Workflows to Read and write, then save. The token itself does not change");
@@ -616,11 +710,11 @@ test("outdated repository workflow files open a pull request to review and merge
   state.readiness = readiness({ repositoryFiles: filesFixture({ pullRequest }) }); await page.reload();
   await expect(checksRow(page, "Repository workflow files").getByRole("link", { name: "Review and merge it on GitHub" })).toBeVisible();
   // Without permission to read the files, the row lists every permission to add.
-  state.readiness = readiness({ repositoryFiles: filesFixture({ state: "permission_required", outdated: [] }) }); await page.reload();
+  state.readiness = readiness({ repositoryFiles: filesFixture({ state: "permission_required", outdated: [], removed: undefined }) }); await page.reload();
   await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Needs permission"); await openDiagnostics(page);
   await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Needs permission");
   await expect(checksRow(page, "Repository workflow files")).toContainText("set Contents, Pull requests and Workflows to Read and write");
-  state.readiness = readiness({ repositoryFiles: filesFixture({ state: "current", outdated: [] }) }); await page.reload();
+  state.readiness = readiness({ repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) }); await page.reload();
   await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Up to date");
   // Nothing fails: Diagnostics stays folded until opened.
   await expect(diagnostics(page)).not.toHaveAttribute("open", ""); await openDiagnostics(page);
@@ -631,7 +725,7 @@ test("outdated repository workflow files open a pull request to review and merge
 test("Check again rereads the repository files and refresh run rows, and returning to the tab checks unsettled rows again", async ({ page }) => {
   const state = await setup(page);
   const unsettled = readiness({ refreshRun: runFixture({ state: "running", finishedAt: null }), repositoryFiles: filesFixture() });
-  const settled = readiness({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [] }) });
+  const settled = readiness({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
   state.readiness = unsettled;
   const posts: unknown[] = []; let reply: { status: number; json: object } = { status: 200, json: { setup: settled } };
   // Like the API, a successful recheck refreshes what later status reads report.
@@ -687,7 +781,7 @@ test("a status read answered after a check does not bring back the rows from bef
   // the check and is answered after it, as one slow read does on a real installation.
   const state = await setup(page);
   const unsettled = readiness({ refreshRun: runFixture({ state: "running", finishedAt: null }), repositoryFiles: filesFixture() });
-  const settled = readiness({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [] }) });
+  const settled = readiness({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
   state.readiness = unsettled;
   await page.route("**/admin/web-updates/setup/recheck", (route) => { state.readiness = settled; return route.fulfill({ json: { setup: settled } }); });
   await page.goto("/settings/updates");
@@ -721,7 +815,7 @@ test("the latest credential refresh failure is explained in plain words with a l
   const order = await page.locator(".update-workflow-checks .update-setup-row").evaluateAll((rows) => rows.map((element) => element.getAttribute("data-setup")));
   expect(order.indexOf("refresh-run")).toBeLessThan(order.indexOf("repository-files"));
   state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unreadable", failedStep: "Install the script's dependencies" }) }); await page.reload();
-  await expect(row).toContainText("The run failed at the step \"Install the script's dependencies\". To see the reason here, add Checks: Read-only to the dashboard update token");
+  await expect(row).toContainText("The run failed at the step \"Install the script's dependencies\". To see the reason here, add Checks: Read-only to the GitHub token");
   state.readiness = readiness({ refreshRun: runFixture() }); await page.reload();
   await expect(row.locator(".update-setup-badge")).toHaveText("Succeeded");
   for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
@@ -761,4 +855,39 @@ test("release notes render their Markdown, with only safe links and no remote ma
   await expect(notes.getByRole("link", { name: "Image: diagram" })).toHaveAttribute("href", "https://example.test/diagram.png");
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+});
+
+test("an installation on the launcher sees one workflow check, and one with no active workflow is pointed at the files it has", async ({ page }, testInfo) => {
+  const state = await setup(page);
+  // A new installation: created from the template with the LancerLogin workflow alone, the token pasted in Settings.
+  state.readiness = readiness({ workflow: "launcher", repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
+  await page.goto("/settings/updates");
+  await expect(setupPill(page)).toHaveText("Set up");
+  await openDiagnostics(page);
+  const rows = page.locator(".update-workflow-checks .update-setup-row");
+  await expect(rows).toHaveCount(1);
+  const files = checksRow(page, "Repository workflow files");
+  await expect(files.locator(".update-setup-badge")).toHaveText("Up to date");
+  await expect(files).toContainText(`The deployment repository's workflow files match v${bundledVersion}.`);
+  await expect(files.getByRole("button")).toHaveText(["Check again"]);
+  // Nothing names the earlier workflows, the two tokens or the three variables.
+  await expect(page.getByText(/Update controller workflow|Latest credential refresh|Install or upgrade LancerLogin|Refresh web update credential|upgrade-web\.yml|provision-template|LANCERLOGIN_[A-Z_]+/)).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.screenshot({ path: testInfo.outputPath("updates-on-launcher.png"), fullPage: true });
+
+  // An old installation with no active update workflow and no launcher: the repository still has the earlier files, so
+  // the advice is to enable upgrade-web.yml (or take the launcher), and no link opens lancerlogin.yml, which it lacks.
+  state.readiness = readiness({ workflow: "none", controller: "missing", repositoryFiles: filesFixture() }); await page.reload();
+  const controller = checksRow(page, "Update controller workflow");
+  await expect(controller.locator(".update-setup-badge")).toHaveText("Missing");
+  await expect(controller).toContainText("upgrade-web.yml is missing or disabled in the deployment repository, or the GitHub token cannot read it. Enable it on GitHub, or use Update repository files below to add the LancerLogin workflow, which replaces it.");
+  await expect(controller.getByRole("link", { name: "Open the update controller workflow" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/upgrade-web.yml`);
+  await expect(page.locator("a[href$='/actions/workflows/lancerlogin.yml']")).toHaveCount(0);
+  await expect(files.getByRole("button", { name: "Update repository files" })).toBeVisible();
+  // Nothing says which files the repository has: neutral advice and the Actions page.
+  state.readiness = readiness({ workflow: "none", controller: "missing", repositoryFiles: filesFixture({ state: "unknown", outdated: [], removed: undefined }) }); await page.reload();
+  await expect(checksRow(page, "Update workflow")).toContainText("Open the repository's Actions page and enable the LancerLogin workflow, or the earlier upgrade-web.yml if the repository still has it.");
+  await expect(checksRow(page, "Update workflow").getByRole("link", { name: "Open the deployment repository's Actions" })).toHaveAttribute("href", `https://github.com/${repository}/actions`);
+  // (The mocked status supplies its own diagnostic link; no link the page builds for this repository names a workflow file.)
+  await expect(page.locator(`a[href^='https://github.com/${repository}/actions/workflows/']`)).toHaveCount(0);
 });

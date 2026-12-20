@@ -12,7 +12,7 @@ import { errorAnnotation, safeErrorCode } from "../scripts/workflow-annotations.
 import { vaultHelp } from "../scripts/ensure-fingerprint-vault-key.mjs";
 import { syntheticUpgradeIO, rehearseSyntheticWebUpgrade } from "../scripts/rehearse-web-upgrade.mjs";
 import { buildPagesProxy } from "../scripts/prepare-pages-proxy.mjs";
-import { recoverWebUpdate } from "../scripts/recover-web-update.mjs";
+import { recoverWebUpdate, updateWorkflowRunPath } from "../scripts/recover-web-update.mjs";
 import { findGnuDateBash, findShell, requireTool, toolSkip } from "./fixtures/host-tools.mjs";
 
 const env = { REPOSITORY_PRIVATE: "true", UPDATE_REPOSITORY: "example/private-install", REQUEST_ID: "11111111-1111-1111-1111-111111111111", RELEASE_TAG: "v1.0.0", RELEASE_SHA: "b".repeat(40), EXECUTOR_RUN_ID: "123", INSTALLATION_SLUG: "example", DATABASE_ID: "22222222-2222-2222-2222-222222222222", API_URL: "https://example-api.account.workers.dev", CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "cfat_synthetic", WEB_UPDATE_TOKEN_EXPIRES_AT: new Date(Date.now() + 86_400_000).toISOString() };
@@ -121,16 +121,25 @@ test("live upgrade prepares a missing vault key over stdin after migrations and 
 
 test("fixed upgrade parameters reject public, malformed and resource substitutions", () => {
   assert.equal(validateUpgradeEnvironment(env).tag, "v1.0.0");
-  for (const substitution of [{ REPOSITORY_PRIVATE: "false" }, { UPDATE_REPOSITORY: "isriah/LancerLogin" }, { RELEASE_TAG: "v1.0.0-rc1" }, { RELEASE_SHA: "main" }, { INSTALLATION_SLUG: "example;command" }, { DATABASE_ID: "unknown" }, { API_URL: "https://another-api.account.workers.dev" }, { CLOUDFLARE_API_TOKEN: "unscoped" }]) assert.throws(() => validateUpgradeEnvironment({ ...env, ...substitution }));
+  for (const substitution of [{ REPOSITORY_PRIVATE: "false" }, { UPDATE_REPOSITORY: "isriah/LancerLogin" }, { RELEASE_TAG: "v1.0.0-rc1" }, { RELEASE_SHA: "main" }, { INSTALLATION_SLUG: "example;command" }, { CLOUDFLARE_API_TOKEN: "unscoped" }]) assert.throws(() => validateUpgradeEnvironment({ ...env, ...substitution }));
+  assert.throws(() => validateUpgradeEnvironment({ ...env, INSTALLATION_SLUG: "" }), { message: "installation_slug_required" });
   // The hand-entered expiry variable is gone: an expired or missing one changes nothing.
   const withoutExpiry = { ...env }; delete withoutExpiry.WEB_UPDATE_TOKEN_EXPIRES_AT;
   assert.equal(validateUpgradeEnvironment(withoutExpiry).tag, "v1.0.0");
   assert.equal(validateUpgradeEnvironment({ ...env, WEB_UPDATE_TOKEN_EXPIRES_AT: "2020-01-01" }).tag, "v1.0.0");
-  // A missing Worker URL is a coded refusal, not a raw TypeError from new URL(undefined).
-  const withoutApi = { ...env }; delete withoutApi.API_URL;
-  assert.throws(() => validateUpgradeEnvironment(withoutApi), { message: "api_url_required" });
-  assert.throws(() => validateUpgradeEnvironment(withoutApi, { credentials: false }), { message: "api_url_required" });
-  assert.throws(() => validateUpgradeEnvironment({ ...env, API_URL: "not a url" }), { message: "fixed_api_origin_required" });
+  // The database ID and Worker URL variables are no longer required: the run finds both from the slug. A value that
+  // is still set is kept as declared, to be compared with what is found, and never used when it is malformed.
+  const withoutVariables = { ...env }; delete withoutVariables.API_URL; delete withoutVariables.DATABASE_ID;
+  for (const credentials of [true, false]) {
+    const context = validateUpgradeEnvironment(withoutVariables, { credentials });
+    assert.equal(context.databaseId, undefined); assert.equal(context.apiUrl, undefined);
+    assert.deepEqual(context.declared, { slug: undefined, databaseId: undefined, apiUrl: undefined });
+  }
+  const malformed = validateUpgradeEnvironment({ ...env, API_URL: "not a url", DATABASE_ID: "unknown" });
+  assert.equal(malformed.apiUrl, undefined); assert.equal(malformed.databaseId, undefined);
+  assert.deepEqual(malformed.declared, { slug: undefined, databaseId: "unknown", apiUrl: "not a url" });
+  assert.equal(validateUpgradeEnvironment({ ...env, API_URL: "https://another-api.account.workers.dev" }).apiUrl, undefined);
+  assert.equal(validateUpgradeEnvironment(env).apiUrl, "https://example-api.account.workers.dev");
 });
 
 test("web updates redeploy the Worker with Smart Placement or the validated placement hint", async () => {
@@ -218,7 +227,8 @@ test("script failures print one GitHub error annotation with a fixed code and it
   assert.equal(safeErrorCode("not an error", "fallback"), "fallback");
   assert.equal(credentialHelp({}).dispatch_credential_rejected, "The GitHub token for dashboard updates has expired or been revoked: create a new fine-grained token, replace LANCERLOGIN_WEB_UPDATE_TOKEN, then run Refresh web update credential.");
   assert.match(credentialHelp({ LANCERLOGIN_UPDATE_REPOSITORY: "example/private-install" }).dispatch_credential_required, /https:\/\/github\.com\/example\/private-install\/actions\/workflows\/refresh-web-update-credential\.yml/);
-  assert.match(upgradeHelp.api_url_required, /LANCERLOGIN_API_URL/);
+  for (const removed of ["fixed_resources_required", "api_url_required", "fixed_api_origin_required"]) assert.equal(upgradeHelp[removed], undefined, removed);
+  for (const code of ["installation_slug_required", "installation_worker_missing", "installation_repository_mismatch", "worker_database_mismatch", "database_identity_mismatch"]) assert.match(upgradeHelp[code], /\S/, code);
   assert.match(upgradeHelp.scoped_account_credential_required, /Manage account > Account API tokens/);
   for (const help of [credentialHelp({}), upgradeHelp, vaultHelp]) for (const [code, text] of Object.entries(help)) {
     assert.match(code, /^[a-z][a-z0-9_]+$/); assert.doesNotMatch(text, emDashOrNewline, code);
@@ -266,10 +276,18 @@ test("the official release check retries transient GitHub failures within a boun
   assert.ok(run.waits.reduce((sum, ms) => sum + ms, 0) <= providerReadRetry.budgetMs);
   assert.equal(retryAfterMs("Thu, 01 Jan 2099 00:00:10 GMT", Date.parse("Thu, 01 Jan 2099 00:00:00 GMT")), 10_000);
   assert.equal(retryAfterMs("soon"), undefined);
-  // Only the read-only official source checks use it; Cloudflare, D1 and claim calls are never retried.
+  // Only the read-only official source checks use it (LancerLogin's release, and the official plugin releases a request
+  // recorded); Cloudflare, D1 and claim calls are never retried.
   const source = await readFile("scripts/run-web-upgrade.mjs", "utf8");
-  assert.equal(source.match(/validateOfficialSource\(context, officialSourceGet\)/g)?.length, 2);
-  assert.equal(source.match(/officialSourceGet/g)?.length, 3); assert.equal(source.match(/jsonGetWithRetry\(/g)?.length, 2);
+  assert.equal(source.match(/validateOfficialSource\(context, officialSourceGet\)/g)?.length, 3);
+  assert.equal(source.match(/officialSourceGet/g)?.length, 6); assert.match(source, /officialListForRequest\(\{ pinsJson, source, directory, get = officialSourceGet,/); assert.match(source, /followedListForRequest\(\{ pinsJson, selectionPath, source, directory, get = officialSourceGet,/);
+  // Those reads carry the workflow's own token when the job has one, to api.github.com alone, and a failure carries its status.
+  const sent = [];
+  const remember = async (url, init) => { sent.push([url, init.headers.authorization]); return Response.json({}); };
+  await jsonGetWithRetry("https://api.github.com/repos/isriah/LancerLogin/releases", { request: remember, token: "ghs_synthetic0123456789abcdef" });
+  await jsonGetWithRetry("https://example-api.account.workers.dev/health", { request: remember, token: "ghs_synthetic0123456789abcdef" });
+  assert.deepEqual(sent, [["https://api.github.com/repos/isriah/LancerLogin/releases", "Bearer ghs_synthetic0123456789abcdef"], ["https://example-api.account.workers.dev/health", undefined]]);
+  await assert.rejects(jsonGetWithRetry("https://api.github.com/x", { request: async () => new Response(null, { status: 404 }) }), { message: "provider_request_failed", status: 404 }); assert.equal(source.match(/jsonGetWithRetry\(/g)?.length, 2);
 });
 test("a refused claim says whether the request ended or another attempt already did the work", async () => {
   const { io, installation } = syntheticUpgradeIO();
@@ -309,7 +327,9 @@ test("migration review hashes are portable across LF/CRLF and unknown schemas fa
   assert.equal(policy.reviewedMigrations.at(-1).sha256, createHash("sha256").update(files.at(-1).content.replaceAll("\r\n", "\n")).digest("hex"));
 });
 test("synthetic rehearsal covers bridge/V1, partial failures, checkpoints and duplicate execution", async () => {
-  const evidence = await rehearseSyntheticWebUpgrade(); assert.equal(evidence.providerAcceptance, false); assert.equal(evidence.cases.length, 11);
+  const evidence = await rehearseSyntheticWebUpgrade(); assert.equal(evidence.providerAcceptance, false); assert.equal(evidence.cases.length, 13);
+  // The last two run the same installation through the launcher's preflight, build and deploy phases.
+  assert.deepEqual(evidence.cases.slice(-2).map((entry) => entry.launcher ?? entry.stage), ["preflight, build, deploy", "launcher build"]);
   for (const failure of evidence.cases.filter((entry) => entry.stage)) assert.equal(failure.automaticDatabaseRestore, false);
   const { io, installation } = syntheticUpgradeIO();
   await executeWebUpgrade({ runId: "123", tag: "v1.0.0" }, io);
@@ -324,6 +344,9 @@ test("operator recovery requires completed workflow, schema review and matching 
   await assert.rejects(recoverWebUpdate(row, { ...io, runCompleted: async () => false }, approval), /workflow_completion_required/);
   await assert.rejects(recoverWebUpdate(row, { ...io, verifiedHealthyVersion: async () => "0.23.2" }, approval), /recovery_release_mismatch/);
   assert.equal(finalized, 0); assert.equal((await recoverWebUpdate(row, io, approval)).state, "succeeded"); assert.equal(finalized, 1);
+  // Recovery accepts the completed run of either update workflow, and of no other.
+  for (const path of [".github/workflows/lancerlogin.yml", ".github/workflows/lancerlogin.yml@main", ".github/workflows/upgrade-web.yml", ".github/workflows/upgrade-web.yml@main"]) assert.equal(updateWorkflowRunPath(path), true, path);
+  for (const path of [".github/workflows/provision-template.yml", ".github/workflows/lancerlogin.yml@other", "lancerlogin.yml", undefined]) assert.equal(updateWorkflowRunPath(path), false, String(path));
   let superseded;
   const result = await recoverWebUpdate(row, { ...io, verifiedHealthyVersion: async () => "1.2.0", finalize: async (...values) => { superseded = values; } }, approval);
   assert.deepEqual(superseded, ["failed", "superseded_by_later_release"]); assert.equal(result.superseded, true); assert.equal(result.maintenance, false);
@@ -331,7 +354,12 @@ test("operator recovery requires completed workflow, schema review and matching 
 test("credential refresh validates private workflow without exposing/provider-logging token", async () => {
   const calls = []; const credentialEnv = { ...env, LANCERLOGIN_UPDATE_REPOSITORY: "example/private-install", LANCERLOGIN_WEB_UPDATE_TOKEN: "synthetic" };
   await verifyDispatchCredential(credentialEnv, async (url, init) => { calls.push({ url, init }); return Response.json(url.includes("/workflows/") ? { state: "active", path: ".github/workflows/upgrade-web.yml" } : { private: true }); });
-  assert.equal(calls.length, 2); assert.equal(calls.every((call) => call.url.startsWith("https://api.github.com/repos/example/private-install")), true);
+  // The repository, then the launcher, then (the launcher not being active here) the earlier update workflow.
+  assert.deepEqual(calls.map((call) => call.url.replace("https://api.github.com/repos/example/private-install", "")), ["", "/actions/workflows/lancerlogin.yml", "/actions/workflows/upgrade-web.yml"]);
+  // An active launcher is enough by itself, and a repository with neither workflow is refused.
+  const launcherOnly = async (url) => /\/workflows\/lancerlogin\.yml$/.test(url) ? Response.json({ state: "active", path: ".github/workflows/lancerlogin.yml" }) : url.includes("/workflows/") ? new Response(null, { status: 404 }) : Response.json({ private: true });
+  assert.deepEqual(await verifyDispatchCredential(credentialEnv, launcherOnly), { expiresAt: undefined });
+  await assert.rejects(verifyDispatchCredential(credentialEnv, async (url) => url.includes("/workflows/lancerlogin.yml") ? new Response(null, { status: 404 }) : url.includes("/workflows/") ? Response.json({ state: "disabled_manually", path: ".github/workflows/upgrade-web.yml" }) : Response.json({ private: true })), { message: "reviewed_workflow_required" });
   await assert.rejects(verifyDispatchCredential(credentialEnv, async () => Response.json({ private: false })), /private_repository_required/);
   // The expiry comes from GitHub's header on the first response; no hand-entered variable is read.
   const workflow = (expiry) => async (url) => url.includes("/workflows/") ? Response.json({ state: "active", path: ".github/workflows/upgrade-web.yml" }) : githubResponse(expiry);
@@ -389,7 +417,75 @@ test("updates compose the release's official modules with or without the control
   await assert.rejects(composeUpdateModules({ selectionPath: undefined, environment, compose: async () => { throw new Error("Module hour-tracking needs module contract 2"); } }), /needs module contract 2/);
   const source = await readFile("scripts/run-web-upgrade.mjs", "utf8");
   assert.match(source, /composedModules = await preflightModules\(/);
-  assert.match(source, /compose: \(\) => composeUpdateModules\(\{ selectionPath: existsSync\(selection\) \? selection : undefined, environment \}\),/);
+  assert.match(source, /compose: async \(\) => composeUpdateModules\(\{ selectionPath: existsSync\(selection\) \? selection : undefined, environment,\n\s+officialModulesPath: await officialListForRequest\(\{ pinsJson: request\.official_pins_json, source, directory: dirname\(configPath\), installed: installedPlugins \}\),\n\s+followedModulesPath: await followedListForRequest\(\{ pinsJson: request\.official_pins_json, selectionPath: selection, source, directory: dirname\(configPath\), installed: installedPlugins \}\) \}\),/);
+  // The commits the installation runs come from the /health read that already checks its release.
+  assert.match(source, /installedPlugins = \(await import\("\.\/official-module-releases\.mjs"\)\)\.installedCommits\(health\);/);
+  // The official list with the plugin releases the request recorded reaches composition; without one, the release's own list is used.
+  calls.length = 0;
+  await composeUpdateModules({ selectionPath: undefined, environment, compose, officialModulesPath: "official-modules.resolved.json" });
+  await composeUpdateModules({ selectionPath: undefined, environment, compose });
+  assert.deepEqual(calls.map((options) => options.officialModulesPath), ["official-modules.resolved.json", undefined]);
+  // The same for the releases of the selection's followed entries.
+  calls.length = 0;
+  await composeUpdateModules({ selectionPath: undefined, environment, compose, followedModulesPath: "followed-modules.resolved.json" });
+  await composeUpdateModules({ selectionPath: undefined, environment, compose });
+  assert.deepEqual(calls.map((options) => options.followedModulesPath), ["followed-modules.resolved.json", undefined]);
+});
+
+test("an update composes a followed selection entry's recorded release only after verifying it against the selection", async (t) => {
+  const { followedListForRequest, followedListFile } = await import("../scripts/run-web-upgrade.mjs");
+  const directory = await mkdtemp(join(tmpdir(), "lancerlogin-followed-")); t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = join(directory, "source"); await mkdir(source); await writeFile(join(source, "package.json"), JSON.stringify({ version: "2.1.0" }));
+  const repository = "https://github.com/example/lancerlogin-carpool.git";
+  const start = "a".repeat(40); const newer = "b".repeat(40);
+  const selectionPath = join(directory, "lancerlogin.modules.json");
+  const select = (...modules) => writeFile(selectionPath, JSON.stringify({ format: 1, modules }));
+  const pkg = (version) => ({ encoding: "base64", content: Buffer.from(JSON.stringify({ version, lancerlogin: { moduleId: "carpool", contract: 1, core: ">=2.0.0-beta.1 <3.0.0" } })).toString("base64") });
+  const calls = [];
+  const get = async (url) => {
+    calls.push(url); const { pathname, searchParams } = new URL(url);
+    if (pathname === "/repos/example/lancerlogin-carpool/releases/tags/v1.1.0") return { tag_name: "v1.1.0", draft: false, prerelease: false, immutable: true };
+    if (pathname === "/repos/example/lancerlogin-carpool/commits/v1.1.0") return { sha: newer };
+    if (pathname === "/repos/example/lancerlogin-carpool/contents/package.json") return pkg(searchParams.get("ref") === newer ? "1.1.0" : "1.0.0");
+    throw new Error("provider_request_failed");
+  };
+  const pinsJson = JSON.stringify([{ id: "carpool", source: repository, commit: newer, tag: "v1.1.0" }]);
+  const run = () => followedListForRequest({ pinsJson, selectionPath, source, directory, get, log: () => {} });
+  // Followed: the verified release is written for composition.
+  await select({ id: "carpool", source: repository, follow: "stable", commit: start });
+  const path = await run();
+  assert.equal(path, resolve(directory, followedListFile));
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), [{ id: "carpool", source: repository, commit: newer }]);
+  // Held, another source, no selection file, or no recorded pins: nothing is written and nothing is read.
+  calls.length = 0;
+  await select({ id: "carpool", source: repository, commit: start });
+  assert.equal(await run(), undefined);
+  await select({ id: "carpool", source: "https://github.com/other/fork.git", follow: "stable", commit: start });
+  assert.equal(await run(), undefined);
+  await rm(selectionPath);
+  assert.equal(await run(), undefined);
+  await select({ id: "carpool", source: repository, follow: "stable", commit: start });
+  assert.equal(await followedListForRequest({ pinsJson: null, selectionPath, source, directory, get }), undefined);
+  assert.equal(calls.length, 0);
+  // A recorded release that is not the module's published release stops the update, before claim.
+  await assert.rejects(followedListForRequest({ pinsJson: JSON.stringify([{ id: "carpool", source: repository, commit: "c".repeat(40), tag: "v1.1.0" }]), selectionPath, source, directory, get, log: () => {} }), { message: "official_plugin_pin_invalid" });
+  await assert.rejects(followedListForRequest({ pinsJson: "{", selectionPath, source, directory, get }), { message: "official_plugin_pins_invalid" });
+
+  // With the commits the installation runs (its /health): a request that recorded nothing, because its lookup threw,
+  // still composes the installed release rather than the commit the entry starts from, and GitHub being gone
+  // composes it too instead of stopping the update.
+  const { officialListForRequest } = await import("../scripts/run-web-upgrade.mjs");
+  await mkdir(join(source, "scripts")); await writeFile(join(source, "scripts/official-modules.json"), JSON.stringify({ format: 1, status: "active", modules: [{ id: "carpool", source: repository, commit: start }] }));
+  const gone = async () => { throw Object.assign(new Error("provider_request_failed"), { status: 404 }); };
+  const installedNow = { carpool: { commit: newer, sourceHash: createHash("sha256").update(repository).digest("hex"), floor: start } };
+  for (const [json, reader] of [[null, get], [null, gone], [pinsJson, gone], [JSON.stringify([{ id: "carpool", source: repository, commit: newer, tag: "" }]), gone]]) {
+    const kept = await followedListForRequest({ pinsJson: json, selectionPath, source, directory, get: reader, log: () => {}, installed: installedNow });
+    assert.deepEqual(JSON.parse(await readFile(kept, "utf8")), [{ id: "carpool", source: repository, commit: newer }]);
+    const list = await officialListForRequest({ pinsJson: json, source, directory, get: reader, log: () => {}, installed: installedNow });
+    assert.equal(JSON.parse(await readFile(list, "utf8")).modules[0].commit, newer);
+  }
+  // Without them, a request that recorded nothing composes the release's own list, as before.
+  assert.equal(await officialListForRequest({ pinsJson: null, source, directory, get: gone }), undefined);
 });
 
 test("update preflight composition enforces the controller's plugin source allowlist before claim", async (t) => {
@@ -462,7 +558,7 @@ test("the --validate step needs no secrets, while every mutating run requires th
   const withoutSecrets = { ...env }; delete withoutSecrets.CLOUDFLARE_API_TOKEN; delete withoutSecrets.CLOUDFLARE_ACCOUNT_ID;
   assert.equal(validateUpgradeEnvironment(withoutSecrets, { credentials: false }).tag, "v1.0.0");
   assert.throws(() => validateUpgradeEnvironment(withoutSecrets), /scoped_account_credential_required/);
-  assert.throws(() => validateUpgradeEnvironment({ ...withoutSecrets, API_URL: "https://another-api.account.workers.dev" }, { credentials: false }), /fixed_api_origin_required/);
+  assert.equal(validateUpgradeEnvironment({ ...withoutSecrets, API_URL: "https://another-api.account.workers.dev" }, { credentials: false }).apiUrl, undefined);
 });
 
 test("post-deployment health requires exactly the composed modules and this run's deployment marker", async () => {
@@ -507,7 +603,7 @@ test("installation and update workflows give secrets only to the steps that use 
   assert.match(final, /LANCERLOGIN_WEB_UPDATE_TOKEN: \$\{\{ secrets\.LANCERLOGIN_WEB_UPDATE_TOKEN \}\}/);
   const runner = await readFile("scripts/run-web-upgrade.mjs", "utf8");
   assert.match(runner, /const \{ LANCERLOGIN_WEB_UPDATE_TOKEN, \.\.\.environment \} = process\.env;/);
-  assert.match(runner, /const io = await createLiveUpgradeIO\(context, environment, "lancerlogin-source"\);/);
+  assert.match(runner, /await runClaimedUpgrade\(context, await createLiveUpgradeIO\(context, environment, "lancerlogin-source"\)\);/);
 });
 
 const installationSteps = async () => stepsOf(await readFile(".github/workflows/provision-template.yml", "utf8")).slice(1);

@@ -8,8 +8,8 @@ import { join } from "node:path";
 import worker, { type Env } from "../apps/api/src/index.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
 import { legacyPassword, reauthenticate, storedPassword } from "./fixtures/passwords.ts";
-import { latestUpdate, recordUpdateBackup, startWebUpdate } from "../apps/api/src/web-updates.ts";
-import { clearPluginReleaseCache, commitPluginChange as commitReviewedChange, freshUntil, pluginReviewToken, reviewValidityMs, lookupPluginRelease, newestStableRelease, parseAllowlist, pendingChanges, pluginManagementState, pluginVersionAt, pluginVersionInfo, readPluginMetadata, releaseIndexTtlMs, reauthenticationWindowMs, reviewPluginChange, selectionCredentialState, sourceAllowed, type InstalledPlugins } from "../apps/api/src/plugin-selection.ts";
+import { latestUpdate, prepareWebUpdate, recordUpdateBackup, startWebUpdate } from "../apps/api/src/web-updates.ts";
+import { clearPluginReleaseCache, followAvailability, releasePinLookupBudget, resolveReleasePins, commitPluginChange as commitReviewedChange, freshUntil, pluginReviewToken, reviewValidityMs, lookupPluginRelease, newestStableRelease, parseAllowlist, pendingChanges, pluginManagementState, pluginVersionAt, pluginVersionInfo, readPluginMetadata, releaseIndexTtlMs, reauthenticationWindowMs, reviewPluginChange, selectionCredentialState, sourceAllowed, type InstalledPlugins } from "../apps/api/src/plugin-selection.ts";
 import { credentialStatus, resetCredentialObservations } from "../apps/api/src/github-credential.ts";
 import { parseSelectionFile, serializeSelection } from "../packages/shared/src/module-selection.ts";
 import { applyCoreMigrations } from "./fixtures/d1-database.ts";
@@ -63,6 +63,8 @@ class GitHub {
   calls: Array<{ url: string; method: string; authorization: string | null; body?: string }> = [];
   pluginPackage: object | number | string = { name: "carpool", version: "1.0.0", type: "module", lancerlogin: { moduleId: "carpool", contract: 1, core: ">=2.0.0-beta.11 <3.0.0", tablePrefix: "carpool_", entries: { manifest: "./src/manifest.ts", api: "./src/api.ts" }, migrations: "./migrations" } };
   conflictNextPut = false; putStatus?: number;
+  /** Which update workflows the private repository has: the earlier upgrade-web.yml, and the launcher. */
+  earlierWorkflow = true; launcher = false;
   /** The plugin repository's published releases, newest publication first, and what each tag resolves to. */
   releases: object[] | number = [
     { tag_name: "v1.1.0-nightly.20261025", draft: false, prerelease: true, immutable: true, html_url: "https://github.com/example/lancerlogin-carpool/releases/tag/v1.1.0-nightly.20261025" },
@@ -129,7 +131,8 @@ class GitHub {
         if (path.endsWith("/package.json")) return typeof this.pluginPackage === "number" ? new Response(null, { status: this.pluginPackage }) : typeof this.pluginPackage === "string" ? new Response(this.pluginPackage) : Response.json(this.pluginPackage);
         if (path.endsWith("/migrations")) return Response.json([{ type: "file", name: "0001_carpool.sql" }, { type: "file", name: "README.md" }]);
       }
-      if (path === "/repos/example/private-install/actions/workflows/upgrade-web.yml") return Response.json({ state: "active", path: ".github/workflows/upgrade-web.yml", name: "Upgrade LancerLogin web (update channels v2)" });
+      if (path === "/repos/example/private-install/actions/workflows/upgrade-web.yml") return this.earlierWorkflow ? Response.json({ state: "active", path: ".github/workflows/upgrade-web.yml", name: "Upgrade LancerLogin web (update channels v2)" }) : new Response(null, { status: 404 });
+      if (path === "/repos/example/private-install/actions/workflows/lancerlogin.yml" && this.launcher) return Response.json({ state: "active", path: ".github/workflows/lancerlogin.yml", name: "LancerLogin" });
       if (path === "/repos/isriah/LancerLogin/commits/v2.0.0-beta.11") return Response.json({ sha: releaseSha });
       if (path.endsWith("/dispatches")) return Response.json({ workflow_run_id: 77 });
       return new Response(null, { status: 404 });
@@ -231,17 +234,17 @@ const lookupInput = { id: "carpool", source: carpoolSource, track: "stable" };
 test("the release lookup sends a stored selection credential to api.github.com only, and is anonymous without one", async () => {
   await withReleaseStub((path) => publicAnswer(path), async (calls) => {
     assert.equal((await lookupPluginRelease(lookupInput, environment())).release?.commit, "1".repeat(40));
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
     for (const call of calls) {
       assert.equal(new URL(call.url).origin, "https://api.github.com"); assert.equal(call.redirect, "manual");
-      assert.equal(call.authorization, `Bearer ${selectionToken}`, "releases and the tag's commit are read with the credential");
+      assert.equal(call.authorization, `Bearer ${selectionToken}`, "releases, the tag's commit and the release's package.json are read with the credential");
     }
     calls.length = 0;
     const env = environment();
     for (const without of [{ ...env, MODULE_SELECTION_TOKEN: undefined }, { ...env, MODULE_SELECTION_TOKEN_EXPIRES_AT: "2020-01-01T00:00:00.000Z" }, undefined]) {
       assert.equal((await lookupPluginRelease(lookupInput, without)).release?.tag, "v1.0.0");
     }
-    assert.equal(calls.length, 6);
+    assert.equal(calls.length, 8, "releases, the commit and, with an installation to compare against, the release's package.json");
     for (const call of calls) assert.equal(call.authorization, null, "no stored, or an expired, credential reads anonymously");
     calls.length = 0;
     // Another host never receives a request, let alone the credential.
@@ -288,11 +291,11 @@ test("a rejected or refused selection credential falls back to an anonymous look
   await withReleaseStub((path, authorization) => authorization ? new Response(null, { status: 401 }) : publicAnswer(path), async (calls) => {
     const env = environment();
     assert.equal((await lookupPluginRelease(lookupInput, env)).release?.commit, "1".repeat(40));
-    assert.deepEqual(calls.map((call) => call.authorization), [`Bearer ${selectionToken}`, null, null]);
+    assert.deepEqual(calls.map((call) => call.authorization), [`Bearer ${selectionToken}`, null, null, null]);
     assert.equal(credentialStatus("selection", selectionToken, env.MODULE_SELECTION_TOKEN_EXPIRES_AT).state, "rejected", "Settings > Modules reports the rejected credential");
     calls.length = 0;
     assert.equal((await lookupPluginRelease(lookupInput, env)).release?.tag, "v1.0.0");
-    assert.deepEqual(calls.map((call) => call.authorization), [null, null], "a credential GitHub rejected is not sent again");
+    assert.deepEqual(calls.map((call) => call.authorization), [null, null, null], "a credential GitHub rejected is not sent again");
   });
   // A 403 refusal without a rate limit (for example an organization that blocks fine-grained tokens) also falls back.
   await withReleaseStub((path, authorization) => authorization ? new Response(null, { status: 403 }) : publicAnswer(path), async (calls) => {
@@ -466,7 +469,7 @@ test("a plugin a selection still records on the retired Nightly track is managed
     // The stored selection loads, with nothing pending and no track reported.
     const state = await pluginManagementState(env, { installed: withCarpool });
     assert.equal(state.error, null);
-    assert.deepEqual(state.selection?.modules.map((entry) => ({ ...entry })), [{ id: "carpool", source: carpoolSource, commit: pluginCommit, phase: null }, { ...other, phase: null }]);
+    assert.deepEqual(state.selection?.modules.map((entry) => ({ ...entry })), [{ id: "carpool", source: carpoolSource, commit: pluginCommit, follow: null, phase: null }, { ...other, follow: null, phase: null }]);
     assert.deepEqual(state.pending, []);
     // Choosing Nightly, or any value but Stable, is refused like any unknown value.
     const upgrade = { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit };
@@ -704,7 +707,7 @@ test("a change commits optimistically, is audited, expires prepared updates and 
     assert.equal(result.committed.selectionSha, blob(text));
     const audit = env.DB.sqlite.prepare("SELECT actor_user_id AS actor, metadata_json AS metadata FROM audit_log WHERE action = 'module_selection.changed'").all() as Array<{ actor: string; metadata: string }>;
     assert.equal(audit.length, 1); assert.equal(audit[0]!.actor, "admin");
-    assert.deepEqual(JSON.parse(audit[0]!.metadata), { action: "add", moduleId: "carpool", source: carpoolSource, commit: pluginCommit, previousCommit: null, selectionSha: blob(text), repositoryCommit: "f".repeat(40) });
+    assert.deepEqual(JSON.parse(audit[0]!.metadata), { action: "add", moduleId: "carpool", source: carpoolSource, commit: pluginCommit, previousCommit: null, follows: false, selectionSha: blob(text), repositoryCommit: "f".repeat(40) });
     assert.equal(env.DB.sqlite.prepare("SELECT state, error_code AS code FROM web_update_requests").get()?.code, "module_selection_changed");
     // Reviewing against a stale blob, or a concurrent repository edit, is refused without writing.
     await assert.rejects(commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha: "0".repeat(40), trustConfirmed: true }, installed), { code: "selection_changed" });
@@ -1094,4 +1097,582 @@ test("Add reads the module ID from the repository and refuses a repository whose
     await commitReviewedChange(env, signedInEarlier, { ...reviewed, id: review.id }, installed);
     assert.deepEqual(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules, [{ id: "carpool", source: carpoolSource, commit: pluginCommit }]);
   });
+});
+
+test("Update offers the newest release this installation can run, going by what each release declares, and names the one it passed over", async () => {
+  clearPluginReleaseCache();
+  const github = new GitHub();
+  const stable = (tag: string) => ({ tag_name: tag, draft: false, prerelease: false, immutable: true, html_url: `https://github.com/example/lancerlogin-carpool/releases/tag/${tag}` });
+  github.releases = [stable("v1.2.0"), stable("v1.1.0"), stable("v1.0.0")];
+  github.tags = { "v1.0.0": "1".repeat(40), "v1.1.0": "2".repeat(40), "v1.2.0": "3".repeat(40) };
+  // Each release declares its own Core range: v1.2.0 needs a LancerLogin newer than this installation runs.
+  const ranges: Record<string, string> = { ["1".repeat(40)]: ">=2.0.0-beta.1 <3.0.0", ["2".repeat(40)]: ">=2.0.0-beta.11 <3.0.0", ["3".repeat(40)]: ">=2.5.0 <3.0.0" };
+  const restore = github.install(); const faked = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/repos/example/lancerlogin-carpool/contents/package.json") return Response.json({ version: "1.0.0", lancerlogin: { moduleId: "carpool", contract: 1, core: ranges[url.searchParams.get("ref")!] } });
+    return faked(input, init);
+  };
+  try {
+    const env = environment();
+    const lookup = await lookupPluginRelease({ id: "carpool", source: carpoolSource }, env);
+    assert.equal(lookup.release?.tag, "v1.1.0"); assert.equal(lookup.release?.commit, "2".repeat(40));
+    assert.equal(lookup.skipped?.tag, "v1.2.0"); assert.match(lookup.skipped!.reason, /supports LancerLogin >=2\.5\.0 <3\.0\.0; this installation runs/);
+    assert.deepEqual(await pluginVersionInfo(carpoolSource, "1".repeat(40), env, "carpool"), { version: "v1.0.0", latest: { tag: "v1.1.0", kind: "stable", commit: "2".repeat(40) }, latestUnavailable: false, updateAvailable: true, skipped: lookup.skipped });
+    // Already on the newest release it can run: nothing is offered, and the newer release is still named.
+    const current = await pluginVersionInfo(carpoolSource, "2".repeat(40), env, "carpool");
+    assert.deepEqual(current, { version: "v1.1.0", latest: { tag: "v1.1.0", kind: "stable", commit: "2".repeat(40) }, latestUnavailable: false, updateAvailable: false, skipped: lookup.skipped });
+    // A definite answer for a commit is kept: the same questions read no package.json again.
+    const before = github.calls.length;
+    await pluginVersionInfo(carpoolSource, "1".repeat(40), env, "carpool");
+    assert.equal(github.calls.length, before);
+    // No release it can run: nothing is offered, with the newest release's reason.
+    for (const commit of Object.keys(ranges)) ranges[commit] = ">=2.5.0 <3.0.0";
+    clearPluginReleaseCache();
+    const none = await lookupPluginRelease({ id: "carpool", source: carpoolSource }, env);
+    assert.equal(none.release, null); assert.match(none.reason!, /^No release that this installation can run was found\. v1\.2\.0: /);
+    // Without an official release to compare with, the newest is offered as before and review reports what it finds.
+    assert.equal((await newestStableRelease(carpoolSource)).release?.tag, "v1.2.0");
+    assert.equal((await pluginVersionInfo(carpoolSource, "1".repeat(40))).latest?.tag, "v1.2.0");
+  } finally { globalThis.fetch = faked; restore(); clearPluginReleaseCache(); }
+});
+
+/** The official Outreach repository with three stable releases; v1.7.0 needs a LancerLogin newer than the installed one. */
+async function withOutreachReleases(run: (github: GitHub) => Promise<void>) {
+  clearPluginReleaseCache();
+  const github = new GitHub();
+  const stable = (tag: string) => ({ tag_name: tag, draft: false, prerelease: false, immutable: true });
+  github.outreach = { releases: [stable("v1.7.0"), stable("v1.6.0"), stable("v1.5.0")], tags: { "v1.5.0": "e".repeat(40), "v1.6.0": "6".repeat(40), "v1.7.0": "7".repeat(40) } };
+  const ranges: Record<string, string> = { ["e".repeat(40)]: ">=2.0.0-beta.1 <3.0.0", ["6".repeat(40)]: ">=2.0.0-beta.11 <3.0.0", ["7".repeat(40)]: ">=2.2.0 <3.0.0" };
+  const restore = github.install(); const faked = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/repos/isriah/lancerlogin-outreach/contents/package.json") { github.calls.push({ url: url.href, method: "GET", authorization: new Headers(init?.headers).get("authorization") }); return Response.json({ version: "1.0.0", lancerlogin: { moduleId: "hour-tracking", contract: 1, core: ranges[url.searchParams.get("ref")!] } }); }
+    return faked(input, init);
+  };
+  try { await run(github); } finally { globalThis.fetch = faked; restore(); clearPluginReleaseCache(); }
+}
+
+test("official plugins follow their own releases: an update records the newest release the target LancerLogin can run", async () => {
+  await withOutreachReleases(async (github) => {
+    const env = environment();
+    const pinned = (commit: string, tag: string) => [{ id: "hour-tracking", source: outreachSource, commit, tag }];
+    // The installed release cannot run v1.7.0, so v1.6.0 is recorded; the target of a release update can.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", installed), { pins: pinned("6".repeat(40), "v1.6.0"), changed: true, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "2.2.0", installed), { pins: pinned("7".repeat(40), "v1.7.0"), changed: true, deferred: [] });
+    // Already on that release: recorded, so the update keeps it, and nothing changes.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", { "hour-tracking": { source: outreachSource, commit: "6".repeat(40), official: true } }), { pins: pinned("6".repeat(40), "v1.6.0"), changed: false, deferred: [] });
+    // A commit the installation pinned itself holds the plugin there; an installation that opted out of official
+    // modules, or composes the module from another source, has nothing to resolve.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", { "hour-tracking": { source: outreachSource, commit: "e".repeat(40), official: true, selected: true } }), { pins: [], changed: false, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", {}), { pins: [], changed: false, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", { "hour-tracking": { source: carpoolSource, commit: "e".repeat(40) } }), { pins: [], changed: false, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "development", installed), { pins: [], changed: false, deferred: [] });
+    for (const call of github.calls) assert.equal(new URL(call.url).origin, "https://api.github.com");
+    // Releases that cannot be read: the installed commit is recorded without a tag, so the update keeps a release the
+    // installation already follows; on the commit this LancerLogin shipped with, nothing is recorded.
+    clearPluginReleaseCache(); github.outreach = 503;
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", installed), { pins: pinned("e".repeat(40), ""), changed: false, deferred: [] });
+    const shippedCommit = JSON.parse(readFileSync(new URL("../scripts/official-modules.json", import.meta.url), "utf8")).modules[0].commit as string;
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", { "hour-tracking": { source: outreachSource, commit: shippedCommit, official: true } }), { pins: [], changed: false, deferred: [] });
+  });
+});
+
+test("a newer official plugin release is installed by a module update that needs no selection credential, and the request records it", async () => {
+  await withOutreachReleases(async () => {
+    const env = environment(); delete (env as Partial<Env>).MODULE_SELECTION_TOKEN;
+    const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+    // Nothing to install (this test build composes no official plugin): the selection credential is still required.
+    assert.equal((await (await worker.fetch(new Request("https://api.example.test/admin/web-updates/prepare", { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ mode: "modules" }) }), env)).json()).code, "selection_credential_required");
+    const prepared = await prepareWebUpdate(env, "admin", { mode: "modules", releasePins: (targetVersion) => resolveReleasePins(env, targetVersion, installed) });
+    assert.equal(prepared.request!.mode, "modules");
+    assert.deepEqual(prepared.request!.moduleReleases, [{ id: "hour-tracking", tag: "v1.6.0" }]);
+    const row = (await latestUpdate(env))!;
+    assert.deepEqual(JSON.parse(row.official_pins_json!), [{ id: "hour-tracking", source: outreachSource, commit: "6".repeat(40), tag: "v1.6.0" }]);
+    assert.equal(row.module_selection_sha, null);
+  });
+  // A lookup that fails never blocks a release update: nothing is recorded.
+  await withGitHub(async () => {
+    clearPluginReleaseCache();
+    const env = environment();
+    const view = await prepareWebUpdate(env, "admin", { mode: "modules", selectionSha: async () => "0".repeat(40), releasePins: async () => { throw new Error("lookup failed"); } });
+    assert.deepEqual(view.request?.moduleReleases, []);
+    assert.equal((await latestUpdate(env))!.official_pins_json, null);
+  });
+});
+
+test("one pasted token commits a module selection and starts the update; without Contents write a commit is refused with that reason", async () => {
+  const { encryptIntegration } = await import("../apps/api/src/integration-crypto.ts");
+  const { withGitHubCredentials } = await import("../apps/api/src/github-credential-store.ts");
+  // No Worker secrets at all: the only token is the one an Admin pasted, stored encrypted in D1.
+  const env = { ...environment(), INTEGRATION_KEY: secret, INSTALLATION_SLUG: "example", WEB_UPDATE_TOKEN: undefined, WEB_UPDATE_TOKEN_EXPIRES_AT: undefined, MODULE_SELECTION_TOKEN: undefined, MODULE_SELECTION_TOKEN_EXPIRES_AT: undefined } as Env & { DB: D1 };
+  const sealed = await encryptIntegration({ token: selectionToken }, secret);
+  env.DB.sqlite.prepare("INSERT INTO installation_github_credentials (purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) VALUES ('github', ?, ?, ?, ?, ?, 'admin')").run(sealed.ciphertext, sealed.iv, new Date(Date.now() + 30 * 86_400_000).toISOString(), new Date().toISOString(), new Date().toISOString());
+  resetCredentialObservations();
+  const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+  const call = (path: string, body?: unknown) => worker.fetch(new Request(`https://api.example.test${path}`, { method: body === undefined ? "GET" : "POST", headers: { cookie, origin, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), env);
+  await withGitHub(async (github) => {
+    const resolved = await withGitHubCredentials(env);
+    assert.equal(resolved.WEB_UPDATE_TOKEN, selectionToken); assert.equal(resolved.MODULE_SELECTION_TOKEN, selectionToken);
+    assert.equal(resolved.githubCredential?.selection, "stored");
+    // While the repository still has upgrade-web.yml, which runs the repository's own scripts beside the Cloudflare
+    // credential, one token that can commit and start workflows is refused before anything is written.
+    await assert.rejects(commitPluginChange(resolved, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed),
+      (error: { code?: string; message?: string }) => error.code === "token_contents_with_earlier_workflow" && /Actions only/.test(error.message ?? "") && /Required reviewers on the production environment/.test(error.message ?? "") && /No change was made/.test(error.message ?? ""));
+    assert.equal(github.calls.some((entry) => entry.method === "PUT"), false); assert.equal(github.files.has("lancerlogin.modules.json"), false);
+    // With the launcher in place and the earlier workflow gone, the same token commits.
+    github.earlierWorkflow = false; github.launcher = true;
+    // The commit, through the same token.
+    const committed = await commitPluginChange(resolved, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed);
+    assert.equal(committed.committed.selectionSha, blob(github.files.get("lancerlogin.modules.json")!));
+    // The update that applies it, prepared and started through the routes, which read the token from D1.
+    const prepared = await (await call("/admin/web-updates/prepare", { mode: "modules" })).json();
+    assert.equal(prepared.request?.mode, "modules", JSON.stringify(prepared));
+    await recordUpdateBackup(resolved, prepared.request.requestId);
+    assert.equal((await call("/admin/web-updates/start", { requestId: prepared.request.requestId, backupSaved: true })).status, 202);
+    const dispatches = github.calls.filter((entry) => entry.url.endsWith("/dispatches"));
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0]!.authorization, `Bearer ${selectionToken}`, "the dispatch carries the same token as the commit");
+    const commits = github.calls.filter((entry) => entry.method === "PUT");
+    assert.equal(commits.length, 1); assert.equal(commits[0]!.authorization, `Bearer ${selectionToken}`);
+    // Every authenticated call used that one token.
+    assert.deepEqual([...new Set(github.calls.map((entry) => entry.authorization).filter(Boolean))], [`Bearer ${selectionToken}`]);
+    env.DB.sqlite.exec("UPDATE web_update_requests SET state = 'succeeded'");
+    let setup = (await (await call("/admin/web-updates/status")).json()).setup;
+    assert.equal(setup.credential.source, "stored"); assert.equal(setup.credential.moduleChanges, "ready");
+
+    // A token with Actions only: GitHub refuses the commit, and both the error and the Setup status say why.
+    github.putStatus = 403;
+    const selectionSha = blob(github.files.get("lancerlogin.modules.json")!);
+    await assert.rejects(commitPluginChange(resolved, signedInEarlier, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha, trustConfirmed: true }, installed),
+      (error: { code?: string; message?: string }) => error.code === "selection_credential_permission" && /Module changes need Contents: Read and write on the GitHub token/.test(error.message ?? ""));
+    setup = (await (await call("/admin/web-updates/status")).json()).setup;
+    assert.equal(setup.credential.state, "ready", "updates still work"); assert.equal(setup.credential.moduleChanges, "contents_refused");
+    // Once the permission is added the same token commits again, and the row clears.
+    github.putStatus = undefined;
+    await commitPluginChange(resolved, signedInEarlier, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha, trustConfirmed: true }, installed);
+    setup = (await (await call("/admin/web-updates/status")).json()).setup;
+    assert.equal(setup.credential.moduleChanges, "ready");
+  });
+  resetCredentialObservations();
+});
+
+test("before an expired earlier module token fails a module request, the pasted token is asked again and used once it has Contents", async () => {
+  const { encryptIntegration } = await import("../apps/api/src/integration-crypto.ts");
+  const { withGitHubCredentials, resetContentsProbe } = await import("../apps/api/src/github-credential-store.ts");
+  // An Actions-only token was pasted beside an earlier module token, which has since expired. The owner then added
+  // Contents to the pasted token on GitHub, without pasting it again.
+  const env = { ...environment(), INTEGRATION_KEY: secret, INSTALLATION_SLUG: "example", WEB_UPDATE_TOKEN: undefined, WEB_UPDATE_TOKEN_EXPIRES_AT: undefined,
+    MODULE_SELECTION_TOKEN: "synthetic-expired-module-token", MODULE_SELECTION_TOKEN_EXPIRES_AT: new Date(Date.now() - 86_400_000).toISOString() } as Env & { DB: D1 };
+  const sealed = await encryptIntegration({ token: selectionToken, contents: "refused" }, secret);
+  env.DB.sqlite.prepare("INSERT INTO installation_github_credentials (purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) VALUES ('github', ?, ?, ?, ?, ?, 'admin')").run(sealed.ciphertext, sealed.iv, new Date(Date.now() + 30 * 86_400_000).toISOString(), new Date().toISOString(), new Date().toISOString());
+  resetCredentialObservations(); resetContentsProbe();
+  const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+  const state = async () => await (await worker.fetch(new Request("https://api.example.test/admin/plugins", { headers: { cookie, origin } }), env)).json() as { credential: { state: string }; selection: unknown; error: unknown };
+  await withGitHub(async (github) => {
+    github.files.set("lancerlogin.modules.json", serializeSelection({ modules: [{ id: "carpool", source: carpoolSource, commit: pluginCommit }] }));
+    // While upgrade-web.yml is in the repository the guard keeps the pasted token away from module changes.
+    const blocked = await state();
+    assert.equal(blocked.credential.state, "expired"); assert.equal(blocked.selection, null);
+    assert.equal((await withGitHubCredentials(env, { fresh: true })).githubCredential?.selection, "legacy");
+    assert.equal(github.calls.some((entry) => entry.authorization === "Bearer synthetic-expired-module-token"), false, "the expired token is never sent");
+    // With the launcher only, the same request finds that the pasted token can now read contents, records it and uses it.
+    github.earlierWorkflow = false; github.launcher = true; resetContentsProbe();
+    const served = await state();
+    assert.equal(served.credential.state, "ready"); assert.notEqual(served.selection, null); assert.equal(served.error, null);
+    const resolved = await withGitHubCredentials(env, { fresh: true });
+    assert.equal(resolved.MODULE_SELECTION_TOKEN, selectionToken);
+    assert.deepEqual(resolved.githubCredential && [resolved.githubCredential.selection, resolved.githubCredential.savedWithoutContents], ["stored", false]);
+    // Nothing was pasted again and no save was audited.
+    assert.equal(env.DB.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE target_type = 'github_credential'").get()?.n, 1);
+  });
+  resetCredentialObservations(); resetContentsProbe();
+});
+
+// Optional plugins follow their releases: the selection file, the dashboard's change, and what an update records.
+const followed = (commit = pluginCommit) => ({ id: "carpool", source: carpoolSource, follow: "stable" as const, commit });
+const selectionWith = (...modules: object[]) => `${JSON.stringify({ format: 1, modules }, null, 2)}\n`;
+
+test("a selection entry is held at its commit or follows its releases from it, and nothing else is accepted", () => {
+  const held = { id: "carpool", source: carpoolSource, commit: pluginCommit };
+  const document = parseSelectionFile(selectionWith(held, { id: "other", source: "https://github.com/example/other.git", follow: "stable", commit: nextCommit }));
+  assert.deepEqual(document.modules, [held, { id: "other", source: "https://github.com/example/other.git", commit: nextCommit, follow: "stable" }]);
+  assert.equal("follow" in document.modules[0]!, false, "a held entry carries no follow field");
+  // Round trip: what the Worker writes is what it read, a held entry exactly as before followed entries existed.
+  const written = serializeSelection(document);
+  assert.equal(written, selectionWith(held, { id: "other", source: "https://github.com/example/other.git", follow: "stable", commit: nextCommit }));
+  assert.deepEqual(parseSelectionFile(written), document);
+  assert.equal(serializeSelection({ modules: [held] }), selectionWith(held), "a selection without followed entries is byte for byte the earlier format");
+  // The retired track field is still read beside follow, and dropped.
+  assert.deepEqual(parseSelectionFile(selectionWith({ ...followed(), track: "nightly" })).modules, [{ id: "carpool", source: carpoolSource, commit: pluginCommit, follow: "stable" }]);
+  // Hostile and mistaken values: only the exact string "stable" follows, and a followed entry still needs its commit.
+  for (const follow of ["beta", "nightly", "Stable", "stable ", "", true, false, 1, null, ["stable"], { track: "stable" }, "x".repeat(5_000)]) {
+    assert.throws(() => parseSelectionFile(selectionWith({ ...followed(), follow })), /follow .* is not supported/, `follow ${JSON.stringify(follow).slice(0, 30)}`);
+  }
+  assert.throws(() => parseSelectionFile(selectionWith({ id: "carpool", source: carpoolSource, follow: "stable" })), /is missing: commit/);
+  assert.throws(() => parseSelectionFile(selectionWith({ ...followed(), commit: "main" })), /full 40-character/);
+  assert.throws(() => parseSelectionFile(selectionWith({ ...followed(), follows: "stable" })), /unknown keys: follows/);
+  // The refusal never echoes an oversized value back.
+  try { parseSelectionFile(selectionWith({ ...followed(), follow: "x".repeat(5_000) })); assert.fail("accepted"); } catch (error) { assert.ok((error as Error).message.length < 300); }
+  // LancerLogin's own official list always follows and never says so.
+  assert.throws(() => parseSelectionFile(JSON.stringify({ format: 1, modules: [followed()] }), { name: "official-modules.json", official: true }), /unknown keys: follow/);
+});
+
+test("a followed entry is pending only until the build composes it from its starting commit", () => {
+  const build = (value: Partial<InstalledPlugins[string]>): InstalledPlugins => ({ carpool: { source: carpoolSource, commit: pluginCommit, selected: true, ...value } });
+  const pending = (entry: object, installedNow: InstalledPlugins) => pendingChanges(parseSelectionFile(selectionWith(entry)), installedNow).map((change) => change.kind);
+  // Choosing to follow, or to hold, at the commit the build runs changes nothing to deploy.
+  assert.deepEqual(pending(followed(), build({})), []);
+  assert.deepEqual(pending({ id: "carpool", source: carpoolSource, commit: nextCommit }, build({ commit: nextCommit, floor: pluginCommit })), []);
+  // A build that followed from this starting commit runs a newer release: not a pending change.
+  assert.deepEqual(pending(followed(), build({ commit: nextCommit, floor: pluginCommit })), []);
+  // Another starting commit, another source, a held entry at another commit and a new module still are.
+  assert.deepEqual(pending(followed("9".repeat(40)), build({ commit: nextCommit, floor: pluginCommit })), ["upgrade"]);
+  assert.deepEqual(pending({ ...followed(), source: "https://github.com/example/fork.git" }, build({ floor: pluginCommit })), ["upgrade"]);
+  assert.deepEqual(pending({ id: "carpool", source: carpoolSource, commit: pluginCommit }, build({ commit: nextCommit, floor: pluginCommit })), ["upgrade"]);
+  assert.deepEqual(pending({ id: "carpool", source: carpoolSource, commit: nextCommit }, build({})), ["upgrade"], "a held entry is unchanged: any other commit is pending");
+  assert.deepEqual(pending(followed(), {}), ["add"]);
+});
+
+/** Carpool's repository with three stable releases; v1.2.0 needs a LancerLogin newer than the installed one. */
+async function withCarpoolReleases(run: (github: GitHub) => Promise<void>) {
+  clearPluginReleaseCache();
+  const github = new GitHub();
+  const stable = (tag: string) => ({ tag_name: tag, draft: false, prerelease: false, immutable: true });
+  github.releases = [stable("v1.2.0"), stable("v1.1.0"), stable("v1.0.0")];
+  github.tags = { "v1.0.0": "1".repeat(40), "v1.1.0": "2".repeat(40), "v1.2.0": "3".repeat(40) };
+  const packages: Record<string, { version: string; core: string }> = { ["1".repeat(40)]: { version: "1.0.0", core: ">=2.0.0-beta.1 <3.0.0" }, ["2".repeat(40)]: { version: "1.1.0", core: ">=2.0.0-beta.11 <3.0.0" }, ["3".repeat(40)]: { version: "1.2.0", core: ">=2.2.0 <3.0.0" }, [pluginCommit]: { version: "1.0.0", core: ">=2.0.0-beta.1 <3.0.0" } };
+  const restore = github.install(); const faked = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/repos/example/lancerlogin-carpool/contents/package.json" && packages[url.searchParams.get("ref")!]) {
+      github.calls.push({ url: url.href, method: "GET", authorization: new Headers(init?.headers).get("authorization") });
+      const { version, core } = packages[url.searchParams.get("ref")!]!;
+      return Response.json({ version, lancerlogin: { moduleId: "carpool", contract: 1, core, tablePrefix: "carpool_" } });
+    }
+    return faked(input, init);
+  };
+  try { await run(github); } finally { globalThis.fetch = faked; restore(); clearPluginReleaseCache(); }
+}
+const document = (...modules: object[]) => parseSelectionFile(selectionWith(...modules));
+
+test("optional plugins follow their releases: an update records the newest release the target LancerLogin can run, for followed entries only", async () => {
+  await withCarpoolReleases(async (github) => {
+    const env = environment();
+    const running = (commit: string, floor?: string): InstalledPlugins => ({ carpool: { source: carpoolSource, commit, selected: true, ...(floor ? { floor } : {}) } });
+    const pin = (commit: string, tag: string) => [{ id: "carpool", source: carpoolSource, commit, tag }];
+    const follow = document(followed("1".repeat(40)));
+    // The installed release cannot run v1.2.0, so v1.1.0 is recorded; the target of a release update can run v1.2.0.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", running("1".repeat(40)), follow), { pins: pin("2".repeat(40), "v1.1.0"), changed: true, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "2.2.0", running("1".repeat(40)), follow), { pins: pin("3".repeat(40), "v1.2.0"), changed: true, deferred: [] });
+    // Already on that release: recorded, so the update keeps it, and nothing changes.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", running("2".repeat(40), "1".repeat(40)), follow), { pins: pin("2".repeat(40), "v1.1.0"), changed: false, deferred: [] });
+    // A held entry is never resolved, whatever is published and whatever the build was composed from.
+    const held = document({ id: "carpool", source: carpoolSource, commit: "1".repeat(40) });
+    const before = github.calls.length;
+    assert.deepEqual(await resolveReleasePins(env, "2.2.0", running("1".repeat(40)), held), { pins: [], changed: false, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "2.2.0", running("2".repeat(40), "1".repeat(40)), held), { pins: [], changed: false, deferred: [] });
+    assert.equal(github.calls.length, before, "nothing is read for a held entry");
+    // Without a readable selection (no credential), the entries this build followed are resolved, and no others.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", running("1".repeat(40), "1".repeat(40)), null), { pins: pin("2".repeat(40), "v1.1.0"), changed: true, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", running("1".repeat(40)), null), { pins: [], changed: false, deferred: [] });
+    // A release older than the commit the entry starts from is never recorded: the entry starts at v1.2.0's commit,
+    // and this LancerLogin can only run v1.1.0.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", running("3".repeat(40)), document(followed("3".repeat(40)))), { pins: [], changed: false, deferred: [] });
+    // A module the build does not run yet gets its release; an official module is resolved beside it, once.
+    assert.deepEqual((await resolveReleasePins(env, "2.0.0-beta.11", {}, follow)).pins, pin("2".repeat(40), "v1.1.0"));
+    // A followed source on another host is never contacted.
+    const elsewhere = document({ id: "carpool", source: "https://git.example.org/example/carpool.git", follow: "stable", commit: "1".repeat(40) });
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", { carpool: { source: "https://git.example.org/example/carpool.git", commit: "1".repeat(40), selected: true } }, elsewhere), { pins: [], changed: false, deferred: [] });
+    for (const call of github.calls) assert.equal(new URL(call.url).origin, "https://api.github.com");
+  });
+});
+
+test("a failed GitHub read never blocks an update and never takes a followed plugin backwards", async () => {
+  await withCarpoolReleases(async (github) => {
+    const env = environment();
+    const follow = document(followed("1".repeat(40)));
+    clearPluginReleaseCache(); github.releases = 503;
+    // The build already runs v1.1.0: its commit is recorded without a tag, so the update keeps it rather than composing
+    // the commit the entry starts from. On the starting commit there is nothing to keep.
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", { carpool: { source: carpoolSource, commit: "2".repeat(40), selected: true, floor: "1".repeat(40) } }, follow), { pins: [{ id: "carpool", source: carpoolSource, commit: "2".repeat(40), tag: "" }], changed: false, deferred: [] });
+    assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", { carpool: { source: carpoolSource, commit: "1".repeat(40), selected: true } }, follow), { pins: [], changed: false, deferred: [] });
+    // Preparation itself: a lookup that throws records nothing and the update is still prepared.
+    const view = await prepareWebUpdate(env, "admin", { mode: "modules", selectionSha: async () => "0".repeat(40), releasePins: async () => { throw new Error("lookup failed"); } });
+    assert.equal(view.request?.state, "prepared");
+    assert.equal((await latestUpdate(env))!.official_pins_json, null);
+  });
+});
+
+/** Followed plugins whose repositories hold `count` releases and tags each, none of which this LancerLogin can run. */
+async function withLargeRepositories(count: number, run: (context: { calls: string[]; ids: string[]; selection: ReturnType<typeof document>; installedNow: InstalledPlugins; source: (id: string) => string }) => Promise<void>) {
+  clearPluginReleaseCache();
+  const calls: string[] = []; const previous = globalThis.fetch;
+  const ids = ["a", "b", "c", "d", "e", "f"].map((letter) => `plugin-${letter}`);
+  const all = Array.from({ length: count }, (_, index) => ({ tag: `v1.${index}.0`, sha: index.toString(16).padStart(40, "0") }));
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input)); calls.push(`${url.pathname}${url.search}`);
+    const match = /^\/repos\/example\/(plugin-[a-f])\/(releases|tags|contents\/package\.json)$/.exec(url.pathname);
+    if (!match) return new Response(null, { status: 404 });
+    const page = Number(url.searchParams.get("page") ?? 1); const slice = all.slice((page - 1) * 100, page * 100);
+    if (match[2] === "releases") return Response.json(slice.map(({ tag }) => ({ tag_name: tag, draft: false, prerelease: false, immutable: true })));
+    if (match[2] === "tags") return Response.json(slice.map(({ tag, sha }) => ({ name: tag, commit: { sha } })));
+    return Response.json({ version: "1.0.0", lancerlogin: { moduleId: match[1], contract: 1, core: ">=9.0.0" } });
+  };
+  const source = (id: string) => `https://github.com/example/${id}.git`;
+  const start = "0".repeat(39) + "a";
+  try {
+    await run({ calls, ids, source, selection: document(...ids.map((id) => ({ id, source: source(id), follow: "stable", commit: start }))),
+      // Every plugin already runs a release other than its starting commit, so a plugin that is not looked up must be kept.
+      installedNow: Object.fromEntries(ids.map((id) => [id, { source: source(id), commit: "9".repeat(40), selected: true, floor: start }])) });
+  } finally { globalThis.fetch = previous; clearPluginReleaseCache(); }
+}
+
+test("release lookups for one update stay inside the Workers Free subrequest budget, counting every page of releases and tags", async () => {
+  // Three uncached plugins, each with two pages of releases and two of tags and five releases to check: the worst
+  // case that preparation still looks up. Every request that leaves is counted here, not estimated.
+  await withLargeRepositories(150, async ({ calls, ids, source, selection, installedNow }) => {
+    const env = environment();
+    const three = document(...selection.modules.slice(0, 3));
+    const result = await resolveReleasePins(env, "2.0.0-beta.11", installedNow, three);
+    assert.deepEqual(result.deferred, [], "three plugins are looked up from nothing");
+    assert.equal(calls.filter((path) => /\/(releases|tags)\?/.test(path)).length, 12, "two pages each of releases and tags, for three plugins");
+    assert.ok(calls.length <= releasePinLookupBudget, `${calls.length} GitHub requests for three plugins`);
+    // The rest of preparation makes at most 11 requests; together they stay under the limit of 50.
+    assert.ok(calls.length + 11 <= 50, `${calls.length} + 11 subrequests`);
+    // With six, the ones the budget no longer covers wait, and the total is still inside it.
+    clearPluginReleaseCache(); calls.length = 0;
+    const six = await resolveReleasePins(env, "2.0.0-beta.11", installedNow, selection);
+    assert.ok(calls.length <= releasePinLookupBudget, `${calls.length} GitHub requests for six plugins`);
+    assert.deepEqual(six.deferred, ["plugin-d", "plugin-e", "plugin-f"]);
+    // Looked up or not, no plugin is taken backwards: each keeps the commit it runs.
+    assert.deepEqual(six.pins, ids.map((id) => ({ id, source: source(id), commit: "9".repeat(40), tag: "" })));
+    assert.equal(six.changed, false);
+    // Answers are cached for the isolate, so the next preparation reaches the plugins that waited.
+    calls.length = 0;
+    const again = await resolveReleasePins(env, "2.0.0-beta.11", installedNow, selection);
+    assert.deepEqual(again.deferred, []);
+    assert.ok(calls.length <= releasePinLookupBudget);
+  });
+});
+
+test("a plugin with long release and tag lists is looked up when it is the one that needs it, and deferred, still inside the budget, when several do", async () => {
+  await withLargeRepositories(450, async ({ calls, ids, source, selection, installedNow }) => {
+    const env = environment();
+    // Its own Update: the only plugin that needs a lookup gets what is left of the budget, so five pages each of
+    // releases and tags are read and it is resolved, not deferred on every preparation.
+    const one = await resolveReleasePins(env, "2.0.0-beta.11", installedNow, document(selection.modules[0]!));
+    assert.deepEqual(one.deferred, [], "the one plugin is looked up");
+    assert.ok(calls.some((path) => path.includes("/releases?") && path.includes("page=5")) && calls.some((path) => path.includes("/tags?") && path.includes("page=5")));
+    assert.ok(calls.length <= releasePinLookupBudget, `${calls.length} GitHub requests for one large plugin`);
+    // Three of them cannot all be read: the budget still bounds the total, and each keeps the commit it runs.
+    clearPluginReleaseCache(); calls.length = 0;
+    const three = await resolveReleasePins(env, "2.0.0-beta.11", installedNow, document(...selection.modules.slice(0, 3)));
+    assert.ok(calls.length <= releasePinLookupBudget, `${calls.length} GitHub requests for three large plugins`);
+    assert.ok(calls.length + 11 <= 50);
+    assert.ok(three.deferred.length >= 2 && three.deferred.every((id) => ids.slice(0, 3).includes(id)), JSON.stringify(three.deferred));
+    assert.deepEqual([...three.pins].sort((x, y) => x.id.localeCompare(y.id)), ids.slice(0, 3).map((id) => ({ id, source: source(id), commit: "9".repeat(40), tag: "" })));
+    // A truncated list is never cached as if it were the whole one: the module list still reads it in full.
+    clearPluginReleaseCache(); calls.length = 0;
+    await resolveReleasePins(env, "2.0.0-beta.11", installedNow, document(...selection.modules.slice(3, 6)));
+    calls.length = 0;
+    const info = await pluginVersionInfo(source("plugin-f"), "9".repeat(40), env, "plugin-f");
+    assert.equal(info.latestUnavailable, false);
+    assert.ok(calls.some((path) => path.includes("page=5")), "the full index is read outside preparation");
+  });
+  // A list longer than even the whole budget can read (ten pages of each) is deferred rather than read without end.
+  await withLargeRepositories(1_500, async ({ calls, selection, installedNow }) => {
+    const result = await resolveReleasePins(environment(), "2.0.0-beta.11", installedNow, document(selection.modules[0]!));
+    assert.deepEqual(result.deferred, ["plugin-a"]);
+    assert.ok(calls.length <= releasePinLookupBudget, `${calls.length} GitHub requests`);
+  });
+});
+
+test("preparation names the modules it did not look up, once, in its own answer", async () => {
+  await withGitHub(async () => {
+    const env = environment();
+    const prepared = await prepareWebUpdate(env, "admin", { mode: "modules", selectionSha: async () => "0".repeat(40), releasePins: async () => ({ pins: [], changed: false, deferred: ["carpool"] }) });
+    assert.deepEqual((prepared as { deferredModules?: unknown }).deferredModules, [{ id: "carpool" }]);
+    // The same request read again is no longer the answer to that preparation.
+    const again = await prepareWebUpdate(env, "admin", { mode: "modules", selectionSha: async () => "0".repeat(40), releasePins: async () => ({ pins: [], changed: false, deferred: ["carpool"] }) });
+    assert.equal("deferredModules" in again, false);
+  });
+});
+
+test("a selection read that fails once in preparation is read again, not remembered", async () => {
+  await withCarpoolReleases(async (github) => {
+    const env = environment();
+    github.files.set("lancerlogin.modules.json", selectionWith(followed("1".repeat(40))));
+    const faked = globalThis.fetch; let failures = 1;
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      // The first read of the private repository with the module token (the guard's) fails; the next one answers.
+      if (url.pathname === "/repos/example/private-install" && new Headers(init?.headers).get("authorization") === `Bearer ${selectionToken}` && failures-- > 0) return new Response(null, { status: 503 });
+      return faked(input, init);
+    };
+    try {
+      const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+      const response = await worker.fetch(new Request("https://api.example.test/admin/web-updates/prepare", { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ mode: "modules" }) }), env);
+      const body = await response.json() as { request?: { state: string }; code?: string };
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.request?.state, "prepared");
+      assert.equal((await latestUpdate(env))!.module_selection_sha, blob(github.files.get("lancerlogin.modules.json")!));
+    } finally { globalThis.fetch = faked; }
+  });
+});
+
+test("adding a module follows its releases when asked, and the Worker writes the entry composition reads", async () => {
+  await withCarpoolReleases(async (github) => {
+    const env = environment();
+    const review = await reviewPluginChange(env, { ...add, follow: "stable" }, {}, { userId: "admin" });
+    assert.equal(review.following, true);
+    assert.deepEqual(review.follow, { available: true });
+    assert.match(review.followStatement!, /without a review of that commit/);
+    assert.equal(review.trustRequired, true, "following never skips the trust acknowledgement for the source");
+    // The review covers the follow choice: a commit that says otherwise is not the change that was reviewed.
+    await assert.rejects(commitReviewedChange(env, fresh, { ...add, follow: "hold", selectionSha: review.selectionSha, reviewToken: review.reviewToken, trustConfirmed: true }, {}), { code: "review_required" });
+    await assert.rejects(commitReviewedChange(env, fresh, { ...add, selectionSha: review.selectionSha, reviewToken: review.reviewToken, trustConfirmed: true }, {}), { code: "review_required" });
+    await assert.rejects(commitReviewedChange(env, fresh, { ...add, follow: "stable", selectionSha: review.selectionSha, reviewToken: review.reviewToken }, {}), { code: "trust_confirmation_required" });
+    const result = await commitReviewedChange(env, fresh, { ...add, follow: "stable", selectionSha: review.selectionSha, reviewToken: review.reviewToken, trustConfirmed: true }, {});
+    assert.equal(result.committed.follows, true);
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith(followed()));
+    assert.match(JSON.parse(github.calls.find((call) => call.method === "PUT")!.body!).message, /^Add plugin carpool at c{12}, following its releases/);
+    const state = await pluginManagementState(env, { installed: {} });
+    assert.deepEqual(state.selection!.modules.map(({ id, follow }) => ({ id, follow })), [{ id: "carpool", follow: "stable" }]);
+    // Without a choice an addition is held, exactly as before; only "stable" and "hold" are choices.
+    await assert.rejects(reviewPluginChange(env, { ...add, id: "other", source: "https://github.com/example/other.git", follow: "beta" }, {}), { code: "invalid_request" });
+    await assert.rejects(reviewPluginChange(env, { action: "remove", id: "carpool", follow: "hold" }, {}), { code: "invalid_request" });
+  });
+  await withCarpoolReleases(async (github) => {
+    const env = environment();
+    await commitPluginChange(env, fresh, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, {});
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith({ id: "carpool", source: carpoolSource, commit: pluginCommit }), "an addition without a follow choice is held");
+  });
+});
+
+test("a module is switched between following and held by a commit to the selection, with nothing to deploy", async () => {
+  await withCarpoolReleases(async (github) => {
+    const env = environment();
+    const held = { id: "carpool", source: carpoolSource, commit: "1".repeat(40) };
+    github.files.set("lancerlogin.modules.json", selectionWith(held));
+    const current = () => blob(github.files.get("lancerlogin.modules.json")!);
+    const running: InstalledPlugins = { carpool: { source: carpoolSource, commit: "1".repeat(40), selected: true } };
+    const change = { action: "upgrade", id: "carpool", source: carpoolSource, commit: "1".repeat(40) };
+    // Held stays held: an update without a choice, at the same commit, is no change at all.
+    await assert.rejects(commitPluginChange(env, fresh, { ...change, selectionSha: current() }, running), { code: "unchanged" });
+    await assert.rejects(commitPluginChange(env, fresh, { ...change, follow: "hold", selectionSha: current() }, running), { code: "unchanged" });
+    // Follow releases: the same source, but trust widens from one commit to every later release, so the Worker asks
+    // for the acknowledgement and refuses without it. The entry's commit becomes where it starts.
+    const review = await reviewPluginChange(env, { ...change, follow: "stable" }, running);
+    assert.equal(review.trustRequired, true); assert.equal(review.following, true);
+    await assert.rejects(commitPluginChange(env, fresh, { ...change, follow: "stable", selectionSha: current() }, running), (error: { code?: string; message: string }) => error.code === "trust_confirmation_required" && /without a review of each commit/.test(error.message));
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith(held), "nothing was written without the acknowledgement");
+    await commitPluginChange(env, fresh, { ...change, follow: "stable", selectionSha: current(), trustConfirmed: true }, running);
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith(followed("1".repeat(40))));
+    assert.match(JSON.parse(github.calls.filter((call) => call.method === "PUT").at(-1)!.body!).message, /^Follow releases of plugin carpool from 1{12}/);
+    let state = await pluginManagementState(env, { installed: running });
+    assert.deepEqual(state.pending, [], "choosing to follow changes nothing to deploy");
+    assert.equal(state.installed[0]!.follows, true);
+    await assert.rejects(commitPluginChange(env, fresh, { ...change, follow: "stable", selectionSha: current() }, running), { code: "unchanged" });
+    // An entry that already follows is not asked again, whether the request names the choice or not.
+    assert.equal((await reviewPluginChange(env, { ...change, commit: "2".repeat(40), follow: "stable" }, running)).trustRequired, false);
+    // An update that names no choice keeps the entry following (a dashboard tab from before the choice existed).
+    await commitPluginChange(env, fresh, { ...change, commit: "2".repeat(40), selectionSha: current() }, running);
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith(followed("2".repeat(40))));
+    // Hold at this version: the commit the build runs, with no follow field left behind.
+    const ahead: InstalledPlugins = { carpool: { source: carpoolSource, commit: "2".repeat(40), selected: true, floor: "1".repeat(40) } };
+    await commitPluginChange(env, fresh, { ...change, commit: "2".repeat(40), follow: "hold", selectionSha: current() }, ahead);
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith({ ...held, commit: "2".repeat(40) }));
+    assert.match(JSON.parse(github.calls.filter((call) => call.method === "PUT").at(-1)!.body!).message, /^Hold plugin carpool at 2{12}/);
+    state = await pluginManagementState(env, { installed: ahead });
+    assert.deepEqual(state.pending, []);
+    assert.equal(state.installed[0]!.follows, false);
+    // Following again after holding asks again.
+    assert.equal((await reviewPluginChange(env, { ...change, commit: "2".repeat(40), follow: "stable" }, ahead)).trustRequired, true);
+    // Hold at this version while the selection points the module at another source that is not deployed: the commit the
+    // build runs belongs to the old repository, so holding it under the new source is refused.
+    const fork = "https://github.com/example/fork.git";
+    github.files.set("lancerlogin.modules.json", selectionWith({ ...followed("1".repeat(40)), source: fork }));
+    await assert.rejects(commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: fork, commit: "2".repeat(40), follow: "hold", selectionSha: current() }, ahead), { code: "source_change_pending" });
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith({ ...followed("1".repeat(40)), source: fork }));
+    github.files.set("lancerlogin.modules.json", selectionWith({ ...held, commit: "2".repeat(40) }));
+    const audit = env.DB.sqlite.prepare("SELECT metadata_json FROM audit_log WHERE action = 'module_selection.changed' ORDER BY rowid").all().map((row) => JSON.parse(String(row.metadata_json)).follows);
+    assert.deepEqual(audit, [true, true, false]);
+  });
+});
+
+test("releases that cannot be read cannot be followed: the review says why and commit refuses", async () => {
+  await withCarpoolReleases(async (github) => {
+    const env = environment();
+    // Another host is never contacted.
+    const elsewhere = "https://git.example.org/example/carpool.git";
+    const before = github.calls.length;
+    assert.deepEqual(await followAvailability(elsewhere, env), { available: false, reason: "Releases can be followed only for modules on github.com. This module is held at the exact commit instead." });
+    assert.equal(github.calls.length, before);
+    const other = await reviewPluginChange(env, { action: "add", id: "carpool", source: elsewhere, commit: pluginCommit, follow: "stable" }, {}, { userId: "admin" });
+    assert.equal(other.follow!.available, false);
+    await assert.rejects(commitReviewedChange(env, fresh, { action: "add", id: "carpool", source: elsewhere, commit: pluginCommit, follow: "stable", selectionSha: other.selectionSha, reviewToken: other.reviewToken, trustConfirmed: true }, {}), { code: "follow_unavailable" });
+    // A private repository, or GitHub not answering: the releases cannot be read.
+    for (const status of [404, 503]) {
+      clearPluginReleaseCache(); github.releases = status;
+      const review = await reviewPluginChange(env, { ...add, follow: "stable" }, {}, { userId: "admin" });
+      assert.equal(review.follow!.available, false);
+      assert.match(review.follow!.reason!, /could not be read/);
+      await assert.rejects(commitReviewedChange(env, fresh, { ...add, follow: "stable", selectionSha: review.selectionSha, reviewToken: review.reviewToken, trustConfirmed: true }, {}), { code: "follow_unavailable" });
+      // The exact commit can still be held.
+      assert.equal((await reviewPluginChange(env, { ...add, follow: "hold" }, {})).following, false);
+    }
+    assert.equal(github.files.has("lancerlogin.modules.json"), false, "nothing was written");
+    // An entry that already follows this source is not refused because GitHub is unavailable now.
+    github.files.set("lancerlogin.modules.json", selectionWith(followed("1".repeat(40))));
+    const running: InstalledPlugins = { carpool: { source: carpoolSource, commit: "1".repeat(40), selected: true } };
+    await commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: "2".repeat(40), follow: "stable", selectionSha: blob(github.files.get("lancerlogin.modules.json")!) }, running);
+    assert.equal(github.files.get("lancerlogin.modules.json"), selectionWith(followed("2".repeat(40))));
+  });
+});
+
+test("a followed plugin's newer release is installed by a module update without the module token, and the request names it", async () => {
+  await withCarpoolReleases(async () => {
+    const env = environment(); delete (env as Partial<Env>).MODULE_SELECTION_TOKEN;
+    const running: InstalledPlugins = { carpool: { source: carpoolSource, commit: "1".repeat(40), selected: true, floor: "1".repeat(40) } };
+    const prepared = await prepareWebUpdate(env, "admin", { mode: "modules", releasePins: (targetVersion) => resolveReleasePins(env, targetVersion, running, null) });
+    assert.equal(prepared.request!.mode, "modules");
+    assert.deepEqual(prepared.request!.moduleReleases, [{ id: "carpool", tag: "v1.1.0" }]);
+    assert.deepEqual(JSON.parse((await latestUpdate(env))!.official_pins_json!), [{ id: "carpool", source: carpoolSource, commit: "2".repeat(40), tag: "v1.1.0" }]);
+  });
+  // A held plugin with a newer release changes nothing: the module token is still needed for a module update.
+  await withCarpoolReleases(async () => {
+    const env = environment(); delete (env as Partial<Env>).MODULE_SELECTION_TOKEN;
+    const running: InstalledPlugins = { carpool: { source: carpoolSource, commit: "1".repeat(40), selected: true } };
+    await assert.rejects(prepareWebUpdate(env, "admin", { mode: "modules", releasePins: (targetVersion) => resolveReleasePins(env, targetVersion, running, null) }), { code: "selection_credential_required" });
+  });
+});
+
+test("a lookup that breaks part-way for one plugin keeps that plugin where it is", async () => {
+  await withCarpoolReleases(async () => {
+    const env = environment(); const faked = globalThis.fetch;
+    // GitHub answers 200 for package.json and then the body fails to arrive.
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/repos/example/lancerlogin-carpool/contents/package.json") return new Response(new ReadableStream({ start(controller) { controller.error(new Error("connection reset")); } }));
+      return faked(input, init);
+    };
+    try {
+      const running: InstalledPlugins = { carpool: { source: carpoolSource, commit: "2".repeat(40), selected: true, floor: "1".repeat(40) } };
+      assert.deepEqual(await resolveReleasePins(env, "2.0.0-beta.11", running, document(followed("1".repeat(40)))), { pins: [{ id: "carpool", source: carpoolSource, commit: "2".repeat(40), tag: "" }], changed: false, deferred: [] });
+    } finally { globalThis.fetch = faked; }
+  });
+});
+
+test("/health reports each composed plugin's commit beside the module IDs it already lists, and nothing else about it", async () => {
+  const { externalModuleSources } = await import("../apps/api/src/generated/external-module-data.ts");
+  const response = await worker.fetch(new Request("https://api.example.test/health"), environment());
+  const text = await response.text(); const health = JSON.parse(text) as { modules: string[]; pluginCommits: Record<string, { commit: string; sourceHash: string; floor?: string }> };
+  // The commit, the SHA-256 of the source it was composed from (so a change of source can be told without publishing a
+  // third-party repository), and the floor it was composed above when it follows its releases.
+  assert.deepEqual(health.pluginCommits, Object.fromEntries(Object.entries(externalModuleSources as InstalledPlugins).map(([id, plugin]) => [id, { commit: plugin.commit, sourceHash: createHash("sha256").update(plugin.source).digest("hex"), ...(plugin.floor ? { floor: plugin.floor } : {}) }])));
+  for (const [id, plugin] of Object.entries(health.pluginCommits)) { assert.ok(health.modules.includes(id)); assert.match(plugin.commit, /^[0-9a-f]{40}$/); assert.match(plugin.sourceHash, /^[0-9a-f]{64}$/); assert.deepEqual(Object.keys(plugin).filter((key) => !["commit", "sourceHash", "floor"].includes(key)), []); }
+  // No source, floor or credential: only what an update needs to keep a plugin from going backwards.
+  assert.deepEqual(Object.keys(health).sort(), ["deployment", "mode", "modules", "ok", "pluginCommits", "releaseVersion", "service"]);
+  assert.doesNotMatch(text, /https?:\/\/|\.git\b|token/i);
 });

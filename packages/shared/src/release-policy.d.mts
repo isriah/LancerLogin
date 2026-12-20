@@ -18,6 +18,7 @@ export const pluginReleaseTracks: readonly PluginReleaseTrack[];
 export function pluginReleaseKind(tag: unknown): PluginReleaseTrack | undefined;
 export function pluginTrackOffers(track: unknown, tag: unknown, prerelease: unknown): boolean;
 export function newestPluginRelease<T extends { tag_name?: unknown }>(values: readonly T[] | unknown, track?: PluginReleaseTrack): T | undefined;
+export function orderedPluginReleases<T extends { tag_name?: unknown }>(values: readonly T[] | unknown, track?: PluginReleaseTrack): T[];
 export type PluginSelectionTrack = "stable";
 export const pluginSelectionTracks: readonly PluginSelectionTrack[];
 export const retiredPluginSelectionTracks: readonly string[];

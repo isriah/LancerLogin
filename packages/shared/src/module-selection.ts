@@ -16,8 +16,18 @@ export const commitPattern = /^[0-9a-f]{40}$/;
  * what is built; composition uses the pinned commit. The retired "nightly" track is still read, exactly as stable, so an
  * installation that chose it keeps working. Parsing drops the field, so the next selection the dashboard writes leaves
  * it out.
+ *
+ * An entry is held or followed. Without `follow` the module is held at `commit`: composition builds exactly that commit
+ * until the entry changes. With `"follow": "stable"` the module follows its own releases: each update installs the
+ * newest stable release of the module that the LancerLogin being installed can run, and `commit` is the commit it
+ * starts from and never goes below, as the shipped commit is for an official module. A composition that is given no
+ * resolved release builds `commit`. A release from before followed entries refuses a file that holds one (unknown key
+ * `follow`), before it changes anything, so only a downgrade or a hand edit can hand it one.
  */
-export type SelectionEntry = { readonly id: string; readonly source: string; readonly commit: string };
+export type SelectionEntry = { readonly id: string; readonly source: string; readonly commit: string; readonly follow?: SelectionFollow };
+/** What a followed entry follows: the module's stable releases, the only choice. */
+export type SelectionFollow = "stable";
+export const selectionFollows: readonly SelectionFollow[] = ["stable"];
 export type SelectionTrack = PluginSelectionTrack;
 export const selectionTracks = pluginSelectionTracks;
 const readableTracks: readonly unknown[] = [...pluginSelectionTracks, ...retiredPluginSelectionTracks];
@@ -50,14 +60,15 @@ export function parseSelectionFile(text: string, { allowFileSources = false, nam
   if (value.officialModules !== undefined && typeof value.officialModules !== "boolean") fail(`${name} officialModules must be true or false`);
   if (value.status !== undefined && (typeof value.status !== "string" || value.status.length > 40)) fail(`${name} status must be a short string`);
   if (!Array.isArray(value.modules) || value.modules.length > maximumSelectedModules) fail(`${name} modules must be an array of at most ${maximumSelectedModules} entries`);
-  return { modules: parseSelectionEntries(value.modules as unknown[], name, allowFileSources), officialModules: value.officialModules as boolean | undefined, status: value.status as string | undefined };
+  return { modules: parseSelectionEntries(value.modules as unknown[], name, allowFileSources, !official), officialModules: value.officialModules as boolean | undefined, status: value.status as string | undefined };
 }
 
-export function parseSelectionEntries(modules: readonly unknown[], fileName = selectionFileName, allowFileSources = false): SelectionEntry[] {
+/** `allowFollow` is false for LancerLogin's own official list, whose entries always follow and never say so. */
+export function parseSelectionEntries(modules: readonly unknown[], fileName = selectionFileName, allowFileSources = false, allowFollow = true): SelectionEntry[] {
   const ids = new Set<string>(); const sources = new Set<string>();
   return modules.map((entry, index) => {
     const context = `${fileName} module ${index + 1}`;
-    exactKeys(entry, ["id", "source", "commit"], ["track"], context);
+    exactKeys(entry, ["id", "source", "commit"], allowFollow ? ["track", "follow"] : ["track"], context);
     if (typeof entry.id !== "string" || !moduleIdPattern.test(entry.id) || entry.id.length > 64) fail(`${context} has an invalid module ID`);
     const id = entry.id as string;
     if (ids.has(id)) fail(`${fileName} selects module ${id} more than once`);
@@ -65,8 +76,9 @@ export function parseSelectionEntries(modules: readonly unknown[], fileName = se
     const source = parseModuleSource(entry.source, id, allowFileSources);
     if (sources.has(source.href)) fail(`${fileName} uses ${source.href} for more than one module`);
     if (entry.track !== undefined && !readableTracks.includes(entry.track)) fail(`Module ${id} track ${JSON.stringify(entry.track)} is not supported; use "stable", or leave it out`);
+    if (entry.follow !== undefined && !(selectionFollows as readonly unknown[]).includes(entry.follow)) fail(`Module ${id} follow ${String(JSON.stringify(entry.follow)).slice(0, 80)} is not supported; use "stable", or leave it out to hold the module at its commit`);
     ids.add(id); sources.add(source.href);
-    return Object.freeze({ id, source: source.href, commit: entry.commit as string });
+    return Object.freeze({ id, source: source.href, commit: entry.commit as string, ...(entry.follow !== undefined ? { follow: entry.follow as SelectionFollow } : {}) });
   });
 }
 
@@ -90,7 +102,8 @@ export function parseModuleSource(value: unknown, moduleId: string, allowFileSou
 export function serializeSelection(document: { modules: readonly SelectionEntry[]; officialModules?: boolean }): string {
   const value: Record<string, unknown> = { format: 1 };
   if (document.officialModules !== undefined) value.officialModules = document.officialModules;
-  value.modules = document.modules.map(({ id, source, commit }) => ({ id, source, commit }));
+  // A followed entry says so before its commit, which is then the commit it starts from; a held entry is unchanged.
+  value.modules = document.modules.map(({ id, source, commit, follow }) => follow ? { id, source, follow, commit } : { id, source, commit });
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 

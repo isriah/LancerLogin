@@ -362,7 +362,7 @@ test("setup readiness reports a missing credential without failing status or cal
   const env = environment(); delete env.WEB_UPDATE_TOKEN; delete env.WEB_UPDATE_TOKEN_EXPIRES_AT;
   await withGitHub(async (calls) => {
     const status = await webUpdateStatus(env);
-    assert.deepEqual(status.setup, { repository: "example/private-install", dispatchCredential: { state: "missing", expiresAt: null }, selectionCredential: { state: "missing", expiresAt: null }, controller: "unknown",
+    assert.deepEqual(status.setup, { repository: "example/private-install", credential: { state: "missing", expiresAt: null, source: "none", verifiedAt: null, removed: false, unreadable: false, selection: "none", savedWithoutContents: false, moduleChanges: "not_set_up" }, dispatchCredential: { state: "missing", expiresAt: null }, selectionCredential: { state: "missing", expiresAt: null }, controller: "unknown", workflow: "unknown",
       repositoryFiles: { state: "unknown", release: "v0.24.0", outdated: [], pullRequest: null }, refreshRun: { state: "unknown", runUrl: null, finishedAt: null, code: null, reason: null, failedStep: null } });
     assert.equal(status.request, null); assert.equal(calls.length, 0);
     await assert.rejects(prepareWebUpdate(env), { code: "credential_required" });

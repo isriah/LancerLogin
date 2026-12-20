@@ -9,6 +9,7 @@ import { newestOfficialRelease } from "../packages/shared/src/release-policy.mjs
 export const officialRepository = "isriah/LancerLogin";
 const workflowPath = ".github/workflows/provision-template.yml";
 const upgradeWorkflowPath = ".github/workflows/upgrade-web.yml";
+const launcherPath = ".github/workflows/lancerlogin.yml";
 const sourceDirectory = "lancerlogin-source";
 
 function workflowSteps(workflow) {
@@ -35,6 +36,18 @@ export function provisionReleaseRequirements(workflow, { fromStep = 0 } = {}) {
   }
   if (required.size) required.add("package.json");
   return { required: [...required].sort(), guarded: [...guarded].filter((path) => !required.has(path)).sort() };
+}
+
+/**
+ * The files the launcher (lancerlogin.yml) runs or reads from the release it checks out: its entry script and the Node
+ * version file. The launcher never changes, so every release from the first that ships it must keep them.
+ */
+export function launcherReleaseRequirements(workflow) {
+  const required = new Set();
+  for (const [, path] of workflow.matchAll(/^\s+run: node (scripts\/[\w./-]+\.mjs)\b/gm)) required.add(path);
+  for (const [, path] of workflow.matchAll(new RegExp(`node-version-file: ${sourceDirectory}/(\\S+)`, "g"))) required.add(path);
+  if (required.size) required.add("package.json");
+  return [...required].sort();
 }
 
 export function missingReleaseFiles(requirements, releaseFiles) {
@@ -153,6 +166,10 @@ async function main() {
     if (missing.length) failures.push(`${tag} lacks ${missing.join(", ")}`);
     else console.log(`${tag} contains every file the installation workflow runs.`);
   }
+  // The launcher runs this checkout, the release candidate, once it is published: it must hold what the launcher runs.
+  const launcherMissing = launcherReleaseRequirements(await readFile(launcherPath, "utf8")).filter((path) => !existsSync(path));
+  if (launcherMissing.length) failures.push(`this release lacks ${launcherMissing.join(", ")}, which ${launcherPath} runs`);
+  else console.log("This release contains every file the launcher workflow runs.");
   if (requirements.guarded.length) console.log(`Optional when present: ${requirements.guarded.join(", ")}.`);
   const archived = await archivedWorkflowFailures(token);
   if (archived.length) failures.push(...archived);

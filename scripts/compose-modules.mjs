@@ -6,8 +6,15 @@
 // The selection file (lancerlogin.modules.json) lives in the installation's private deployment repository. Every plugin
 // to compose is fetched at its pinned commit into an isolated directory, validated, and imported by relative path from
 // three generated files. Any failure stops composition before a generated file is written, so a plugin is never silently
-// dropped. --restore rewrites the generated files to their committed empty defaults.
+// dropped. --restore rewrites the generated files to their committed empty defaults and removes plugin Core-side tests
+// a test runner overlaid (scripts/plugin-core-tests.mjs).
 //
+// --follow-releases (or its earlier name, --follow-official-releases) composes each plugin that follows its releases
+// at its newest release this Core can run (see official-module-releases.mjs): an official plugin instead of the commit
+// Core ships with, and a selection entry with "follow": "stable" instead of the commit it starts from. Installation
+// uses it. --followed-list <file> gives the followed selection entries' commits instead (a JSON list of
+// { id, source, commit }); the update controller uses it for the releases an update request recorded. Without either,
+// a followed entry is composed at the commit it starts from.
 // Official modules: the plugins pinned in scripts/official-modules.json (Outreach first) are composed by default, with or
 // without a selection file, unless the selection says "officialModules": false. A selection entry with an official
 // module's ID replaces Core's pin. --no-official-modules composes only the selection, for plugin-free development builds
@@ -21,7 +28,8 @@
 // this process, so the environment filtering here keeps credentials out of child environments but is not a sandbox.
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseReleaseVersion } from "../packages/shared/src/release-policy.mjs";
@@ -55,10 +63,13 @@ const moduleDataTypes = "import type { ModuleMigrationPackage } from \"../module
 export function moduleDataContent(modules = []) {
   const header = modules.length ? generatedHeader : defaultHeader;
   const migrations = modules.map(({ migrations }) => migrations);
-  // official: the module ID is one of Core's official modules. selected: the pinned commit came from the installation's
-  // selection file rather than Core's official list. Dashboard plugin management uses both to show pending changes.
-  const sources = Object.fromEntries(modules.map(({ moduleId, source, commit, official, selected }) => [moduleId, { source, commit, ...(official ? { official: true } : {}), ...(selected ? { selected: true } : {}) }]));
-  return `${header}\n${moduleDataTypes}\n\nexport const externalModuleMigrations: readonly ModuleMigrationPackage[] = ${JSON.stringify(migrations, null, 2)};\n\nexport const externalModuleSources: Readonly<Record<string, { readonly source: string; readonly commit: string; readonly official?: boolean; readonly selected?: boolean }>> = ${JSON.stringify(sources, null, 2)};\n`;
+  // official: the module ID is one of Core's official modules. selected: the module came from the installation's
+  // selection file rather than Core's official list. floor: the module follows its releases, and this is the commit it
+  // never goes below (the commit a followed selection entry starts from, or the commit this release ships an official
+  // module with); `commit` is then the release that was composed. Dashboard plugin management uses all
+  // three to show pending changes and which modules follow their releases.
+  const sources = Object.fromEntries(modules.map(({ moduleId, source, commit, official, selected, floor }) => [moduleId, { source, commit, ...(official ? { official: true } : {}), ...(selected ? { selected: true } : {}), ...(floor ? { floor } : {}) }]));
+  return `${header}\n${moduleDataTypes}\n\nexport const externalModuleMigrations: readonly ModuleMigrationPackage[] = ${JSON.stringify(migrations, null, 2)};\n\nexport const externalModuleSources: Readonly<Record<string, { readonly source: string; readonly commit: string; readonly official?: boolean; readonly selected?: boolean; readonly floor?: string }>> = ${JSON.stringify(sources, null, 2)};\n`;
 }
 
 export class CompositionError extends Error {
@@ -99,13 +110,25 @@ export function parseSelectionFile(text, options = {}) {
  * "officialModules": false; a selection entry for an official module ID replaces Core's pin, so an installation can hold
  * back or advance one official plugin. Without the official list (composition run with --no-official-modules), this is the
  * selection alone.
+ *
+ * A selection entry with "follow": "stable" follows its module's releases. `followed` lists the commit to compose for
+ * such entries ({ id, source, commit }, from the update request's verified pins or from the module's releases); one is
+ * used only for a followed entry with the same ID and source, and the entry's own commit is recorded as its `floor`.
+ * Without one the entry is composed at the commit it starts from. A held entry is never moved.
  */
-export function effectiveSelection({ selection, official, log = () => {} }) {
+export function effectiveSelection({ selection, official, followed = [], log = () => {} }) {
+  const releases = (entries) => entries.map((entry) => {
+    if (entry.follow !== "stable") return entry;
+    const release = followed.find((item) => item.id === entry.id && item.source === entry.source);
+    if (release && release.commit !== entry.commit) log(`Module ${entry.id} follows its releases: composing ${release.commit} (${selectionFileName} starts it from ${entry.commit})`);
+    else log(`Module ${entry.id} follows its releases: composing the commit ${selectionFileName} starts it from, ${entry.commit}`);
+    return { ...entry, commit: release?.commit ?? entry.commit, floor: entry.commit };
+  });
   if (!official) {
     if (selection?.officialModules !== undefined) log(`${selectionFileName} sets officialModules, but this composition excludes official modules; it was ignored.`);
-    return selection?.modules ?? [];
+    return releases(selection?.modules ?? []);
   }
-  if (selection?.officialModules === false) { log(`${selectionFileName} opts out of official modules.`); return selection.modules; }
+  if (selection?.officialModules === false) { log(`${selectionFileName} opts out of official modules.`); return releases(selection.modules); }
   const chosen = new Map((selection?.modules ?? []).map((entry) => [entry.id, entry]));
   const merged = official.modules.map((entry) => {
     const pinned = chosen.get(entry.id);
@@ -118,7 +141,19 @@ export function effectiveSelection({ selection, official, log = () => {} }) {
     merged.push(entry);
   }
   if (merged.length > maximumModules) fail(`At most ${maximumModules} modules can be composed`);
-  return merged;
+  return releases(merged);
+}
+
+/** The commits given for followed selection entries: a JSON list of { id, source, commit }. Anything else is refused. */
+export function parseFollowedList(text) {
+  let value;
+  try { value = JSON.parse(text); } catch { fail("The followed module list is not valid JSON"); }
+  if (!Array.isArray(value) || value.length > maximumModules) fail(`The followed module list must be an array of at most ${maximumModules} entries`);
+  return value.map((entry, index) => {
+    exactKeys(entry, ["id", "source", "commit"], [], `Followed module ${index + 1}`);
+    if (typeof entry.id !== "string" || typeof entry.source !== "string" || typeof entry.commit !== "string" || !/^[0-9a-f]{40}$/.test(entry.commit)) fail(`Followed module ${index + 1} must name a module ID, its source and a full commit SHA`);
+    return { id: entry.id, source: entry.source, commit: entry.commit };
+  });
 }
 
 /**
@@ -291,6 +326,10 @@ export async function scanPluginSources(pluginRoot, pkg, entries) {
   const scanned = new Map();
   for (const file of await walkPlugin(pluginRoot)) {
     const name = file.slice(pluginRoot.length + 1);
+    // core-tests/ holds the plugin's Core-side tests, which run in a Core checkout with Core's own test packages
+    // (see plugin-core-tests.mjs). They are never built, so their imports are not the plugin's; code that is built
+    // may not import them (below).
+    if (/^core-tests[\\/]/.test(name)) continue;
     if (/(^|[\\/])(tsconfig[^\\/]*|jsconfig)\.json$/.test(name) && /"(paths|baseUrl|rootDirs)"\s*:/.test(await readFile(file, "utf8"))) fail(`Plugin ${posixPath(name)} must not remap module resolution (paths, baseUrl or rootDirs)`);
     if (!sourceExtensions.has(extname(file))) continue;
     let specifiers;
@@ -306,6 +345,7 @@ export async function scanPluginSources(pluginRoot, pkg, entries) {
     for (const specifier of scanned.get(file)) {
       if (!specifier.startsWith(".")) continue;
       const target = resolveSourceImport(file, specifier);
+      if (target && inside(join(pluginRoot, "core-tests"), target)) fail(`${posixPath(relative(pluginRoot, file))} imports ${specifier} from core-tests/, which holds tests and is never built`);
       if (target && inside(pluginRoot, target)) pending.push(resolve(target));
     }
   }
@@ -699,7 +739,9 @@ export async function composeModules(options = {}) {
     for (const kind of ["manifests", "api"]) if (await normalized(join(outputRoot, generatedFiles[kind].path)) !== defaultGeneratedContent(kind)) log(`${generatedFiles[kind].path} is not the committed default; run npm run compose:modules -- --restore`);
     return { composed: false, modules: [] };
   }
-  const selection = effectiveSelection({ selection: selected, official, log });
+  // The releases to compose for followed selection entries; without them each is composed at the commit it starts from.
+  const followed = options.followedModules ?? (options.followedModulesPath ? parseFollowedList(await readFile(resolve(options.followedModulesPath), "utf8")) : []);
+  const selection = effectiveSelection({ selection: selected, official, followed, log });
   const corePackage = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
   const coreVersion = corePackage.version;
   if (!parseReleaseVersion(coreVersion)) fail(`Core package.json version ${coreVersion} is not a release version`);
@@ -739,7 +781,14 @@ export async function composeModules(options = {}) {
   if (dashboardContract || existsSync(dashboardPath)) await writeGenerated(dashboardPath, generatedContent("dashboard", outputRoot, imports("dashboard")));
   const officialIds = new Set(official?.modules.map((entry) => entry.id) ?? []);
   const selectedIds = new Set(selected?.modules.map((entry) => entry.id) ?? []);
-  await writeGenerated(join(outputRoot, moduleDataFile), moduleDataContent(externals.map(({ entry, plugin, migrations }) => ({ moduleId: plugin.moduleId, source: entry.source, commit: entry.commit, migrations, official: officialIds.has(plugin.moduleId), selected: selectedIds.has(plugin.moduleId) }))));
+  // An official plugin follows its releases above the commit this release ships with, which is its floor. The list
+  // given to this composition may already hold a newer release, so the floor is read from the release's own list.
+  const shipped = new Map();
+  if (official && existsSync(join(root, officialModulesFile))) {
+    try { for (const entry of parseSelectionFile(await readFile(join(root, officialModulesFile), "utf8"), { allowFileSources, name: "official-modules.json", official: true }).modules) shipped.set(entry.id, entry); } catch { /* The list given was already parsed; without a readable shipped list no floor is recorded. */ }
+  }
+  const floorOf = (entry, moduleId) => entry.floor ?? (!selectedIds.has(moduleId) && shipped.get(moduleId)?.source === entry.source ? shipped.get(moduleId).commit : undefined);
+  await writeGenerated(join(outputRoot, moduleDataFile), moduleDataContent(externals.map(({ entry, plugin, migrations }) => ({ moduleId: plugin.moduleId, source: entry.source, commit: entry.commit, migrations, official: officialIds.has(plugin.moduleId), selected: selectedIds.has(plugin.moduleId), floor: floorOf(entry, plugin.moduleId) }))));
   const staged = {
     format: 1,
     core: { version: coreVersion, contract: moduleContractVersion },
@@ -759,6 +808,32 @@ export async function composeModules(options = {}) {
   return { composed: true, modules: externals.map((external) => external.plugin.moduleId), staged };
 }
 
+/**
+ * What --follow-releases resolves, as composition options: the official list with each official plugin's release
+ * (unless one was given, or official modules are excluded) and the releases of the selection's followed entries (unless
+ * a list was given). `get` reads api.github.com; a failed read keeps the plugin at its shipped or starting commit.
+ */
+export async function followReleasesNow(options, { get, log = (line) => console.log(line) } = {}) {
+  const { followOfficialReleases, followSelectionReleases, githubGet } = await import("./official-module-releases.mjs");
+  const read = get ?? ((url) => githubGet(url));
+  const coreVersion = JSON.parse(await readFile(join(coreRoot, "package.json"), "utf8")).version;
+  const resolved = {};
+  if (options.officialModules && !options.officialModulesPath) {
+    const official = JSON.parse(await readFile(join(coreRoot, officialModulesFile), "utf8"));
+    const directory = await mkdtemp(join(tmpdir(), "lancerlogin-official-"));
+    resolved.officialModulesPath = join(directory, "official-modules.json");
+    await writeFile(resolved.officialModulesPath, JSON.stringify(await followOfficialReleases({ official, coreVersion, get: read, log })));
+  }
+  const selectionPath = options.selectionPath === null ? undefined : resolve(options.selectionPath ?? join(coreRoot, selectionFileName));
+  if (!options.followedModules && !options.followedModulesPath && selectionPath && existsSync(selectionPath)) {
+    // An invalid selection is reported by composition itself, with its own message.
+    let selection;
+    try { selection = parseSelectionFile(await readFile(selectionPath, "utf8"), { allowFileSources: options.allowFileSources === true }); } catch { selection = undefined; }
+    if (selection?.modules.some((entry) => entry.follow === "stable")) resolved.followedModules = await followSelectionReleases({ selection, coreVersion, get: read, log });
+  }
+  return resolved;
+}
+
 function parseArguments(argv) {
   const options = {}; let restore = false;
   for (let index = 0; index < argv.length; index++) {
@@ -772,6 +847,8 @@ function parseArguments(argv) {
     else if (argument === "--official-modules") options.officialModules = true;
     else if (argument === "--no-official-modules") options.officialModules = false;
     else if (argument === "--official-list") options.officialModulesPath = value();
+    else if (argument === "--follow-releases" || argument === "--follow-official-releases") options.followReleases = true;
+    else if (argument === "--followed-list") options.followedModulesPath = value();
     else fail(`Unknown argument ${argument}`);
   }
   return { restore, options };
@@ -782,10 +859,21 @@ async function main() {
   // The command line composes official modules unless told not to; programmatic callers choose explicitly.
   options.officialModules ??= true;
   if (restore) {
-    const written = await restoreModuleDefaults({ outputRoot: resolve(options.outputRoot ?? coreRoot) });
+    const outputRoot = resolve(options.outputRoot ?? coreRoot);
+    const written = await restoreModuleDefaults({ outputRoot });
     console.log(written.length ? `Restored ${written.join(", ")}` : "Generated module files already match their committed defaults.");
+    // Test runners overlay composed plugins' core-tests/ on this checkout (plugin-core-tests.mjs); put Core's own files back.
+    const { restorePluginCoreTests } = await import("./plugin-core-tests.mjs");
+    const overlaid = restorePluginCoreTests({ root: outputRoot });
+    if (overlaid.length) console.log(`Removed ${overlaid.length} overlaid plugin Core-side test file(s) and restored Core's copies`);
     return;
   }
+  // The installation workflow composes each plugin that follows its releases at its newest release this LancerLogin can
+  // run, resolved now from the plugin's public releases: official plugins, and selection entries with "follow":
+  // "stable". This command line knows no installed commits (the launcher resolves releases in preflight, with them),
+  // so a plugin whose releases cannot be read keeps the shipped commit, or the commit its entry starts from.
+  if (options.followReleases) Object.assign(options, await followReleasesNow(options));
+  delete options.followReleases;
   // Plugin fetching and installation never see deployment credentials; only the optional plugin token passes.
   await composeModules({ ...options, env: compositionEnvironment(process.env) });
 }

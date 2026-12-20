@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
-import { gitBlobSha, latestRefreshRun, officialRepository, proposeRepositoryFiles, repositoryFilePaths, repositoryFilesStatus, syncBranch, type GitHubCall } from "../apps/api/src/repository-files.ts";
+import { gitBlobSha, latestRefreshRun, officialRepository, proposeRepositoryFiles, repositoryFilePaths, repositoryFilesStatus, retiredRepositoryFilePaths, syncBranch, type GitHubCall } from "../apps/api/src/repository-files.ts";
 import { WebUpdateError } from "../apps/api/src/web-updates.ts";
 
 const repo = "example/private-install";
@@ -13,7 +13,8 @@ const fail = (status: number, code: string, message: string): never => { throw n
 
 /** Static and workflow-run reachability, so the fixed list never drifts from what the workflows run from the repository. */
 test("the fixed file list is exactly the adopter workflows and every script they run from the repository checkout", () => {
-  const workflows = [".github/workflows/provision-template.yml", ".github/workflows/refresh-web-update-credential.yml", ".github/workflows/upgrade-web.yml"];
+  // lancerlogin.yml is the launcher: it is proposed like the others, and runs only the release's scripts, never this repository's.
+  const workflows = [".github/workflows/lancerlogin.yml", ".github/workflows/provision-template.yml", ".github/workflows/refresh-web-update-credential.yml", ".github/workflows/upgrade-web.yml"];
   const roots = new Set<string>();
   for (const workflow of workflows) {
     const text = readFileSync(workflow, "utf8");
@@ -30,7 +31,10 @@ test("the fixed file list is exactly the adopter workflows and every script they
     }
   }
   assert.deepEqual([...repositoryFilePaths].sort(), [...workflows, ...seen].sort());
-  for (const path of repositoryFilePaths) assert.doesNotMatch(path, /lancerlogin\.|secret|\.env/i, "installation-owned files and secrets are never synced");
+  for (const path of repositoryFilePaths) assert.doesNotMatch(path, /lancerlogin\.(?!yml$)|secret|\.env/i, "installation-owned files and secrets are never synced");
+  const launcher = readFileSync(".github/workflows/lancerlogin.yml", "utf8");
+  assert.doesNotMatch(launcher, /node deployment-control\//, "the launcher runs no script from the private repository");
+  assert.deepEqual([...launcher.matchAll(/^\s+run: (node .+)$/gm)].map((match) => match[1]), ["node scripts/launch.mjs resolve", "node scripts/launch.mjs preflight", "node scripts/launch.mjs build", "node scripts/launch.mjs deploy"]);
 });
 
 test("git blob SHAs match git's own object IDs", async () => {
@@ -39,7 +43,7 @@ test("git blob SHAs match git's own object IDs", async () => {
 
 type Route = (init?: RequestInit) => Response | Promise<Response>;
 /** A GitHub stand-in: listings for main and the release tag, plus explicit routes. Records every call. */
-function github(options: { installed?: Record<string, string>; release?: Record<string, string>; routes?: Record<string, Route> } = {}) {
+function github(options: { installed?: Record<string, string>; /** The installation's files at any ref other than main, when they differ. */ pinned?: Record<string, string>; release?: Record<string, string>; routes?: Record<string, Route> } = {}) {
   const calls: Array<{ path: string; init?: RequestInit }> = [];
   const release = options.release ?? Object.fromEntries(repositoryFilePaths.map((path) => [path, `release ${path}\n`]));
   const installed = options.installed ?? { ...release };
@@ -48,7 +52,7 @@ function github(options: { installed?: Record<string, string>; release?: Record<
     calls.push({ path, init });
     for (const [pattern, route] of Object.entries(options.routes ?? {})) if (path === pattern || path.startsWith(`${pattern}?`)) return route(init);
     const contents = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)\?ref=(.+)$/.exec(path);
-    if (contents) return Response.json(listing(contents[1] === officialRepository ? release : installed, contents[2]!));
+    if (contents) return Response.json(listing(contents[1] === officialRepository ? release : contents[3] !== "main" && options.pinned ? options.pinned : installed, contents[2]!));
     const blob = /^\/repos\/isriah\/LancerLogin\/git\/blobs\/([0-9a-f]{40})$/.exec(path);
     if (blob) { const text = Object.values(release).find((value) => blobSha(value) === blob[1]); return text === undefined ? new Response(null, { status: 404 }) : Response.json({ encoding: "base64", content: Buffer.from(text).toString("base64").replace(/(.{60})/g, "$1\n") }); }
     return new Response(null, { status: 404 });
@@ -179,4 +183,62 @@ test("a missing token permission is named: Contents, Pull requests or Workflows"
   // Reading the repository's files without Contents access is named too.
   const released = github(); const denied: GitHubCall = async (path, init) => { if (path.includes(repo)) throw permission(); return released.call(path, init); };
   await assert.rejects(proposeRepositoryFiles(denied, fail, repo, "2.0.1"), { code: "repository_files_contents_permission" });
+});
+
+// Retiring: a release that ships the launcher, on a Worker that can dispatch it, leaves the repository with the launcher only.
+const retire = { retire: true };
+const launcher = ".github/workflows/lancerlogin.yml";
+const releaseSet = () => Object.fromEntries(repositoryFilePaths.map((path) => [path, `release ${path}\n`])) as Record<string, string>;
+const retired = repositoryFilePaths.filter((path) => path !== launcher);
+
+test("with the launcher, a repository that still has any earlier workflow or script is outdated until only the launcher is left", async () => {
+  assert.deepEqual([...retiredRepositoryFilePaths], retired);
+  for (const path of [".github/workflows/upgrade-web.yml", ".github/workflows/provision-template.yml", ".github/workflows/refresh-web-update-credential.yml", "scripts/run-web-upgrade.mjs", "scripts/refresh-web-update-credential.mjs"]) assert.ok(retired.includes(path), path);
+  // Every file at the release's version, which was "current" before the launcher, is now outdated: all but the launcher go.
+  const full = github({ routes: { [`/repos/${repo}/pulls`]: () => Response.json([]) } });
+  assert.deepEqual(await repositoryFilesStatus(full.call, repo, "2.1.0", retire), { state: "outdated", release: "v2.1.0", outdated: retired, pullRequest: null, removed: retired });
+  // Only the release's launcher: current, with nothing to remove.
+  assert.deepEqual(await repositoryFilesStatus(github({ installed: { [launcher]: releaseSet()[launcher]! } }).call, repo, "2.1.0", retire), { state: "current", release: "v2.1.0", outdated: [], pullRequest: null });
+  // One leftover is enough, whatever its content; an older launcher is replaced, not removed.
+  const leftover = github({ installed: { [launcher]: "older launcher\n", ".github/workflows/upgrade-web.yml": "edited by the owner\n" }, routes: { [`/repos/${repo}/pulls`]: () => Response.json([]) } });
+  assert.deepEqual(await repositoryFilesStatus(leftover.call, repo, "2.1.0", retire), { state: "outdated", release: "v2.1.0", outdated: [launcher, ".github/workflows/upgrade-web.yml"], pullRequest: null, removed: [".github/workflows/upgrade-web.yml"] });
+  // A release from before the launcher retires nothing, and neither does a Worker that cannot dispatch the launcher.
+  const { [launcher]: _none, ...before } = releaseSet();
+  assert.equal((await repositoryFilesStatus(github({ release: before, installed: before }).call, repo, "2.0.1", retire)).state, "current");
+  assert.equal((await repositoryFilesStatus(github().call, repo, "2.1.0")).state, "current");
+});
+
+test("Update repository files adds the launcher and deletes the earlier files, each as the blob read on the commit it builds on", async () => {
+  const release = releaseSet();
+  const installed = { ...release, [launcher]: "older launcher\n", ".github/workflows/upgrade-web.yml": "edited by the owner\n" };
+  const mock = github({ release, installed, routes: writeRoutes() });
+  const result = await proposeRepositoryFiles(mock.call, fail, repo, "2.1.0", retire);
+  assert.deepEqual(result, { pullRequest: { number: 12, url: `https://github.com/${repo}/pull/12` }, created: true, release: "v2.1.0", files: [launcher, ...retired], removed: retired });
+  const tree = body(mock.calls.find((call) => call.path === `/repos/${repo}/git/trees`)!.init);
+  assert.equal(tree.base_tree, treeSha);
+  // The launcher is the release's exact text; every other fixed file is deleted, and nothing else is in the tree.
+  assert.deepEqual(tree.tree, [{ path: launcher, mode: "100644", type: "blob", content: release[launcher] }, ...retired.map((path) => ({ path, mode: "100644", type: "blob", sha: null }))]);
+  // The files were read again at the commit the branch is built on, so a deletion is of the blob that was reviewed.
+  for (const directory of [".github/workflows", "packages/shared/src", "scripts"]) assert.ok(mock.calls.some((call) => call.path === `/repos/${repo}/contents/${directory}?ref=${mainSha}`), directory);
+  assert.equal(mock.calls.filter((call) => call.path.startsWith(`/repos/${officialRepository}/contents/`)).length, 3, "the release is listed once");
+  const title = "Replace the earlier LancerLogin workflows with the launcher (v2.1.0)";
+  assert.deepEqual(body(mock.calls.find((call) => call.path === `/repos/${repo}/git/commits` && call.init?.method === "POST")!.init), { message: title, tree: newTree, parents: [mainSha] });
+  const pull = body(mock.calls.find((call) => call.path === `/repos/${repo}/pulls` && call.init?.method === "POST")!.init);
+  assert.equal(pull.title, title); assert.equal(pull.base, "main");
+  // The description says what is removed and why, what to use afterwards, and that LancerLogin never merges it.
+  for (const part of [/Removed:\n(?:- `[^`]+`\n)*- `\.github\/workflows\/upgrade-web\.yml`/, /Added or updated \(the official release's exact version\):\n- `\.github\/workflows\/lancerlogin\.yml`/, /ran scripts from this repository in jobs that receive the Cloudflare credential/, /install, resume and upgrade with the "LancerLogin" workflow/, /paste it under Setup in Settings > Updates/, /lancerlogin\.modules\.json, other installation files and secrets are not changed/, /LancerLogin never merges it/]) assert.match(pull.body, part);
+  for (const path of retired) assert.ok(pull.body.includes(`- \`${path}\``), path);
+  assert.ok(!mock.calls.some((call) => /\/merge|heads\/main$/.test(call.path) && call.init?.method));
+  assert.ok(!mock.calls.some((call) => /lancerlogin\.(modules|plugin-sources)\.json/.test(call.path)));
+
+  // main moved between the review and the write, and a file to delete is now a different blob: nothing is written.
+  const moved = github({ release, installed, pinned: { ...installed, "scripts/run-web-upgrade.mjs": "changed after the review\n" }, routes: writeRoutes() });
+  await assert.rejects(proposeRepositoryFiles(moved.call, fail, repo, "2.1.0", retire), { code: "provider_unavailable" });
+  assert.ok(!moved.calls.some((call) => call.init?.method), "no tree, commit, branch or pull request");
+  // Only the launcher left: nothing to propose.
+  await assert.rejects(proposeRepositoryFiles(github({ release, installed: { [launcher]: release[launcher]! }, routes: writeRoutes() }).call, fail, repo, "2.1.0", retire), { code: "repository_files_current" });
+  // An open pull request is returned with what it removes, without writing.
+  const open = github({ release, installed, routes: writeRoutes({ [`/repos/${repo}/pulls`]: () => Response.json([{ number: 5 }]) }) });
+  assert.deepEqual((await proposeRepositoryFiles(open.call, fail, repo, "2.1.0", retire)).removed, retired);
+  assert.ok(!open.calls.some((call) => call.init?.method));
 });

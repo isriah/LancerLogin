@@ -580,6 +580,16 @@
       "name": "0116_discord_report_options.sql",
       "sha256": "bb026472b0440c4185910c844f44f1447d659289d4ddce63b59cb18596834b0e",
       "forwardCompatible": true
+    },
+    {
+      "name": "0117_official_plugin_pins.sql",
+      "sha256": "e9cb7b73b53924cf3a1793c9458e710aa65573335eeabd4980d6ab38e27406b0",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0118_github_credentials.sql",
+      "sha256": "0719a7b74647474501eb48992132d609e4e39cfaebbaa792e262d27b267b8c85",
+      "forwardCompatible": true
     }
   ]
 }

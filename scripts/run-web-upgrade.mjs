@@ -1,6 +1,6 @@
 import { readFile, readdir, mkdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { buildProvisionConfig, workerPlacement } from "./prepare-cloudflare-provision.mjs";
@@ -15,25 +15,78 @@ import { reportFailure, warningAnnotation } from "./workflow-annotations.mjs";
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const shaPattern = /^[0-9a-f]{40}$/;
 export const controllerCredentialMinimumValidityMs = 2 * 60 * 60_000;
+const slugPattern = /^[a-z][a-z0-9-]{2,40}$/;
+/** The Worker origin an earlier LANCERLOGIN_API_URL variable declares, or undefined when it is unset or not that origin. */
+function declaredApiOrigin(env) {
+  let api;
+  try { api = new URL(env.API_URL ?? ""); } catch { return undefined; }
+  if (api.protocol !== "https:" || api.username || api.password || api.search || api.hash || api.pathname !== "/" || !api.hostname.startsWith(`${env.INSTALLATION_SLUG}-api.`) || !api.hostname.endsWith(".workers.dev")) return undefined;
+  return api.origin;
+}
 /**
- * credentials: false is the workflow's --validate step, which runs from the controller checkout with no secrets in its
- * environment; it checks the request and fixed resources only. Every mutating run requires the scoped credentials.
+ * credentials: false is a step without secrets (the earlier workflow's --validate step, and the launcher's build
+ * phase); it checks the request only. Every mutating run requires the scoped credentials.
+ *
+ * The slug is the one resource name a run is given: by the launcher's installation_slug input, or by the earlier
+ * workflow's LANCERLOGIN_INSTALLATION_SLUG variable. The database and the Worker address are found from it
+ * (discoverInstallationResources). LANCERLOGIN_DATABASE_ID and LANCERLOGIN_API_URL are no longer required: when still
+ * set they are returned as declared, to be compared with what was found, and a well-formed value stands in until then.
  */
 export function validateUpgradeEnvironment(env, { credentials = true } = {}) {
   if (env.REPOSITORY_PRIVATE !== "true") throw new Error("private_repository_required");
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(env.UPDATE_REPOSITORY ?? "") || env.UPDATE_REPOSITORY.toLowerCase() === "isriah/lancerlogin") throw new Error("private_repository_required");
   if (!idPattern.test(env.REQUEST_ID ?? "") || !env.RELEASE_TAG?.startsWith("v") || !parseReleaseVersion(env.RELEASE_TAG) || !shaPattern.test(env.RELEASE_SHA ?? "") || !/^[1-9][0-9]*$/.test(env.EXECUTOR_RUN_ID ?? "")) throw new Error("invalid_request");
-  if (!/^[a-z][a-z0-9-]{2,40}$/.test(env.INSTALLATION_SLUG ?? "") || !idPattern.test(env.DATABASE_ID ?? "")) throw new Error("fixed_resources_required");
+  if (!slugPattern.test(env.INSTALLATION_SLUG ?? "")) throw new Error("installation_slug_required");
   // The deployed Worker config carries this placement hint (buildProvisionConfig); refuse a bad one before any change.
   try { workerPlacement(env.LANCERLOGIN_WORKER_PLACEMENT_REGION); } catch { throw new Error("worker_placement_region_invalid"); }
-  if (!env.API_URL) throw new Error("api_url_required");
-  let api;
-  try { api = new URL(env.API_URL); } catch { throw new Error("fixed_api_origin_required"); }
-  if (api.protocol !== "https:" || api.username || api.password || api.search || api.hash || api.pathname !== "/" || !api.hostname.startsWith(`${env.INSTALLATION_SLUG}-api.`) || !api.hostname.endsWith(".workers.dev")) throw new Error("fixed_api_origin_required");
   if (credentials && (!/^[0-9a-f]{32}$/.test(env.CLOUDFLARE_ACCOUNT_ID ?? "") || !env.CLOUDFLARE_API_TOKEN?.startsWith("cfat_"))) throw new Error("scoped_account_credential_required");
   return { requestId: env.REQUEST_ID, tag: env.RELEASE_TAG, sha: env.RELEASE_SHA, runId: env.EXECUTOR_RUN_ID,
-    slug: env.INSTALLATION_SLUG, databaseName: resolveDatabaseName(env.INSTALLATION_SLUG, env.DATABASE_NAME), databaseId: env.DATABASE_ID, apiUrl: api.origin,
+    slug: env.INSTALLATION_SLUG, databaseName: resolveDatabaseName(env.INSTALLATION_SLUG, env.DATABASE_NAME),
+    databaseId: idPattern.test(env.DATABASE_ID ?? "") ? env.DATABASE_ID : undefined, apiUrl: declaredApiOrigin(env),
+    declared: { slug: env.DECLARED_INSTALLATION_SLUG || undefined, databaseId: env.DATABASE_ID || undefined, apiUrl: env.API_URL || undefined },
     dashboardUrl: `https://${env.INSTALLATION_SLUG}-dashboard.pages.dev`, repository: env.UPDATE_REPOSITORY };
+}
+/**
+ * Finds the installation's resources in the Cloudflare account from its slug, read-only. The Worker <slug>-api must name
+ * this repository in its UPDATE_REPOSITORY variable, so a run started with another installation's slug stops here. The
+ * database is the one the Worker's DB binding names, and it must carry the expected name (<slug>-data, or
+ * LANCERLOGIN_DATABASE_NAME). The Worker address is built from the account's workers.dev subdomain. Nothing is taken
+ * from the dispatch but the slug: the claim still succeeds only if that database holds the request, with its recorded
+ * backup and the matching tag and commit.
+ *
+ * Returns the context with databaseId and apiUrl. The earlier variables, when still set, are only compared: a
+ * difference warns (fixed_resource_variable_mismatch) and what was found is used.
+ */
+export async function discoverInstallationResources(context, env, { request = fetch, warn = (line) => console.log(line) } = {}) {
+  const origin = `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}`;
+  const get = async (path, missing) => {
+    let response;
+    try { response = await request(`${origin}${path}`, { headers: { authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` }, redirect: "error", signal: AbortSignal.timeout(20_000) }); }
+    catch { throw new Error("cloudflare_request_failed"); }
+    if (response.status === 404) throw new Error(missing);
+    if (!response.ok) throw new Error("cloudflare_request_failed");
+    let document;
+    try { document = await response.json(); } catch { throw new Error("cloudflare_request_failed"); }
+    if (document?.success !== true) throw new Error("cloudflare_request_failed");
+    return document.result;
+  };
+  const settings = await get(`/workers/scripts/${context.slug}-api/settings`, "installation_worker_missing");
+  const bindings = Array.isArray(settings?.bindings) ? settings.bindings : [];
+  const repositories = bindings.filter((binding) => binding?.name === "UPDATE_REPOSITORY");
+  if (repositories.length !== 1 || repositories[0].type !== "plain_text" || typeof repositories[0].text !== "string" || repositories[0].text.toLowerCase() !== context.repository.toLowerCase()) throw new Error("installation_repository_mismatch");
+  const databases = bindings.filter((binding) => binding?.name === "DB");
+  if (databases.length !== 1 || databases[0].type !== "d1" || !idPattern.test(databases[0].id ?? "")) throw new Error("worker_database_mismatch");
+  const databaseId = databases[0].id;
+  const database = await get(`/d1/database/${databaseId}`, "database_identity_mismatch");
+  if (database?.uuid !== databaseId || database.name !== context.databaseName) throw new Error("database_identity_mismatch");
+  const subdomain = (await get("/workers/subdomain", "workers_subdomain_required"))?.subdomain;
+  if (typeof subdomain !== "string" || !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(subdomain)) throw new Error("workers_subdomain_required");
+  const apiUrl = `https://${context.slug}-api.${subdomain}.workers.dev`;
+  const declared = context.declared ?? {};
+  for (const [variable, value, found] of [["LANCERLOGIN_INSTALLATION_SLUG", declared.slug, context.slug], ["LANCERLOGIN_DATABASE_ID", declared.databaseId, databaseId], ["LANCERLOGIN_API_URL", declared.apiUrl, apiUrl]]) {
+    if (value !== undefined && value !== found) warn(warningAnnotation("fixed_resource_variable_mismatch", `The production environment variable ${variable} does not match this installation's ${variable === "LANCERLOGIN_INSTALLATION_SLUG" ? "slug" : variable === "LANCERLOGIN_DATABASE_ID" ? "D1 database" : "Worker address"}, which was found in the Cloudflare account from the slug ${context.slug}. The run uses what it found. The variable is no longer needed: delete it, or correct it if you still run the earlier Upgrade LancerLogin web or Refresh web update credential workflows.`));
+  }
+  return { ...context, databaseId, apiUrl };
 }
 /**
  * The dashboard keeps polling GitHub with the dispatch token while this run updates it, so a token that expires within
@@ -283,21 +336,29 @@ export function retryAfterMs(value, now = Date.now()) {
   const at = Date.parse(value);
   return Number.isNaN(at) ? undefined : Math.max(0, at - now);
 }
-export async function jsonGetWithRetry(url, { request = fetch, wait = (ms) => new Promise((done) => setTimeout(done, ms)), policy = providerReadRetry } = {}) {
+export async function jsonGetWithRetry(url, { request = fetch, wait = (ms) => new Promise((done) => setTimeout(done, ms)), policy = providerReadRetry, token = undefined } = {}) {
   let waited = 0; const started = Date.now();
+  // A token only raises GitHub's rate limit for these public reads, and goes to api.github.com alone.
+  const authorization = token && new URL(url).origin === "https://api.github.com" ? { authorization: `Bearer ${token}` } : {};
   for (let attempt = 0; ; attempt++) {
     let response;
-    try { response = await request(url, { headers: { "user-agent": "LancerLogin", accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(policy.timeoutMs) }); }
+    try { response = await request(url, { headers: { "user-agent": "LancerLogin", accept: "application/json", ...authorization }, redirect: "error", signal: AbortSignal.timeout(policy.timeoutMs) }); }
     catch { response = undefined; } // Network error or timeout: transient.
     if (response?.ok) return response.json();
-    if (response && response.status !== 429 && response.status < 500) throw new Error("provider_request_failed");
+    // The status travels with the failure, so a caller can tell "not there" (404) from GitHub not answering.
+    if (response && response.status !== 429 && response.status < 500) throw Object.assign(new Error("provider_request_failed"), { status: response.status });
     try { await response?.body?.cancel(); } catch { /* Discarded body. */ }
     const delay = Math.max(policy.delaysMs[attempt] ?? Infinity, (response && retryAfterMs(response.headers.get("retry-after"))) ?? 0);
-    if (Math.max(waited, Date.now() - started) + delay > policy.budgetMs) throw new Error("provider_request_failed");
+    if (Math.max(waited, Date.now() - started) + delay > policy.budgetMs) throw Object.assign(new Error("provider_request_failed"), { status: response?.status });
     waited += delay; await wait(delay);
   }
 }
-const officialSourceGet = (url) => jsonGetWithRetry(url);
+/** The workflow's own GITHUB_TOKEN (or GH_TOKEN) when the job has one; never the plugin, update or Cloudflare credentials. */
+export function publicReadToken(env = process.env) {
+  const token = env.GH_TOKEN || env.GITHUB_TOKEN;
+  return typeof token === "string" && /^[A-Za-z0-9_.-]{20,255}$/.test(token) ? token : undefined;
+}
+const officialSourceGet = (url) => jsonGetWithRetry(url, { token: publicReadToken() });
 function command(program, args, cwd, env, { json = false, input } = {}) {
   return new Promise((done, reject) => {
     const child = spawn(program, args, { cwd, env, shell: false, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
@@ -334,17 +395,65 @@ export function pluginCompositionEnvironment(environment) {
 }
 
 /**
+ * Official plugins follow their own releases: the request records the release of each that the Worker resolved when the
+ * update was prepared. Returns the path of this release's official list with those commits, each verified against the
+ * plugin's published release, or undefined when the request recorded none (the shipped commits are composed).
+ */
+export async function officialListForRequest({ pinsJson, source, directory, get = officialSourceGet, log = console.log, installed = undefined }) {
+  const { parseOfficialPins, verifyOfficialPins } = await import("./official-module-releases.mjs");
+  const pins = parseOfficialPins(pinsJson);
+  // `installed`: the commits the installation runs (its /health pluginCommits). With them, a plugin is held against
+  // its installed commit even when the request recorded nothing for it.
+  if (!pins.length && !installed) return undefined;
+  const official = JSON.parse(await readFile(resolve(source, "scripts/official-modules.json"), "utf8"));
+  const coreVersion = JSON.parse(await readFile(resolve(source, "package.json"), "utf8")).version;
+  const resolved = await verifyOfficialPins({ official, pins, coreVersion, get, log, installed });
+  const path = resolve(directory, "official-modules.resolved.json");
+  await writeFile(path, JSON.stringify(resolved), { mode: 0o600 });
+  return path;
+}
+export const followedListFile = "followed-modules.resolved.json";
+/**
+ * Selection entries with "follow": "stable" follow their module's releases the same way: the request records the release
+ * of each beside the official ones. Returns the path of a list of the commits to compose for them, each verified
+ * against the module's published release and against the selection entry (its source, and the commit it starts from),
+ * or undefined when there is nothing to compose above those starting commits. A pin for a held entry, or for a module
+ * the selection does not name, is never used. An unreadable selection is left for composition to refuse.
+ */
+export async function followedListForRequest({ pinsJson, selectionPath, source, directory, get = officialSourceGet, log = console.log, installed = undefined }) {
+  const { parseOfficialPins, verifyFollowedPins } = await import("./official-module-releases.mjs");
+  const pins = parseOfficialPins(pinsJson);
+  if (!pins.length && !installed || !selectionPath || !existsSync(selectionPath)) return undefined;
+  const { parseSelectionFile } = await import("../packages/shared/src/module-selection.ts");
+  let selection;
+  try { selection = parseSelectionFile(await readFile(selectionPath, "utf8")); } catch { return undefined; }
+  const coreVersion = JSON.parse(await readFile(resolve(source, "package.json"), "utf8")).version;
+  const followed = await verifyFollowedPins({ selection, pins, coreVersion, get, log, installed });
+  if (!followed.length) return undefined;
+  const path = resolve(directory, followedListFile);
+  await writeFile(path, JSON.stringify(followed), { mode: 0o600 });
+  return path;
+}
+/**
  * Compose the official modules and the controller's plugin selection into this release checkout, as installation does.
  * Returns the composed module IDs, which post-deployment health must report. Any incompatible plugin throws before claim.
  */
-export async function composeUpdateModules({ selectionPath, environment, compose }) {
+export async function composeUpdateModules({ selectionPath, environment, compose, officialModulesPath, followedModulesPath }) {
   const composeModules = compose ?? (await import("./compose-modules.mjs")).composeModules;
-  // Without a selection file (null), only the official modules are composed.
-  const result = await composeModules({ selectionPath: selectionPath ?? null, officialModules: true, env: pluginCompositionEnvironment(environment), log: () => {} });
+  // Without a selection file (null), only the official modules are composed. officialModulesPath is the release's
+  // official list with the plugin releases the request recorded (see officialListForRequest); followedModulesPath is
+  // the same for the selection's followed entries (see followedListForRequest).
+  const result = await composeModules({ selectionPath: selectionPath ?? null, officialModules: true, ...(officialModulesPath ? { officialModulesPath } : {}), ...(followedModulesPath ? { followedModulesPath } : {}), env: pluginCompositionEnvironment(environment), log: () => {} });
   return result.modules ?? [];
 }
 
-export async function createLiveUpgradeIO(context, environment, sourceDirectory, controllerDirectory = "deployment-control") {
+/**
+ * options.listSecretNames replaces Wrangler for the Worker's secret names (the launcher's preflight phase runs before
+ * npm ci, so no Wrangler exists yet). options.prebuilt is the launcher's build phase: { firstPartyModules,
+ * composedModules } were composed and built there, without secrets, so preflight only checks them and build only adds
+ * the Pages proxy files.
+ */
+export async function createLiveUpgradeIO(context, environment, sourceDirectory, controllerDirectory = "deployment-control", options = {}) {
   let composedModules = []; let firstPartyModules = []; let checkpointed;
   // A fresh value per run, deployed as a Worker variable and reported by /health, so health can tell this deployment
   // from a previous one that is still propagating. Plugin changes keep the release version, so the version cannot.
@@ -387,8 +496,12 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
     const result = await sql(`UPDATE web_update_requests SET state = 'failed', maintenance = 0, error_code = ?, updated_at = ? WHERE ${owned} AND state NOT IN ('succeeded','failed','expired','recovery_required') AND stage IN (${placeholders})`, [`${stage}_cancelled`, new Date().toISOString(), context.requestId, context.runId, ...unchangedStages]);
     if (result[0]?.meta?.changes !== 1) throw new Error("request_state_conflict");
   };
-  return {
-    async preflight() {
+  const listSecretNames = options.listSecretNames ?? (async () => (await wrangler(["secret", "list", "--format", "json"], { json: true })).map((entry) => entry.name));
+  const selection = resolve(controllerDirectory, "lancerlogin.modules.json");
+  let installedPlugins;
+  const refuse = (code) => refuseUnclaimedRequest(sql, context, code);
+  // Every read-only check that needs neither dependencies nor composed modules. Returns the request row.
+  const inspect = async () => {
       await validateOfficialSource(context, officialSourceGet);
       const version = JSON.parse(await readFile(resolve(source, "package.json"), "utf8")).version;
       if (`v${version}` !== context.tag || await command("git", ["rev-parse", "HEAD"], source, processEnvironment) !== context.sha) throw new Error("source_identity_mismatch");
@@ -397,7 +510,7 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
       if (database.uuid !== context.databaseId || database.name !== databaseName) throw new Error("database_identity_mismatch");
       const settings = await cf(`/workers/scripts/${context.slug}-api/settings`);
       if (!settings.bindings?.some((binding) => binding.type === "d1" && binding.name === "DB" && binding.id === context.databaseId)) throw new Error("worker_database_mismatch");
-      const secretNames = new Set((await wrangler(["secret", "list", "--format", "json"], { json: true })).map((entry) => entry.name));
+      const secretNames = new Set(await listSecretNames());
       retained = retainedWorkerSecrets(secretNames);
       const pages = await cf(`/pages/projects/${context.slug}-dashboard`);
       if (pages.name !== `${context.slug}-dashboard` || pages.production_branch !== "main" || pages.subdomain !== `${context.slug}-dashboard.pages.dev`) throw new Error("pages_identity_mismatch");
@@ -407,7 +520,7 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
       const columns = (await sql("PRAGMA table_info(web_update_requests)"))[0]?.results ?? [];
       channelPolicyInstalled = columns.some((column) => column.name === "update_channel");
       const modesInstalled = columns.some((column) => column.name === "mode");
-      const request = (await sql(`SELECT previous_version${channelPolicyInstalled ? ", update_channel" : ""}${modesInstalled ? ", mode, module_selection_sha" : ""} FROM web_update_requests WHERE installation_id = 'primary' AND id = ? AND release_tag = ? AND release_sha = ?`, [context.requestId, context.tag, context.sha]))[0]?.results?.[0];
+      const request = (await sql(`SELECT previous_version${channelPolicyInstalled ? ", update_channel" : ""}${modesInstalled ? ", mode, module_selection_sha" : ""}${columns.some((column) => column.name === "official_pins_json") ? ", official_pins_json" : ""} FROM web_update_requests WHERE installation_id = 'primary' AND id = ? AND release_tag = ? AND release_sha = ?`, [context.requestId, context.tag, context.sha]))[0]?.results?.[0];
       // A plugin-changes request redeploys exactly the installed release.
       const sameRelease = request?.mode === "modules";
       if (sameRelease && context.tag !== `v${request.previous_version}`) throw new Error("installed_release_mismatch");
@@ -416,6 +529,8 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
       if (!request || channel !== setting?.update_channel || !releaseAllowed(context.tag, channel, parseReleaseVersion(context.tag)?.beta !== undefined)) throw new Error("update_channel_consent_required");
       const health = await jsonGet(`${context.apiUrl}/health`);
       if (!request || health.releaseVersion !== request.previous_version || health.ok !== true) throw new Error("installed_release_mismatch");
+      // The commit of each plugin the installation runs: no update composes a plugin below it (official-module-releases.mjs).
+      installedPlugins = (await import("./official-module-releases.mjs")).installedCommits(health);
       const currentPages = await jsonGet(`${context.dashboardUrl}/__lancerlogin-release`);
       const currentProxy = await jsonGet(`${context.dashboardUrl}/api/health`);
       if (currentPages.releaseVersion !== health.releaseVersion || currentProxy.releaseVersion !== health.releaseVersion || currentProxy.ok !== true) throw new Error("installed_pages_release_mismatch");
@@ -425,16 +540,42 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
       const names = (await readdir(directory)).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
       const files = await Promise.all(names.map(async (name) => ({ name, content: await readFile(resolve(directory, name), "utf8") })));
       await validateMigrationPolicy(policy, files, applied, health.releaseVersion, context.tag, { sameRelease });
+      return request;
+  };
+  return {
+    /**
+     * The launcher's preflight phase: every check above, the request's plugin selection (a changed selection fails the
+     * unclaimed request, as preflight does), and the plugin releases the request recorded (official plugins and the
+     * selection's followed entries), written for the build phase. Claims nothing.
+     */
+    async inspect() {
+      const request = await inspect();
+      try { await verifyPinnedSelection(request.module_selection_sha, selection); }
+      catch (error) { if (error.message === "module_selection_changed") await refuse("module_selection_preflight"); throw error; }
+      return {
+        officialModulesPath: await officialListForRequest({ pinsJson: request.official_pins_json, source, directory: dirname(configPath), installed: installedPlugins }),
+        followedModulesPath: await followedListForRequest({ pinsJson: request.official_pins_json, selectionPath: selection, source, directory: dirname(configPath), installed: installedPlugins }),
+      };
+    },
+    async preflight() {
+      const request = await inspect();
+      const query = async (text, params = []) => (await sql(text, params))[0]?.results ?? [];
+      if (options.prebuilt) {
+        // Composed in the build phase. The selection and the modules still in use are checked here, before claim.
+        firstPartyModules = [...options.prebuilt.firstPartyModules];
+        composedModules = await preflightModules({ pinnedSelectionSha: request.module_selection_sha, selectionPath: selection, compose: async () => [...options.prebuilt.composedModules], query, refuse });
+        return;
+      }
       // The release's official modules and the plugins selected in the private controller are fetched, checked and composed
       // before claim or maintenance. Without a selection file, the official modules alone are composed; a selection can opt
       // out of them with "officialModules": false. lancerlogin.plugin-sources.json beside the selection in the controller
       // checkout limits the selected sources; a forbidden source or an invalid file refuses the update here.
-      const selection = resolve(controllerDirectory, "lancerlogin.modules.json");
       firstPartyModules = await firstPartyModuleIds(source);
       composedModules = await preflightModules({ pinnedSelectionSha: request.module_selection_sha, selectionPath: selection,
-        compose: () => composeUpdateModules({ selectionPath: existsSync(selection) ? selection : undefined, environment }),
-        query: async (query, params = []) => (await sql(query, params))[0]?.results ?? [],
-        refuse: (code) => refuseUnclaimedRequest(sql, context, code) });
+        compose: async () => composeUpdateModules({ selectionPath: existsSync(selection) ? selection : undefined, environment,
+          officialModulesPath: await officialListForRequest({ pinsJson: request.official_pins_json, source, directory: dirname(configPath), installed: installedPlugins }),
+          followedModulesPath: await followedListForRequest({ pinsJson: request.official_pins_json, selectionPath: selection, source, directory: dirname(configPath), installed: installedPlugins }) }),
+        query, refuse });
     },
     async claim() {
       const result = await sql(`UPDATE web_update_requests SET executor_run_id = ?, run_id = ?, state = 'running', stage = 'preflight', updated_at = ? WHERE installation_id = 'primary' AND id = ? AND release_tag = ? AND release_sha = ? AND backup_exported_at IS NOT NULL AND executor_run_id IS NULL AND state IN ('dispatching','queued','awaiting_approval','running') AND (run_id IS NULL OR run_id = ?)${channelPolicyInstalled ? " AND update_channel = (SELECT update_channel FROM installation_update_settings WHERE installation_id = 'primary')" : ""}`, [context.runId, context.runId, new Date().toISOString(), context.requestId, context.tag, context.sha, context.runId]);
@@ -447,6 +588,12 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
     state: updateState,
     releaseUnchanged,
     async build() {
+      if (options.prebuilt) {
+        // The API bundle check and the dashboard build ran in the build phase; only the proxy files need the Worker address.
+        if (!existsSync(resolve(source, "apps/dashboard/dist/index.html"))) throw new Error("dashboard_build_missing");
+        await writePagesOutput(resolve(source, "apps/dashboard/dist"), context.apiUrl, context.tag.slice(1));
+        return;
+      }
       await wrangler(["deploy", "--dry-run", "--outdir", ".provision/api-build"]);
       await command(process.platform === "win32" ? "npm.cmd" : "npm", ["--workspace", "@lancerlogin/dashboard", "run", "build"], source, { ...processEnvironment, VITE_API_BASE_URL: "/api" });
       await writePagesOutput(resolve(source, "apps/dashboard/dist"), context.apiUrl, context.tag.slice(1));
@@ -470,7 +617,7 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
     async migrate() {
       await wrangler(["d1", "migrations", "apply", databaseName, "--remote"]);
       await ensureFingerprintVaultKey({
-        listSecretNames: async () => (await wrangler(["secret", "list", "--format", "json"], { json: true })).map((entry) => entry.name),
+        listSecretNames,
         readVaultState: async () => (await sql(fingerprintVaultStateSql))[0]?.results?.[0],
         putSecret: (name, value) => wrangler(["secret", "put", name], { input: value }),
       });
@@ -508,7 +655,7 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
         const customProxy = await jsonGet(`${dashboardOrigin}/api/health?update=${context.requestId}`);
         if (customPages.releaseVersion !== context.tag.slice(1) || customProxy.ok !== true || customProxy.releaseVersion !== context.tag.slice(1)) throw new Error("custom_dashboard_health_mismatch");
       }
-      const secrets = new Set((await wrangler(["secret", "list", "--format", "json"], { json: true })).map((entry) => entry.name));
+      const secrets = new Set(await listSecretNames());
       if (!retained?.length || ![...retained, fingerprintVaultSecretName].every((name) => secrets.has(name))) throw new Error("postdeploy_secret_missing");
     },
   };
@@ -519,9 +666,14 @@ const updatesSummary = "the run summary of Install or upgrade LancerLogin";
 export const upgradeHelp = {
   private_repository_required: "Run Upgrade LancerLogin web from the adopter-owned private deployment repository, which must stay private.",
   invalid_request: "The update request is malformed: start the update again from the dashboard instead of running this workflow by hand.",
-  fixed_resources_required: `Set the production environment variables LANCERLOGIN_INSTALLATION_SLUG and LANCERLOGIN_DATABASE_ID to the values in ${updatesSummary}.`,
-  api_url_required: `LANCERLOGIN_API_URL is not set: add it as a production environment variable with the Worker API URL from ${updatesSummary}, for example https://<slug>-api.<subdomain>.workers.dev, then start the update again.`,
-  fixed_api_origin_required: `LANCERLOGIN_API_URL must be exactly the installation's Worker origin, https://<slug>-api.<subdomain>.workers.dev with no path: correct the production environment variable from ${updatesSummary}.`,
+  installation_slug_required: `The installation slug is missing or malformed. Start the update from the dashboard, which sends it. For the earlier Upgrade LancerLogin web workflow, set the production environment variable LANCERLOGIN_INSTALLATION_SLUG to the slug in ${updatesSummary}.`,
+  installation_worker_missing: "This Cloudflare account has no Worker named <slug>-api for the installation slug this run was given, so nothing was changed. Check that CLOUDFLARE_ACCOUNT_ID names the installation's account, then start the update again from the dashboard.",
+  installation_repository_mismatch: "The Worker <slug>-api does not name this repository in its UPDATE_REPOSITORY variable, so this repository may not update it and nothing was changed. Start the update from the dashboard of the installation this repository deploys. If the repository was renamed or moved, run Install or upgrade LancerLogin with the operation upgrade and the same slug first.",
+  worker_database_mismatch: "The Worker <slug>-api has no single D1 database bound as DB, so nothing was changed. Run Install or upgrade LancerLogin with the operation resume and the same slug to repair the installation.",
+  database_identity_mismatch: "The D1 database bound to the Worker <slug>-api is not named <slug>-data. If the database kept an earlier name, set the variable LANCERLOGIN_DATABASE_NAME to it; nothing was changed.",
+  workers_subdomain_required: "The Cloudflare account's workers.dev subdomain could not be read, so the Worker's address is unknown and nothing was changed. In the Cloudflare dashboard open Workers & Pages and check the account's workers.dev subdomain, then start the update again.",
+  cloudflare_request_failed: "Cloudflare did not answer a read of the installation's Worker or D1 database. Nothing changed: check that CLOUDFLARE_API_TOKEN is active and has Workers Scripts: Edit and D1: Edit, then start the update again in a few minutes.",
+  launch_phase_out_of_order: "The build or deploy phase ran without the phase before it having finished for this request. Start the update again from the dashboard instead of re-running part of a workflow run.",
   fixed_database_name_invalid: "LANCERLOGIN_DATABASE_NAME must be a lowercase D1 database name that ends in -data: correct or remove the production environment variable.",
   worker_placement_region_invalid: "LANCERLOGIN_WORKER_PLACEMENT_REGION must be aws:, gcp: or azure: followed by a region, for example aws:us-east-1: correct the production environment variable, or remove it to use Smart Placement.",
   scoped_account_credential_required: "CLOUDFLARE_API_TOKEN must be an Account API token (it starts with cfat_) and CLOUDFLARE_ACCOUNT_ID the 32-character account ID: create the token in the Cloudflare dashboard (Manage account > Account API tokens) and replace the secrets.",
@@ -533,19 +685,19 @@ export const upgradeHelp = {
   complete_release_required: "The requested release is missing its kiosk and installer assets: wait for the release to finish publishing, then start the update again.",
   release_commit_mismatch: "The requested release tag no longer points at the commit the dashboard pinned: start the update again from the dashboard.",
   provider_request_failed: "GitHub did not answer the official release check, even after retrying for about 30 seconds. Nothing changed: start the update again from the dashboard in a few minutes.",
+  official_plugin_pins_invalid: "The update request's record of module releases could not be read. Nothing changed: start the update again from the dashboard.",
+  official_plugin_pin_invalid: "A module release recorded for this update is not a published stable release of that module. Nothing changed: start the update again from the dashboard, which looks the release up again.",
+  official_plugin_package_unreadable: "A module's package.json could not be read from GitHub. Nothing changed: start the update again from the dashboard.",
   request_not_claimable: "This run can no longer claim its update request, which already ended or belongs to another run, so nothing was deployed. Re-running a workflow run never retries an update: select Apply changes, or start the update again, in the dashboard, which prepares a new request.",
 };
-async function main() {
-  const validateOnly = process.argv.includes("--validate");
-  const context = validateUpgradeEnvironment(process.env, { credentials: !validateOnly });
-  await validateOfficialSource(context, officialSourceGet);
-  if (validateOnly) return;
-  // The GitHub token is read once for its expiry and never reaches Wrangler, plugin composition or the IO adapter.
-  const { LANCERLOGIN_WEB_UPDATE_TOKEN, ...environment } = process.env;
-  const credential = await verifyControllerCredential({ ...context, UPDATE_REPOSITORY: context.repository, LANCERLOGIN_WEB_UPDATE_TOKEN });
+/** The dashboard update token's expiry, checked before claim. The token never reaches Wrangler, composition or the IO adapter. */
+async function checkControllerCredential(context, token) {
+  const credential = await verifyControllerCredential({ ...context, UPDATE_REPOSITORY: context.repository, LANCERLOGIN_WEB_UPDATE_TOKEN: token });
   if (!credential.configured) console.log(warningAnnotation("dispatch_credential_unchecked", "LANCERLOGIN_WEB_UPDATE_TOKEN is not available to this workflow, so its expiry was not checked. Keep the production environment secret set to the token the dashboard uses."));
   else console.log(credential.expiresAt ? `The dashboard update token expires ${credential.expiresAt}.` : "The dashboard update token has no expiration date.");
-  const io = await createLiveUpgradeIO(context, environment, "lancerlogin-source");
+}
+/** Claims the request and runs the update to its verified end, releasing an unchanged installation when the run is cancelled. */
+async function runClaimedUpgrade(context, io) {
   const progress = {};
   // GitHub cancellation and timeout-minutes send SIGINT, then SIGTERM, and kill the job seconds later.
   let interruption;
@@ -562,7 +714,50 @@ async function main() {
   if (result.duplicate) console.log(result.claimedBy ? unclaimedMessage(result) : "Request already claimed; deployment mutation skipped.");
   if (result.notClaimable) { console.error(unclaimedMessage(result)); throw new Error("request_not_claimable"); }
 }
-if (process.argv[1]?.endsWith("run-web-upgrade.mjs")) main().catch((error) => {
+/** Worker secret names from Cloudflare's API, for the phase that runs before Wrangler is installed. */
+function secretNamesFromApi(context, environment, request = fetch) {
+  return async () => {
+    const response = await request(`https://api.cloudflare.com/client/v4/accounts/${environment.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${context.slug}-api/secrets`, { headers: { authorization: `Bearer ${environment.CLOUDFLARE_API_TOKEN}` }, redirect: "error", signal: AbortSignal.timeout(20_000) });
+    const document = response.ok ? await response.json() : undefined;
+    if (document?.success !== true || !Array.isArray(document.result)) throw new Error("cloudflare_request_failed");
+    return document.result.map((entry) => entry?.name).filter((name) => typeof name === "string");
+  };
+}
+/**
+ * The dashboard update through the launcher (scripts/launch.mjs), in the release checkout. preflight runs before npm ci
+ * with Node built-ins only: it finds the installation from the slug and runs every read-only check, so a refused update
+ * stops before anything is installed or built. The build phase, between the two, has no secrets (see launch.mjs).
+ * deploy repeats the checks, because the build phase ran code that had no credentials and is not trusted with the
+ * result, then claims the request and updates the installation exactly as the earlier single step did.
+ */
+export async function launchUpdate(phase, env, { controllerDirectory = "../deployment-control", prebuilt } = {}) {
+  const context = await discoverInstallationResources(validateUpgradeEnvironment(env), env);
+  await validateOfficialSource(context, officialSourceGet);
+  // Only the Cloudflare credentials reach the IO adapter and its Wrangler children.
+  const { LANCERLOGIN_WEB_UPDATE_TOKEN, LANCERLOGIN_SETUP_CODE: _setupCode, LANCERLOGIN_MODULE_SELECTION_TOKEN: _selectionToken, LANCERLOGIN_PLUGIN_TOKEN: _pluginToken, ...environment } = env;
+  if (phase === "preflight") {
+    await checkControllerCredential(context, LANCERLOGIN_WEB_UPDATE_TOKEN);
+    const io = await createLiveUpgradeIO(context, environment, ".", controllerDirectory, { listSecretNames: secretNamesFromApi(context, environment) });
+    await io.inspect();
+    console.log(`Update request ${context.requestId} can install LancerLogin ${context.tag}. Nothing was claimed or changed yet.`);
+    return;
+  }
+  if (!prebuilt || !Array.isArray(prebuilt.firstPartyModules) || !Array.isArray(prebuilt.composedModules)) throw new Error("launch_phase_out_of_order");
+  await runClaimedUpgrade(context, await createLiveUpgradeIO(context, environment, ".", controllerDirectory, { prebuilt }));
+}
+async function main() {
+  const validateOnly = process.argv.includes("--validate");
+  let context = validateUpgradeEnvironment(process.env, { credentials: !validateOnly });
+  await validateOfficialSource(context, officialSourceGet);
+  if (validateOnly) return;
+  context = await discoverInstallationResources(context, process.env);
+  const { LANCERLOGIN_WEB_UPDATE_TOKEN, ...environment } = process.env;
+  await checkControllerCredential(context, LANCERLOGIN_WEB_UPDATE_TOKEN);
+  await runClaimedUpgrade(context, await createLiveUpgradeIO(context, environment, "lancerlogin-source"));
+}
+/** Prints the run's one error annotation for a stopped update. Fixed codes and fixed text only. */
+export function reportUpgradeFailure(error) {
   reportFailure(error, upgradeHelp, "web_upgrade_failed", "The web update stopped: check the update status in the dashboard and the stage named in this run. No automatic D1 restore was attempted.");
-  console.error("Web upgrade stopped. Inspect the durable request stage and recovery record; no automatic D1 restore was attempted."); process.exitCode = 1;
-});
+  console.error("Web upgrade stopped. Inspect the durable request stage and recovery record; no automatic D1 restore was attempted.");
+}
+if (process.argv[1]?.endsWith("run-web-upgrade.mjs")) main().catch((error) => { reportUpgradeFailure(error); process.exitCode = 1; });

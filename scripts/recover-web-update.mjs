@@ -8,6 +8,10 @@ function compareStableVersions(left, right) {
   return comparison;
 }
 
+/** A dashboard update's run belongs to the launcher or to the earlier update workflow, on main. */
+export function updateWorkflowRunPath(path) {
+  return ["lancerlogin.yml", "upgrade-web.yml"].some((file) => path === `.github/workflows/${file}` || path === `.github/workflows/${file}@main`);
+}
 /** Deliberate operator recovery, never a dashboard parameter or automatic rollback. */
 export async function recoverWebUpdate(row, io, { confirmation, schemaCompatibilityReviewed = false } = {}) {
   if (!row || row.state !== "recovery_required" || confirmation !== `RECOVER WEB UPDATE ${row.id}` || !schemaCompatibilityReviewed) throw new Error("explicit_recovery_review_required");
@@ -38,7 +42,7 @@ async function main() {
   await recoverWebUpdate(row, {
     async runCompleted(runId) {
       const run = await json(`https://api.github.com/repos/${env.UPDATE_REPOSITORY}/actions/runs/${runId}`, { authorization: `Bearer ${env.LANCERLOGIN_WEB_UPDATE_TOKEN}`, "user-agent": "LancerLogin", accept: "application/vnd.github+json", "x-github-api-version": "2026-03-10" });
-      return run.status === "completed" && run.display_title === `LancerLogin web update ${id}` && [".github/workflows/upgrade-web.yml", ".github/workflows/upgrade-web.yml@main"].includes(run.path) && run.event === "workflow_dispatch";
+      return run.status === "completed" && run.display_title === `LancerLogin web update ${id}` && updateWorkflowRunPath(run.path) && run.event === "workflow_dispatch";
     },
     async verifiedHealthyVersion() {
       const api = await json(`${env.API_URL.replace(/\/$/, "")}/health`);

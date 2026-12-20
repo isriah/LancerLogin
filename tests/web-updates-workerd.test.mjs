@@ -44,6 +44,7 @@ async function runtime({ redirectPath, redirectStatus = 302, statusRunId = "123"
     await database.exec("CREATE TABLE kiosk_commands(id TEXT, installation_id TEXT, command_type TEXT, completed_at TEXT, created_at TEXT, success INTEGER, resolution_status TEXT); CREATE TABLE kiosks(id TEXT)");
     await applyMigration(database, "0061_update_channels.sql");
     await applyMigration(database, "0080_plugin_selection_updates.sql");
+    await applyMigration(database, "0117_official_plugin_pins.sql");
     const fetch = (path, body) => worker.dispatchFetch(`http://localhost${path}`, body ? { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {});
     const seed = async ({ state = "prepared", runId = null } = {}) => database.prepare("INSERT INTO web_update_requests (id, installation_id, release_tag, release_sha, release_notes, previous_version, state, created_at, expires_at, updated_at, backup_exported_at, started_at, run_id) VALUES (?, 'primary', 'v1.0.0', ?, '', '0.24.0', ?, ?, ?, ?, ?, ?, ?)").bind(requestId, sha, state, new Date().toISOString(), new Date(Date.now() + 3_600_000).toISOString(), new Date().toISOString(), new Date().toISOString(), state === "prepared" ? null : new Date().toISOString(), runId).run();
     return { worker, database, fetch, seed, calls };
@@ -55,7 +56,7 @@ test("actual workerd updater prepare performs supported fixed manual GETs", asyn
   try {
     const probe = await (await instance.fetch("/runtime")).json();
     assert.equal(probe.manual, "manual"); assert.equal(probe.timeout, "function");
-    const prepared = await instance.fetch("/prepare", {}); assert.equal(prepared.status, 200); const result = await prepared.json(); assert.equal(result.request.targetTag, "v1.0.0"); assert.equal(result.request.targetCommit, sha);
+    const prepared = await instance.fetch("/prepare", {}); const result = await prepared.json(); assert.equal(prepared.status, 200, JSON.stringify(result)); assert.equal(result.request.targetTag, "v1.0.0"); assert.equal(result.request.targetCommit, sha);
     assert.equal(instance.calls.length, 4);
     assert.equal(instance.calls.every((call) => call.authorization === "Bearer synthetic-runtime-token"), true);
   } finally { await instance.worker.dispose(); }
@@ -105,9 +106,13 @@ test("actual workerd normal dispatch and status preserve the pinned request", as
     assert.equal(status.request.state, "awaiting_approval"); assert.equal(status.request.requestId, requestId);
     // After the dispatch and its run lookup, status reads setup readiness: the cached controller check, the installation's and
     // the release's workflow and script folders, and the latest credential refresh run. Every one of those is a read.
-    assert.deepEqual(instance.calls.slice(0, 3).map((call) => call.method), ["POST", "GET", "GET"]);
-    assert.equal(instance.calls[2].path, "/repos/example/private-install/actions/workflows/upgrade-web.yml");
-    assert.equal(instance.calls.slice(1).every((call) => call.method === "GET"), true);
+    // The start first asks whether the launcher is active (it is not here), then dispatches the earlier workflow.
+    assert.deepEqual(instance.calls.slice(0, 4).map((call) => call.method), ["GET", "POST", "GET", "GET"]);
+    assert.equal(instance.calls[0].path, "/repos/example/private-install/actions/workflows/lancerlogin.yml");
+    assert.equal(instance.calls[1].path, "/repos/example/private-install/actions/workflows/upgrade-web.yml/dispatches");
+    assert.equal(instance.calls[2].path, "/repos/example/private-install/actions/runs/123");
+    assert.equal(instance.calls[3].path, "/repos/example/private-install/actions/workflows/lancerlogin.yml");
+    assert.equal(instance.calls.filter((call) => call.method !== "GET").length, 1);
     assert.ok(instance.calls.some((call) => call.path === "/repos/example/private-install/contents/.github/workflows"));
     assert.ok(instance.calls.some((call) => call.path === "/repos/example/private-install/actions/workflows/refresh-web-update-credential.yml/runs"));
     assert.equal(instance.calls.every((call) => call.authorization === "Bearer synthetic-runtime-token"), true);
@@ -135,7 +140,9 @@ test("actual workerd simultaneous Admin starts and replay dispatch once and audi
     await Promise.all(Array.from({ length: 3 }, () => instance.fetch("/start", input)));
     const replay = await (await instance.fetch("/start", input)).json();
     assert.equal(replay.request.state, "queued"); assert.equal(replay.request.targetCommit, sha);
-    assert.equal(instance.calls.length, 1); assert.equal(instance.calls[0].method, "POST");
+    // Each simultaneous start reads the launcher's state before the claim; only the winner dispatches.
+    assert.deepEqual(instance.calls.filter((call) => call.method !== "GET").map((call) => call.path), ["/repos/example/private-install/actions/workflows/upgrade-web.yml/dispatches"]);
+    assert.equal(instance.calls.filter((call) => call.method === "GET").every((call) => call.path === "/repos/example/private-install/actions/workflows/lancerlogin.yml"), true);
     const row = await instance.database.prepare("SELECT started_by, run_id FROM web_update_requests WHERE id = ?").bind(requestId).first();
     assert.deepEqual(row, { started_by: "synthetic-admin", run_id: "123" });
     assert.equal((await instance.database.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'web_update.started'").first()).count, 1);
@@ -149,12 +156,13 @@ test("actual workerd redirected dispatch retains ambiguity and replay never disp
     for (let replay = 0; replay < 2; replay++) {
       const result = await (await instance.fetch("/start", input)).json(); assert.equal(result.request.state, "dispatching"); assert.equal(result.request.errorCode, "dispatch_ambiguous");
     }
-    assert.equal(instance.calls.length, 1); assert.equal(instance.calls[0].method, "POST"); assert.equal(instance.calls[0].authorization, "Bearer synthetic-runtime-token");
+    const posts = instance.calls.filter((call) => call.method === "POST");
+    assert.equal(posts.length, 1); assert.equal(posts[0].authorization, "Bearer synthetic-runtime-token");
   } finally { await instance.worker.dispose(); }
 });
 
 test("actual workerd status rejects redirected reconciliation/details and retains durable claim", async () => {
-  for (const [runId, redirectPath] of [[null, "/repos/example/private-install/actions/workflows/upgrade-web.yml/runs"], ["123", "/repos/example/private-install/actions/runs/123"]]) {
+  for (const [runId, redirectPath] of [[null, "/repos/example/private-install/actions/runs"], ["123", "/repos/example/private-install/actions/runs/123"]]) {
     const instance = await runtime({ redirectPath });
     try {
       await instance.seed({ state: "dispatching", runId });

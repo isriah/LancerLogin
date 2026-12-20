@@ -21,6 +21,8 @@ export function schedulerDurableObjectConfig() {
 
 export function buildProvisionConfig(slug, databases = [], releaseVersion = "0.1.0", fixedDatabaseName) {
   if (!slugPattern.test(slug)) throw new Error("Invalid installation slug");
+  // INSTALLATION_SLUG tells the Worker its own slug, which it sends with a dashboard update so the update workflow can
+  // find this installation's Worker and database without hand-copied variables.
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(releaseVersion)) throw new Error("Invalid release version");
   const databaseName = resolveDatabaseName(slug, fixedDatabaseName);
   const database = databases.find((entry) => entry.name === databaseName);
@@ -30,7 +32,7 @@ export function buildProvisionConfig(slug, databases = [], releaseVersion = "0.1
   if (updateRepository && (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(updateRepository) || updateRepository.toLowerCase() === "isriah/lancerlogin")) throw new Error("Invalid private deployment repository");
   if (updateWorkflowUrl && !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/workflows\/[A-Za-z0-9_.-]+$/.test(updateWorkflowUrl)) throw new Error("Invalid private deployment workflow URL");
   const placement = workerPlacement(process.env.LANCERLOGIN_WORKER_PLACEMENT_REGION);
-  const config = { name: `${slug}-api`, main: "../apps/api/src/index.ts", compatibility_date: "2026-08-01", workers_dev: true, placement, vars: { APP_MODE: "configured", ALLOWED_ORIGIN: `https://${slug}-dashboard.pages.dev`, RELEASE_VERSION: releaseVersion, ...(updateWorkflowUrl ? { UPDATE_WORKFLOW_URL: updateWorkflowUrl } : {}) }, triggers: { crons: ["*/5 * * * *"] } };
+  const config = { name: `${slug}-api`, main: "../apps/api/src/index.ts", compatibility_date: "2026-08-01", workers_dev: true, placement, vars: { APP_MODE: "configured", ALLOWED_ORIGIN: `https://${slug}-dashboard.pages.dev`, INSTALLATION_SLUG: slug, RELEASE_VERSION: releaseVersion, ...(updateWorkflowUrl ? { UPDATE_WORKFLOW_URL: updateWorkflowUrl } : {}) }, triggers: { crons: ["*/5 * * * *"] } };
   // The background scheduler's Durable Object (a SQLite-backed class, which the Workers Free plan supports). Its alarm runs
   // one small job slice per invocation so every invocation fits Free's 10 ms CPU; the 5-minute cron only re-arms it.
   // Additive: the first deploy with this config creates the namespace, and the tag matches existing dev deployments.

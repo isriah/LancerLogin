@@ -1,6 +1,7 @@
 import { createSessionCodec } from "../runtime-security.ts";
 import { decryptIntegration, encryptIntegration, integrationKeyUsable } from "../integration-crypto.ts";
 import { kioskReleaseLookup } from "../release-discovery.ts";
+import { withGitHubCredentials, type CredentialOrigin } from "../github-credential-store.ts";
 import { type D1Database, type D1Statement } from "../d1-usage.ts";
 import { SchedulerBudget, type PassCost } from "../scheduler-budget.ts";
 import { HttpError } from "../http-error.ts";
@@ -10,7 +11,7 @@ import type { IntegrationProvider, IntegrationRecord } from "./integration-suppo
 export type ModuleProviderAuthority = () => Promise<void>;
 export const moduleProviderAuthority = Symbol("module-provider-authority");
 export type ProviderConfiguration = Record<string, string> & { [moduleProviderAuthority]?: ModuleProviderAuthority };
-export interface Env { APP_MODE: "unconfigured" | "configured"; ALLOWED_ORIGIN: string; SESSION_KEY?: string; INTEGRATION_KEY?: string; FINGERPRINT_VAULT_KEY?: string; BOOTSTRAP_CODE_HASH?: string; UPDATE_WORKFLOW_URL?: string; UPDATE_REPOSITORY?: string; WEB_UPDATE_TOKEN?: string; WEB_UPDATE_TOKEN_EXPIRES_AT?: string; MODULE_SELECTION_TOKEN?: string; MODULE_SELECTION_TOKEN_EXPIRES_AT?: string; RELEASE_VERSION?: string; DEPLOYMENT_MARKER?: string; DEFAULT_THEME?: string; DB?: D1Database; PLATFORM_SCHEDULER_MODE?: string; PLATFORM_SCHEDULER?: SchedulerNamespace; moduleProviderAuthority?: ModuleProviderAuthority; schedulerPass?: SchedulerPass; }
+export interface Env { APP_MODE: "unconfigured" | "configured"; ALLOWED_ORIGIN: string; INSTALLATION_SLUG?: string; SESSION_KEY?: string; INTEGRATION_KEY?: string; FINGERPRINT_VAULT_KEY?: string; BOOTSTRAP_CODE_HASH?: string; UPDATE_WORKFLOW_URL?: string; UPDATE_REPOSITORY?: string; WEB_UPDATE_TOKEN?: string; WEB_UPDATE_TOKEN_EXPIRES_AT?: string; MODULE_SELECTION_TOKEN?: string; MODULE_SELECTION_TOKEN_EXPIRES_AT?: string; githubCredential?: CredentialOrigin; RELEASE_VERSION?: string; DEPLOYMENT_MARKER?: string; DEFAULT_THEME?: string; DB?: D1Database; PLATFORM_SCHEDULER_MODE?: string; PLATFORM_SCHEDULER?: SchedulerNamespace; moduleProviderAuthority?: ModuleProviderAuthority; schedulerPass?: SchedulerPass; }
 /** What a scheduled pass reads once and shares with every job: its budget, which modules may run, and integration records. */
 export type SchedulerPass = { readonly budget: SchedulerBudget; readonly moduleGenerations: ReadonlyMap<string, number>; readonly integrations: Map<IntegrationProvider, Promise<IntegrationRecord | null>>; readonly pausedUntil: number | null;
   /** Whether jobs may split their work into one step per slice (Durable Object slices); the cron fallback runs every step at once. */
@@ -68,7 +69,7 @@ export const kioskKinds = new Set<unknown>(["pi", "web"]);
 export const KIOSK_REPLACEABLE_AFTER_MS = 10 * 60_000;
 // The release and exact commit an Update kiosk command is pinned to. Failures are specific 503s (see kioskReleaseError):
 // a GitHub rate limit or outage is never reported as "no release".
-export const latestCompatibleKioskRelease = (env: Env, channel: "stable" | "beta") => kioskReleaseLookup.lookup(env, channel);
+export const latestCompatibleKioskRelease = async (env: Env, channel: "stable" | "beta") => kioskReleaseLookup.lookup(await withGitHubCredentials(env), channel);
 
 export const baseHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 export const validTimeZone = (value: string) => { try { new Intl.DateTimeFormat("en-US", { timeZone: value }); return true; } catch { return false; } };

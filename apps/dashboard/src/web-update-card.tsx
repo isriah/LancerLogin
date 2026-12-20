@@ -2,7 +2,7 @@ import { visiblePoll } from "./visible-poll";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { apiBaseUrl } from "./dashboard-api";
 import { formatVersion } from "./update-indicator";
-import { autoReloadAllowed, autoReloadKey, canReloadPluginChanges, canReloadWebUpdate, claimAutoReload, isTerminalWebUpdate, diagnosticUrl, startSignalAction, webUpdateError, webUpdateErrorLinks, webUpdateStatus, type UpdateSetup, type WebUpdateRequest, type WebUpdateResponse } from "./web-update";
+import { autoReloadAllowed, autoReloadKey, canReloadPluginChanges, canReloadWebUpdate, claimAutoReload, isTerminalWebUpdate, diagnosticUrl, repositoryWorkflows, startSignalAction, webUpdateError, webUpdateErrorLinks, webUpdateStatus, type UpdateSetup, type WebUpdateRequest, type WebUpdateResponse, deferredModulesText } from "./web-update";
 import { credentialExpiryNotice, DashboardUpdatesNotSetUp, FixLinks, UpdatesNotSetUpPointer } from "./web-update-setup";
 
 const loadedAt = Date.now();
@@ -57,12 +57,17 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
   onBegin?: (requestId: string) => void;
 }) {
   const [status, setStatus] = useState<WebUpdateResponse>();
+  // Modules the prepared request did not look up; the Worker says so once, in the answer to that preparation.
+  const [deferred, setDeferred] = useState<{ requestId: string; text: string }>();
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [error, setError] = useState(""); const [errorCode, setErrorCode] = useState(""); const [busy, setBusy] = useState(false);
   // Prepare and start responses carry no setup readiness; keep the last one status reported.
   const [ownSetup, setSetup] = useState<UpdateSetup>();
   // The page passes the newest readiness it knows, including a Setup Check again answer this card has not read yet.
   const setup = readiness ?? ownSetup;
+  // Which workflow files the repository has, for messages and links that name the installation workflow. Unknown until
+  // setup has loaded, and with an older Worker: texts are then neutral and links open the repository's Actions page.
+  const workflows = repositoryWorkflows(setup); const workflow = useRef(workflows); workflow.current = workflows;
   const [phase, setPhase] = useState<Phase>(""); const [progress, setProgress] = useState<{ done: number; total: number }>();
   // The backup file this tab saved, by request; the request this tab's Cancel returned to the first step.
   const [downloaded, setDownloaded] = useState<{ id: string; filename: string }>(); const [cancelled, setCancelled] = useState("");
@@ -90,7 +95,7 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
     const sentAt = performance.now();
     const response = await fetch(`${apiBaseUrl}${path}`, { credentials: "include", cache: "no-store", ...(body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}) });
     const result = await response.json() as WebUpdateResponse & { code?: string; error?: string };
-    if (!response.ok) throw Object.assign(new Error(webUpdateError(result.code, result.error ?? "Unable to read web update status.")), { code: result.code ?? "" });
+    if (!response.ok) throw Object.assign(new Error(webUpdateError(result.code, result.error ?? "Unable to read web update status.", workflow.current)), { code: result.code ?? "" });
     if (result.setup) setSetup(result.setup);
     return { ...result, sentAt };
   }
@@ -124,6 +129,7 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
         const result = await read("/admin/web-updates/prepare", mode === "modules" ? { mode } : {}, controller.signal);
         if (!alive.current) return;
         setStatus(result); onStatus?.(result);
+        if (result.deferredModules?.length && result.request) setDeferred({ requestId: result.request.requestId, text: deferredModulesText(result.deferredModules) });
         const active = result.activeRequest ?? (result.request && !isTerminalWebUpdate(result.request) ? result.request : undefined);
         // Another card's request, or one already past preparation in another tab: follow it instead of downloading.
         if (!active || !own(active) || active.state !== "prepared" || controller.signal.aborted) return;
@@ -209,7 +215,7 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
   const titleId = modules ? "module-apply-title" : "dashboard-update-title";
   // Without the optional dispatch credential nothing is broken: updates run from the deployment repository instead.
   const notSetUp = setup?.dispatchCredential.state === "missing";
-  const fixes = webUpdateErrorLinks(errorCode || (error ? "" : request?.errorCode), setup?.repository);
+  const fixes = webUpdateErrorLinks(errorCode || (error ? "" : request?.errorCode), setup?.repository, workflows);
   const expiryNotice = credentialExpiryNotice(setup?.dispatchCredential);
   // Release mode: there is something to install only when the latest release on the track is newer than the installed one.
   const newer = relation ? relation === "newer" : available;
@@ -281,15 +287,17 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
     <div className="panel-heading">{modules ? <h3 id={titleId}>Apply changes</h3> : <InfoHeading id={titleId} info="Cloudflare dashboard installation">Dashboard</InfoHeading>}
       {modules ? updateButton : <span className="status-pill ui-status web-update-pill" data-tone={pill.tone}>{pill.text}</span>}
     </div>
-    {modules ? <p className="field-help">Redeploys the installed release, {current}, with the committed module changes. It uses the same backup, approval, maintenance and verification steps as an update.</p>
+    {modules ? <p className="field-help">Redeploys the installed release, {current}, with its module changes. It uses the same backup, approval, maintenance and verification steps as an update.</p>
       : <div className="version-grid"><div><span>Installed</span><strong>{current}</strong></div>{newer && <div><span>Available</span><strong>{latestTag ? formatVersion(latestTag) : "Unavailable"}</strong>{notesUrl && <a href={notesUrl} target="_blank" rel="noreferrer">Read release notes</a>}</div>}</div>}
+    {Boolean(status?.activeRequest?.moduleReleases?.length) && <p className="field-help web-update-module-releases">Modules that follow their releases, after this update: {status!.activeRequest!.moduleReleases!.map((plugin) => `${plugin.label ?? plugin.id} ${plugin.tag}`).join(", ")}.</p>}
+    {deferred && request?.requestId === deferred.requestId && <p className="ui-status web-update-deferred" data-tone="warning" role="status">{deferred.text}</p>}
     {modules && startHint}
     {!modules && relation === "older" && !request && <p className="field-help web-update-relation">{olderText}</p>}
     <p ref={statusLine} className="ui-status web-update-status" data-tone={tone} role="status" tabIndex={-1}>{error || (backingUp ? backingUpText : request ? webUpdateStatus(expired ? { ...request, state: "expired" } : request) : foreignText || idle)}</p>
     {foreign && <a className="web-update-elsewhere" href={modules ? "/settings/updates" : "/settings/modules"}>{modules ? "Open Settings > Updates" : "Open Settings > Modules"}</a>}
     {modules && previousRequest && !request && <p className="field-help web-update-last-result">Last apply: {webUpdateStatus(previousRequest)}</p>}
     <FixLinks label="Fix this update problem" links={fixes} />
-    {notSetUp && !request && !reloadReady && (modules ? <DashboardUpdatesNotSetUp repository={setup!.repository} /> : newer && <UpdatesNotSetUpPointer repository={setup!.repository} />)}
+    {notSetUp && !request && !reloadReady && (modules ? <DashboardUpdatesNotSetUp repository={setup!.repository} workflows={workflows} /> : newer && <UpdatesNotSetUpPointer repository={setup!.repository} workflows={workflows} />)}
     {expiryNotice && <p className="field-help web-update-credential-notice">{expiryNotice}</p>}
     {!modules && updateButton && <div className="web-update-start">{updateButton}{startHint}</div>}
     {request?.state === "awaiting_approval" && diagnostics && <a className="web-update-approval" href={diagnostics} target="_blank" rel="noreferrer">Review approval in GitHub</a>}

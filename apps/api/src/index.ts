@@ -1,6 +1,8 @@
+import { pluginCommits } from "./plugin-commits.ts";
 import { authRateLimits, consumeAuthRateLimit } from "./auth-protection.ts";
 import { WebUpdateError, webUpdateMaintenance } from "./web-updates.ts";
 import { requiredModuleMigrations } from "./plugin-selection.ts";
+import { withGitHubCredentials } from "./github-credential-store.ts";
 import { dashboardKioskPinRequests, dashboardMemberPin, dashboardPinRequests, decidePinRequest, kioskPinRoute, pinLockoutSettings } from "./member-pins.ts";
 import { measureD1, usageCategory } from "./d1-usage.ts";
 import { passSlot, scheduledPassLimits } from "./scheduler-budget.ts";
@@ -48,7 +50,7 @@ import { branding, privacySettings } from "./worker/organization.ts";
 import { attendanceExport, attendanceReport, customReportQuery, leaderboardReport, manageSavedReport, moduleReportBaseline, reportCatalog, reportCsvExport, reportDetailCsvExport, savedReportTabs, savedReports } from "./worker/reports.ts";
 import { deleteData, restoreData, restoreSessions } from "./worker/restore.ts";
 import { platformScheduler, registeredPlatformSchedulerJobs, runSchedulerPass, schedulerPokesFor } from "./worker/scheduler.ts";
-import { bootstrap, discoverRelease, moduleAssignments, moduleInterfaceGrants, modulePlatform, moduleSetup, pluginManagement, recheckSetup, repositoryFiles, setupStatus, updateChannel, updateInfo, webUpdates } from "./worker/setup.ts";
+import { bootstrap, discoverRelease, moduleAssignments, moduleInterfaceGrants, modulePlatform, moduleSetup, pluginManagement, recheckSetup, repositoryFiles, setupStatus, updateChannel, updateCredential, updateInfo, webUpdates } from "./worker/setup.ts";
 import { updateUser, users } from "./worker/users.ts";
 export { type Env } from "./worker/core.ts";
 export { type MeetingWeightCatalogEntry } from "./worker/meeting-weights.ts";
@@ -94,7 +96,7 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     const moduleRouteHandler = moduleRoute && request.method !== "OPTIONS" ? apiModules.get(moduleRoute.module.id)?.routes?.[moduleRoute.route.path] : undefined;
     let moduleResult: Response | undefined;
     if (request.method === "OPTIONS") result = new Response(null, { status: 204, headers: { "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS", "access-control-allow-headers": "authorization, content-type", "access-control-allow-credentials": "true" } });
-    else if (url.pathname === "/health" && request.method === "GET") result = response({ ok: true, service: "lancerlogin-api", mode: env.DB ? "ready" : "unconfigured", releaseVersion: env.RELEASE_VERSION ?? "development", modules: bundledModuleRegistry.modules.map((module) => module.id), deployment: env.DEPLOYMENT_MARKER ?? null });
+    else if (url.pathname === "/health" && request.method === "GET") result = response({ ok: true, service: "lancerlogin-api", mode: env.DB ? "ready" : "unconfigured", releaseVersion: env.RELEASE_VERSION ?? "development", modules: bundledModuleRegistry.modules.map((module) => module.id), pluginCommits: await pluginCommits(), deployment: env.DEPLOYMENT_MARKER ?? null });
     else if (url.pathname === "/setup/status" && request.method === "GET") result = await setupStatus(env);
     else if (url.pathname === "/setup/bootstrap" && request.method === "POST") result = await bootstrap(request, env);
     else if (url.pathname === "/admin/update-info" && request.method === "GET") result = await updateInfo(request, env);
@@ -103,8 +105,9 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     else if (url.pathname === "/admin/web-updates/status" && request.method === "GET" || ["/admin/web-updates/prepare", "/admin/web-updates/start"].includes(url.pathname) && request.method === "POST") result = await webUpdates(request, env);
     else if (url.pathname === "/admin/web-updates/repository-files" && request.method === "POST") result = await repositoryFiles(request, env);
     else if (url.pathname === "/admin/web-updates/setup/recheck" && request.method === "POST") result = await recheckSetup(request, env);
+    else if (url.pathname === "/admin/web-updates/credential" && (request.method === "PUT" || request.method === "DELETE")) result = await updateCredential(request, env);
     else if (url.pathname === "/admin/plugins" && request.method === "GET") result = await pluginManagement(request, env, "state");
-    else if (url.pathname === "/admin/plugins/migrations" && request.method === "GET") { await requireRole(request, env, ["admin"]); result = response({ required: await requiredModuleMigrations(env) }); }
+    else if (url.pathname === "/admin/plugins/migrations" && request.method === "GET") { await requireRole(request, env, ["admin"]); result = response({ required: await requiredModuleMigrations(await withGitHubCredentials(env, { fresh: true })) }); }
     else if (["/admin/plugins/review", "/admin/plugins/change", "/admin/plugins/reauthenticate", "/admin/plugins/reauthenticate/params", "/admin/plugins/release"].includes(url.pathname) && request.method === "POST") result = await pluginManagement(request, env, url.pathname.slice("/admin/plugins/".length) as "review" | "change" | "reauthenticate" | "reauthenticate/params" | "release");
     else if (url.pathname === "/auth/local/params" && request.method === "POST") result = await localPasswordParams(request, env);
     else if (url.pathname === "/auth/local" && request.method === "POST") result = await localLogin(request, env);

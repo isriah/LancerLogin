@@ -402,6 +402,7 @@ main[aria-busy="true"] .setup-status { display: none; }
 .kiosk-issues { display: grid; gap: var(--space-1); margin: 0; padding-left: var(--space-4); text-align: left; }
 .kiosk-card-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); margin-bottom: var(--space-1); }
 .kiosk-card-heading h2 { margin: 0; }
+.kiosk-heading-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
 .kiosk-card-heading p { margin: var(--space-1) 0 0; color: var(--ui-text-muted); font-size: var(--text-small); }
 .kiosk-card-heading .primary-button { flex: 0 0 auto; width: auto; margin: 0; }
 .kiosk-device-switcher { display: grid; grid-template-columns: repeat(auto-fit,minmax(12rem,1fr)); gap: var(--space-2); margin: var(--space-3) 0; }
@@ -1445,20 +1446,15 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .update-workflow-checks { display: grid; gap: var(--space-3); min-width: 0; }
 /* Settings > Updates > Setup: one row per token, the shared guide and the one-line summary once both are set up. */
 .update-setup-count { flex: 0 0 auto; border: 1px solid currentColor; }
-.update-setup-card h2:focus,.update-setup-intro:focus,.update-token-guide h3:focus { outline: none; }
-.update-setup-card h2:focus-visible,.update-token-guide h3:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
-.update-setup-intro { overflow-wrap: anywhere; }
+.update-setup-card h2:focus { outline: none; }
+.update-setup-card h2:focus-visible { outline: 3px solid var(--ui-focus); outline-offset: 2px; }
 .update-token-name { display: grid; gap: var(--space-1); min-width: 0; }
 .update-token-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
-.update-setup-done { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
-.update-setup-done p { margin: 0; }
-.update-token-guide { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-4); border: 1px solid var(--ui-border); border-radius: var(--radius-card); background: var(--ui-surface-subtle); }
-.update-token-guide h3 { margin: 0; font-family: var(--font-display); font-size: var(--text-card-heading); }
-.update-token-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: var(--text-small); }
-.update-token-table th,.update-token-table td { padding: var(--space-2) var(--space-2) var(--space-2) 0; border-top: 1px solid var(--ui-border); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
-.update-token-table thead th { border-top: 0; color: var(--ui-text-muted); font-weight: 700; }
-.update-token-table code { overflow-wrap: anywhere; word-break: break-all; }
-.update-token-guide-actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.update-token-paste,.update-token-remove { display: grid; gap: var(--space-2); min-width: 0; }
+.update-token-paste label { font-weight: 700; }
+.update-token-paste-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.update-token-paste-row input { flex: 1 1 16rem; min-width: 0; }
+.update-token-note { overflow-wrap: anywhere; }
 .settings-callout { padding: var(--space-5); }
 .settings-callout > div { display: grid; gap: var(--space-1); }
 .settings-callout h2,.settings-callout p { margin: 0; }
@@ -2055,6 +2051,10 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .module-row[data-version-status="current"] .plugin-version-status { color: var(--ui-success); }
 .plugin-release-lookup { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .plugin-release-lookup .field-help { flex: 1 1 16rem; margin: 0; overflow-wrap: anywhere; }
+/* Add module > Details: follow the module's releases (the default) or hold it at the commit. */
+.plugin-follow-choice { display: grid; gap: var(--space-2); min-width: 0; margin: 0; padding: 0; border: 0; }
+.plugin-follow-choice legend { padding: 0; margin-bottom: var(--space-1); color: var(--ui-text-muted); font-size: var(--text-caption); font-weight: 700; }
+.plugin-follow-choice .field-help { margin: 0; }
 /* The update card stays mounted while hidden, so a committed change can start it; a change installing in this tab reads as progress, not as pending. */
 .plugin-pending[hidden] { display: none; }
 .plugin-pending[data-state="updating"] { border-style: solid; border-color: var(--ui-border); background: var(--ui-surface); }

@@ -1,0 +1,333 @@
+/**
+ * Where the Worker's GitHub token comes from. An Admin pastes one token into Settings > Updates; it is verified against
+ * GitHub, encrypted with INTEGRATION_KEY and stored in installation_github_credentials (migration 0118), a table that
+ * backups and restores leave out. That one token starts dashboard updates and commits the module selection.
+ *
+ * Order of use, decided once per request by withGitHubCredentials (see there for when the decision is remembered):
+ *   1. The pasted token (purpose 'github'), for both purposes. One exception: a pasted token that GitHub refused the
+ *      repository's contents when it was saved (an Actions-only token) starts updates only, and module changes keep
+ *      using the earlier selection secret while the installation has one.
+ *   2. Otherwise the earlier pair of Worker secrets, WEB_UPDATE_TOKEN and MODULE_SELECTION_TOKEN, each for its own
+ *      purpose. Each is copied into D1 on first use, so the installation keeps working after a later controller deletes
+ *      the Worker secrets. While a Worker secret is still set it stays authoritative and the copy follows it, so the
+ *      "Refresh web update credential" workflow keeps working for installations that have not pasted a token.
+ *   3. Otherwise the copy of an earlier secret that is no longer set.
+ * A row without ciphertext is a marker. Remove takes away what the pasted token provided and marks the earlier dispatch
+ * secret as removed, so updates stay off until a token is pasted. An earlier selection secret that was still serving
+ * module changes beside an Actions-only token keeps serving them; removing again marks it removed too. A marked secret
+ * is never used or copied again, even though the Worker secret may still be set (only deleting it in Cloudflare removes
+ * the value itself). Deleting the installation leaves both markers and nothing else.
+ *
+ * A pasted token saved without access to the repository's contents is asked again when it matters (Check again on the
+ * Setup card, and before a module change would fail for want of a usable earlier selection secret): once GitHub lets it
+ * read contents and the transition guard below allows it, that is recorded and it serves module changes too.
+ *
+ * Transition guard: while the repository still has upgrade-web.yml, that workflow runs the repository's own scripts in a
+ * job that later receives the Cloudflare credential. One token that can both change contents and start workflows could
+ * rewrite those scripts and run them, so such a token is refused at save, and again before each commit made with a
+ * pasted token (the owner can add Contents on GitHub later without pasting again). Required reviewers on the production
+ * environment are the complete gate; this guard only removes the easy path.
+ *
+ * The rest of the Worker keeps reading env.WEB_UPDATE_TOKEN and env.MODULE_SELECTION_TOKEN; withGitHubCredentials returns
+ * a copy of env with those four values set from this decision. The value is never returned, logged or audited.
+ */
+import { databaseIdentity, type D1Database } from "./d1-usage.ts";
+import { decryptIntegration, encryptIntegration, integrationKeyUsable } from "./integration-crypto.ts";
+import { expirationHeader, observeContentsAccess, observeCredentialResponse, parseGitHubExpiration } from "./github-credential.ts";
+
+type Result<T = unknown> = { results?: T[] };
+interface Statement { bind(...values: unknown[]): Statement; all<T = unknown>(): Promise<Result<T>>; run(): Promise<unknown>; }
+interface Database { prepare(sql: string): Statement; batch?(statements: Statement[]): Promise<unknown[]>; }
+export interface CredentialEnv {
+  DB?: Database; INTEGRATION_KEY?: string; UPDATE_REPOSITORY?: string;
+  WEB_UPDATE_TOKEN?: string; WEB_UPDATE_TOKEN_EXPIRES_AT?: string;
+  MODULE_SELECTION_TOKEN?: string; MODULE_SELECTION_TOKEN_EXPIRES_AT?: string;
+  /** Set by withGitHubCredentials: where the token in use came from. Absent on an env that was not resolved. */
+  githubCredential?: CredentialOrigin;
+}
+/**
+ * source says where the token that starts updates comes from, or failing that the one for module changes.
+ * stored: the pasted token. legacy: the earlier Worker secrets or their copies. none: nothing usable.
+ * removed: an Admin removed the token. unreadable: a pasted token exists but INTEGRATION_KEY cannot decrypt it.
+ */
+export type CredentialOrigin = {
+  source: "stored" | "legacy" | "none"; verifiedAt: string | null; removed: boolean; unreadable: boolean;
+  /** Which token commits module changes: the pasted one, an earlier selection secret, or none. */
+  selection: "stored" | "legacy" | "none";
+  /** GitHub refused the pasted token the repository's contents when it was saved. */
+  savedWithoutContents: boolean;
+};
+export class CredentialSaveError extends Error {
+  readonly status: number; readonly code: string;
+  constructor(status: number, code: string, message: string) { super(message); this.status = status; this.code = code; }
+}
+type Row = { purpose: string; ciphertext: string | null; iv: string | null; expires_at: string | null; verified_at: string | null };
+type Resolved = Pick<CredentialEnv, "WEB_UPDATE_TOKEN" | "WEB_UPDATE_TOKEN_EXPIRES_AT" | "MODULE_SELECTION_TOKEN" | "MODULE_SELECTION_TOKEN_EXPIRES_AT"> & { githubCredential: CredentialOrigin };
+
+/** Another isolate's save or removal reaches this one within this long. */
+export const credentialCacheMs = 60_000;
+const cache = new WeakMap<object, { key: string; until: number; value: Resolved }>();
+/** The Worker wraps D1 anew for each request; the decision belongs to the database underneath. */
+const identity = (database: object): object => databaseIdentity(database as D1Database);
+/** Forget the decision for this database, so the next request reads D1 again. */
+export function invalidateGitHubCredentials(database?: object): void { if (database) cache.delete(identity(database)); }
+
+const legacy = [
+  { purpose: "dispatch", token: "WEB_UPDATE_TOKEN", expiry: "WEB_UPDATE_TOKEN_EXPIRES_AT" },
+  { purpose: "selection", token: "MODULE_SELECTION_TOKEN", expiry: "MODULE_SELECTION_TOKEN_EXPIRES_AT" },
+] as const;
+const cacheKey = (env: CredentialEnv) => JSON.stringify([env.INTEGRATION_KEY, ...legacy.flatMap((entry) => [env[entry.token], env[entry.expiry]])]);
+
+/**
+ * The Worker's own copy of an earlier secret. It can happen on any request that resolves the token, including a read, so
+ * it writes nothing while an update has paused writes: the update controller's database must not change underneath it.
+ */
+const copy = "INSERT INTO installation_github_credentials (installation_id, purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) SELECT 'primary', ?, ?, ?, ?, NULL, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1) ON CONFLICT(installation_id, purpose) DO UPDATE SET ciphertext = excluded.ciphertext, iv = excluded.iv, key_version = 1, expires_at = excluded.expires_at, verified_at = NULL, updated_at = excluded.updated_at, updated_by = NULL WHERE installation_github_credentials.ciphertext IS NOT NULL";
+/** A marker row for an earlier secret: removed, never used or copied again. Written only outside update maintenance. */
+export const markRemoved = "INSERT INTO installation_github_credentials (installation_id, purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) SELECT 'primary', ?, NULL, NULL, NULL, NULL, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1) ON CONFLICT(installation_id, purpose) DO UPDATE SET ciphertext = NULL, iv = NULL, expires_at = NULL, verified_at = NULL, updated_at = excluded.updated_at, updated_by = NULL";
+
+type Opened = { token: string; contents?: string };
+async function open(row: Row | undefined, key: string | undefined): Promise<Opened | undefined> {
+  if (!row?.ciphertext || !row.iv || !integrationKeyUsable(key)) return undefined;
+  try { const value = await decryptIntegration(row.ciphertext, row.iv, key); return typeof value.token === "string" && value.token ? { token: value.token, contents: value.contents } : undefined; }
+  catch { return undefined; }
+}
+const readRows = async (database: Database) => new Map(((await database.prepare("SELECT purpose, ciphertext, iv, expires_at, verified_at FROM installation_github_credentials WHERE installation_id = 'primary'").all<Row>()).results ?? []).map((row) => [row.purpose, row]));
+
+/**
+ * An earlier Worker secret for one purpose: the secret while it is set (its copy follows it), otherwise its copy. None
+ * once it is marked removed, whatever the Worker secret still holds.
+ */
+async function earlier(env: CredentialEnv, database: Database, rows: Map<string, Row>, entry: typeof legacy[number]): Promise<{ token: string; expiry: string | undefined } | undefined> {
+  const secret = env[entry.token]; const row = rows.get(entry.purpose);
+  if (row && row.ciphertext === null) return undefined;
+  const copied = (await open(row, env.INTEGRATION_KEY))?.token;
+  if (secret) {
+    const expiry = env[entry.expiry]?.trim() ? env[entry.expiry]!.trim().slice(0, 64) : null;
+    // The one-time copy, repeated only when the Worker secret was replaced. A failure leaves the secret in use.
+    if (integrationKeyUsable(env.INTEGRATION_KEY) && secret.length <= 1024 && (copied !== secret || (row?.expires_at ?? null) !== expiry)) {
+      try {
+        const sealed = await encryptIntegration({ token: secret }, env.INTEGRATION_KEY);
+        await database.prepare(copy).bind(entry.purpose, sealed.ciphertext, sealed.iv, expiry, new Date().toISOString()).run();
+      } catch { /* The Worker secret keeps working; the copy is retried on a later request. */ }
+    }
+    return { token: secret, expiry: env[entry.expiry] };
+  }
+  return copied ? { token: copied, expiry: row?.expires_at ?? undefined } : undefined;
+}
+
+async function resolve(env: CredentialEnv, database: Database): Promise<Resolved> {
+  const rows = await readRows(database);
+  const [dispatchSecret, selectionSecret] = legacy;
+  const resolved: Resolved = { WEB_UPDATE_TOKEN: undefined, WEB_UPDATE_TOKEN_EXPIRES_AT: undefined, MODULE_SELECTION_TOKEN: undefined, MODULE_SELECTION_TOKEN_EXPIRES_AT: undefined, githubCredential: { source: "none", verifiedAt: null, removed: false, unreadable: false, selection: "none", savedWithoutContents: false } };
+  const origin = resolved.githubCredential;
+  const useSelection = async () => {
+    const found = await earlier(env, database, rows, selectionSecret);
+    if (found) { resolved.MODULE_SELECTION_TOKEN = found.token; resolved.MODULE_SELECTION_TOKEN_EXPIRES_AT = found.expiry; origin.selection = "legacy"; }
+    return Boolean(found);
+  };
+  const pasted = rows.get("github");
+  const opened = await open(pasted, env.INTEGRATION_KEY);
+  if (pasted) { origin.verifiedAt = pasted.verified_at; origin.removed = pasted.ciphertext === null; origin.unreadable = !origin.removed && !opened; }
+  // A pasted token that cannot be decrypted is not replaced by the earlier secrets: an Admin chose it.
+  if (origin.unreadable) return resolved;
+  if (opened) {
+    const expiry = pasted!.expires_at ?? undefined;
+    resolved.WEB_UPDATE_TOKEN = opened.token; resolved.WEB_UPDATE_TOKEN_EXPIRES_AT = expiry; origin.source = "stored"; origin.savedWithoutContents = opened.contents === "refused";
+    // An Actions-only token leaves module changes with the earlier selection secret while there is one.
+    if (opened.contents !== "refused" || !await useSelection()) { resolved.MODULE_SELECTION_TOKEN = opened.token; resolved.MODULE_SELECTION_TOKEN_EXPIRES_AT = expiry; origin.selection = "stored"; }
+    return resolved;
+  }
+  // No pasted token, or a removed one: each earlier secret serves its purpose unless it is marked removed.
+  const dispatch = await earlier(env, database, rows, dispatchSecret);
+  if (dispatch) { resolved.WEB_UPDATE_TOKEN = dispatch.token; resolved.WEB_UPDATE_TOKEN_EXPIRES_AT = dispatch.expiry; }
+  await useSelection();
+  if (resolved.WEB_UPDATE_TOKEN || resolved.MODULE_SELECTION_TOKEN) origin.source = "legacy";
+  return resolved;
+}
+
+/**
+ * env with the GitHub token this installation uses, at the cost of at most one D1 read per request.
+ *
+ * The decision is remembered per isolate for a minute, and a save or removal forgets it in the isolate that handled it.
+ * Another isolate cannot be told, so the routes where an Admin sets up, checks or uses the token (Settings > Updates and
+ * Settings > Modules) pass `fresh` and always read D1: a token saved a moment ago works at once, and a removed one stops
+ * at once. Routes that send the token only to raise GitHub's rate limit on public reads (release discovery on every
+ * Admin page, kiosk release lookups) use the remembered decision and read nothing while it is fresh.
+ *
+ * If D1 cannot answer (no database, or a Worker running before migration 0118), the earlier Worker secrets are used as
+ * they were.
+ */
+export async function withGitHubCredentials<E extends CredentialEnv>(env: E, { fresh = false }: { fresh?: boolean } = {}): Promise<E> {
+  if (env.githubCredential) return env;
+  const database = env.DB;
+  const untouched = (): E => ({ ...env, githubCredential: { source: env.WEB_UPDATE_TOKEN || env.MODULE_SELECTION_TOKEN ? "legacy" : "none", verifiedAt: null, removed: false, unreadable: false, selection: env.MODULE_SELECTION_TOKEN ? "legacy" : "none", savedWithoutContents: false } });
+  if (!database) return untouched();
+  const key = cacheKey(env); const cached = cache.get(identity(database));
+  if (!fresh && cached && cached.key === key && Date.now() < cached.until) return { ...env, ...cached.value };
+  let value: Resolved;
+  try { value = await resolve(env, database); } catch { return untouched(); }
+  cache.set(identity(database), { key, until: Date.now() + credentialCacheMs, value });
+  return { ...env, ...value };
+}
+
+/** env as the Worker received it, so the token is decided again from D1. */
+function unresolved(env: CredentialEnv): CredentialEnv { const bare: CredentialEnv = { ...env }; delete bare.githubCredential; return bare; }
+/** GitHub tokens are letters, digits and underscores. Anything else is refused before it can reach a request header. */
+export const tokenPattern = /^[A-Za-z0-9_]{20,255}$/;
+function fail(status: number, code: string, message: string): never { throw new CredentialSaveError(status, code, message); }
+function repository(env: CredentialEnv): string {
+  if (!env.UPDATE_REPOSITORY || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(env.UPDATE_REPOSITORY) || env.UPDATE_REPOSITORY.toLowerCase() === "isriah/lancerlogin") fail(503, "not_configured", "This installation does not know its private deployment repository.");
+  return env.UPDATE_REPOSITORY!;
+}
+const rateLimited = (response: Response) => response.status === 429 || response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after"));
+async function ask(token: string, path: string): Promise<Response> {
+  const headers = new Headers({ accept: "application/vnd.github+json", "user-agent": "LancerLogin", "x-github-api-version": "2026-03-10", authorization: `Bearer ${token}` });
+  let response: Response;
+  // Fixed host, no redirects: the pasted token is never sent anywhere else.
+  try { response = await fetch(`https://api.github.com${path}`, { headers, redirect: "manual", signal: AbortSignal.timeout(4_000) }); }
+  catch { return fail(503, "provider_unavailable", "GitHub is unavailable. The token was not saved; try again."); }
+  if (response.status >= 300 && response.status < 400) fail(503, "provider_unavailable", "GitHub returned an unexpected redirect. The token was not saved.");
+  if (response.status === 401) fail(400, "token_rejected", "GitHub rejected this token. It was mistyped, revoked or has expired. Nothing was saved.");
+  if (rateLimited(response)) fail(429, "cooldown", "GitHub requires a cooldown. The token was not saved; try again later.");
+  if (response.status >= 500) fail(503, "provider_unavailable", "GitHub is unavailable. The token was not saved; try again.");
+  return response;
+}
+const workflowFiles = ["lancerlogin.yml", "upgrade-web.yml"] as const;
+const earlierWorkflow = "upgrade-web.yml";
+export const contentsWithEarlierWorkflowCode = "token_contents_with_earlier_workflow";
+/** Why one token with Contents is refused while upgrade-web.yml is still in the repository, and the two ways out. */
+export const contentsWithEarlierWorkflowMessage = (repo: string) => `${repo} still has the earlier update workflow, upgrade-web.yml, which runs the repository's own scripts in a job that receives the Cloudflare credential. A token that can both start workflows and reach the repository's contents could change those scripts, so it is not accepted while that file exists. Either replace the earlier workflows with the LancerLogin launcher (use Update repository files under Diagnostics and merge its pull request, or delete upgrade-web.yml once lancerlogin.yml is in place), or use a token with Actions only; module changes then keep using the earlier module token. A token with Contents: Read-only cannot be told apart from one that can write, so it is refused too. Required reviewers on the production environment are the complete protection either way.`;
+/** Whether GitHub's answer for a workflow says its file is in the repository. Deleted files stay listed as "deleted". */
+function workflowPresent(response: Response, info: { state?: unknown } | undefined): boolean {
+  return response.ok && typeof info?.state === "string" && info.state !== "deleted";
+}
+const paused = "SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1";
+/**
+ * Saves or removes in one batch that changes nothing once an update has paused writes. The router checks maintenance
+ * before the handler runs, but a save then spends seconds on GitHub, and a write after the update controller's
+ * checkpoint would land in a database it is about to migrate or roll back.
+ */
+async function writeUnlessPaused(database: Database, purposeRow: unknown[], then: Statement[]): Promise<void> {
+  const statements = [
+    database.prepare(`INSERT INTO installation_github_credentials (installation_id, purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) SELECT 'primary', 'github', ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (${paused}) ON CONFLICT(installation_id, purpose) DO UPDATE SET ciphertext = excluded.ciphertext, iv = excluded.iv, key_version = 1, expires_at = excluded.expires_at, verified_at = excluded.verified_at, updated_at = excluded.updated_at, updated_by = excluded.updated_by RETURNING purpose`).bind(...purposeRow),
+    ...then,
+  ];
+  const first = database.batch ? (await database.batch(statements))[0] as Result | undefined : await (async () => { const result = await statements[0]!.all(); for (const statement of statements.slice(1)) await statement.run(); return result; })();
+  invalidateGitHubCredentials(database);
+  if (!first?.results?.length) fail(503, "update_maintenance", "An installation update has paused writes, so the token was not changed. Try again when the update has finished.");
+}
+/** Deletes the Worker's copies of earlier secrets that a pasted token now replaces. Markers stay. */
+const dropCopies = (database: Database, keepSelection: boolean) => database.prepare(`DELETE FROM installation_github_credentials WHERE installation_id = 'primary' AND purpose NOT IN ('github'${keepSelection ? ", 'selection'" : ""}) AND ciphertext IS NOT NULL AND NOT EXISTS (${paused})`);
+
+export type SavedCredential = { expiresAt: string | null; verifiedAt: string; workflow: typeof workflowFiles[number]; contents: "readable" | "refused" | "unknown"; moduleChanges: "stored" | "legacy" | "none" };
+/**
+ * Verifies a pasted token and stores it. Reads only: the repository is the configured one and private, and the launcher
+ * or the earlier update workflow is active in it. A read cannot prove a write permission, so Actions and Contents write
+ * show at the first dispatch or commit. At most four GitHub requests and one D1 batch.
+ */
+export async function saveGitHubCredential(env: CredentialEnv, input: unknown, actorId: string): Promise<SavedCredential> {
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some((key) => key !== "token")) fail(400, "invalid_request", "Send only the token.");
+  const raw = (input as { token?: unknown }).token;
+  const token = typeof raw === "string" ? raw.trim() : "";
+  if (!tokenPattern.test(token)) fail(400, "token_invalid", "That does not look like a GitHub token. Paste the whole token, which starts with github_pat_.");
+  const repo = repository(env); const database = env.DB ?? fail(503, "not_configured", "D1 is not linked.");
+  if (!integrationKeyUsable(env.INTEGRATION_KEY)) fail(503, "integration_key_required", "Integration encryption is not configured, so the token cannot be stored.");
+  const metadata = await ask(token, `/repos/${repo}`);
+  if (metadata.status === 404 || metadata.status === 403) fail(400, "token_no_access", `This token cannot read ${repo}. Give it access to only that repository. Nothing was saved.`);
+  const details = metadata.ok ? await metadata.json().catch(() => undefined) as { private?: unknown; full_name?: unknown } | undefined : undefined;
+  if (!details) fail(503, "provider_unavailable", "GitHub did not answer the repository check. The token was not saved; try again.");
+  if (details!.private !== true) fail(409, "token_repository_public", `${repo} is not private. Dashboard updates run only from a private deployment repository. Nothing was saved.`);
+  const header = metadata.headers.get(expirationHeader);
+  const expiry = header === null ? null : parseGitHubExpiration(header) ?? fail(503, "token_expiration_unreadable", "GitHub reported the token's expiry in an unexpected format. The token was not saved; try again later.");
+  if (expiry !== null && expiry <= Date.now()) fail(400, "token_rejected", "This token has expired. Nothing was saved.");
+  // Both workflows are always read: the launcher being active does not say the earlier workflow is gone.
+  let workflow: typeof workflowFiles[number] | undefined; let earlierPresent = false;
+  for (const file of workflowFiles) {
+    const response = await ask(token, `/repos/${repo}/actions/workflows/${file}`);
+    if (response.status === 403) fail(400, "token_actions_permission", "This token cannot read the repository's workflows. Set Actions to Read and write on the token. Nothing was saved.");
+    if (response.status === 404) continue;
+    const info = response.ok ? await response.json().catch(() => undefined) as { state?: unknown; path?: unknown } | undefined : undefined;
+    if (!info || typeof info.state !== "string") fail(503, "provider_unavailable", "GitHub did not answer the workflow check. The token was not saved; try again.");
+    if (file === earlierWorkflow) earlierPresent = workflowPresent(response, info);
+    if (!workflow && info!.state === "active" && info!.path === `.github/workflows/${file}`) workflow = file;
+  }
+  if (!workflow) fail(409, "token_workflow_missing", `Neither the LancerLogin workflow nor upgrade-web.yml is active in ${repo}, or this token has no Actions permission. Nothing was saved.`);
+  // One contents read. With the earlier workflow present it reads that file, which exists, so only GitHub's refusal
+  // (403) shows a token without Contents, and anything else refuses the save. Otherwise module changes are optional:
+  // a refusal is recorded, and a missing lancerlogin.modules.json (404) says nothing.
+  const probe = await ask(token, `/repos/${repo}/contents/${earlierPresent ? `.github/workflows/${earlierWorkflow}` : "lancerlogin.modules.json"}?ref=main`);
+  const contents: SavedCredential["contents"] = probe.status === 403 ? "refused" : probe.ok ? "readable" : "unknown";
+  if (earlierPresent && contents !== "refused") fail(409, contentsWithEarlierWorkflowCode, `${contentsWithEarlierWorkflowMessage(repo)} Nothing was saved.`);
+  const sealed = await encryptIntegration(contents === "refused" ? { token, contents } : { token }, env.INTEGRATION_KEY!);
+  const now = new Date().toISOString(); const expiresAt = expiry === null ? null : new Date(expiry).toISOString();
+  // An Actions-only token leaves the earlier selection secret's copy in place: module changes keep using it.
+  await writeUnlessPaused(database, [sealed.ciphertext, sealed.iv, expiresAt, now, now, actorId], [dropCopies(database, contents === "refused")]);
+  // What GitHub just said about this token, for both of its uses.
+  for (const kind of ["dispatch", "selection"] as const) observeCredentialResponse(kind, token, metadata);
+  observeContentsAccess(token, contents === "refused" ? false : contents === "readable" ? true : undefined);
+  const after = await withGitHubCredentials(unresolved(env), { fresh: true });
+  return { expiresAt, verifiedAt: now, workflow: workflow!, contents, moduleChanges: after.githubCredential?.selection ?? "none" };
+}
+
+/**
+ * Before a pasted token commits to the repository: the same transition guard as at save, because Contents can be added
+ * to a saved token on GitHub without pasting it again. One read; only a missing upgrade-web.yml lets the commit through.
+ */
+export async function requireNoEarlierWorkflow(env: CredentialEnv, token: string): Promise<void> {
+  const repo = repository(env);
+  const response = await ask(token, `/repos/${repo}/actions/workflows/${earlierWorkflow}`);
+  if (response.status === 404) return;
+  const info = response.ok ? await response.json().catch(() => undefined) as { state?: unknown } | undefined : undefined;
+  if (response.ok && info && !workflowPresent(response, info)) return;
+  if (response.ok && typeof info?.state === "string") fail(409, contentsWithEarlierWorkflowCode, `${contentsWithEarlierWorkflowMessage(repo)} No change was made.`);
+  fail(503, "provider_unavailable", "GitHub did not answer the workflow check. No change was made; try again.");
+}
+
+/**
+ * Removes what the pasted token provided and records that an Admin did. The earlier dispatch secret is marked removed,
+ * so it is not used in the token's place. An earlier selection secret that was still serving module changes beside an
+ * Actions-only token keeps serving them; removing again, with no pasted token left, marks it removed too.
+ */
+export async function removeGitHubCredential(env: CredentialEnv, actorId: string): Promise<{ moduleChanges: "kept" | "removed" }> {
+  const database = env.DB ?? fail(503, "not_configured", "D1 is not linked.");
+  // Resolving first brings the selection secret's copy up to date, so the row that is kept is the one in use.
+  const current = await withGitHubCredentials(unresolved(env), { fresh: true });
+  const keepSelection = current.githubCredential?.source === "stored" && current.githubCredential.selection === "legacy" && Boolean((await readRows(database)).get("selection")?.ciphertext);
+  const now = new Date().toISOString();
+  await writeUnlessPaused(database, [null, null, null, null, now, actorId], [database.prepare(markRemoved).bind("dispatch", now), ...(keepSelection ? [] : [database.prepare(markRemoved).bind("selection", now)])]);
+  return { moduleChanges: keepSelection ? "kept" : "removed" };
+}
+
+/** One contents re-probe per isolate a minute for a saved token, unless an Admin asked (Check again). */
+let lastContentsProbe: { ciphertext: string; at: number } | undefined;
+/**
+ * A pasted token that was saved without access to the repository's contents: asks GitHub again, because the owner can
+ * add Contents to it without pasting. When GitHub no longer refuses and the transition guard allows it (no
+ * upgrade-web.yml in the repository), records that, so the token serves module changes too. At most two GitHub reads.
+ * Returns whether the state changed; never throws.
+ */
+export async function refreshContentsAccess(env: CredentialEnv, { force = false }: { force?: boolean } = {}): Promise<boolean> {
+  try {
+    const database = env.DB; if (!database || !integrationKeyUsable(env.INTEGRATION_KEY)) return false;
+    const pasted = (await readRows(database)).get("github");
+    const opened = await open(pasted, env.INTEGRATION_KEY);
+    if (!pasted?.ciphertext || !opened || opened.contents !== "refused") return false;
+    if (!force && lastContentsProbe?.ciphertext === pasted.ciphertext && Date.now() - lastContentsProbe.at < 60_000) return false;
+    lastContentsProbe = { ciphertext: pasted.ciphertext, at: Date.now() };
+    const repo = repository(env);
+    // Only GitHub's refusal (403) shows a token without Contents; a missing file (404) is an answer from a token with it.
+    const probe = await ask(opened.token, `/repos/${repo}/contents/lancerlogin.modules.json?ref=main`);
+    if (probe.status !== 200 && probe.status !== 404) return false;
+    await requireNoEarlierWorkflow(env, opened.token);
+    const sealed = await encryptIntegration({ token: opened.token }, env.INTEGRATION_KEY);
+    // updated_at stays, so this is not audited as an Admin's save; the old ciphertext must still be the one read.
+    const changed = await database.prepare(`UPDATE installation_github_credentials SET ciphertext = ?, iv = ? WHERE installation_id = 'primary' AND purpose = 'github' AND ciphertext = ? AND NOT EXISTS (${paused}) RETURNING purpose`).bind(sealed.ciphertext, sealed.iv, pasted.ciphertext).all();
+    invalidateGitHubCredentials(database);
+    if (!changed.results?.length) return false;
+    observeContentsAccess(opened.token, true);
+    return true;
+  } catch { return false; }
+}
+/** Test hook: forget when the contents re-probe last ran. */
+export function resetContentsProbe(): void { lastContentsProbe = undefined; }

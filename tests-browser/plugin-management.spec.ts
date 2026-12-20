@@ -34,10 +34,14 @@ const review = { action: "add", id: "carpool", label: "Carpool", trustRequired: 
   metadata: { state: "compatible", version: "1.0.0", contract: 1, core: ">=2.0.0-beta.11 <3.0.0", tablePrefix: "carpool_", migrations: ["0001_carpool.sql"] },
   declaredNote: "Routes, jobs and Discord commands are declared in the module's code. LancerLogin does not run module code to show them here.",
   trustStatement: "A module from a git repository runs inside this installation's Worker and dashboard with the same access as LancerLogin.", allowlist: "none" };
-type ChangeBody = { action: string; id?: string; source?: string; commit?: string };
+type ChangeBody = { action: string; id?: string; source?: string; commit?: string; follow?: "stable" | "hold" };
+const followStatement = "A module that follows its releases installs each later stable release from this source without a review of that commit.";
 /** The Worker's review of exactly what was posted: an addition or a new source asks for trust, a same-source update does not. */
 const reviewFor = (body: ChangeBody, overrides: Record<string, unknown> = {}) => ({ ...review, action: body.action, id: body.id ?? "carpool", source: body.source ?? source, commit: body.commit ?? null,
-  previousCommit: body.action === "add" ? null : commit, trustRequired: body.action === "add", ...overrides });
+  // As the Worker decides it: an addition asks for trust, and so does a held module that is to follow its releases.
+  previousCommit: body.action === "add" ? null : commit, trustRequired: body.action === "add" || body.follow === "stable",
+  // Whether the entry would follow its releases, and that this source's releases can be followed.
+  ...(body.action === "remove" ? {} : { following: body.follow === "stable", follow: { available: true }, followStatement }), ...overrides });
 
 async function setup(page: Page, initial = pluginState(), snapshot = attendanceSnapshot({ enabled: true, selectionCompleted: true, setupReady: true })) {
   let state = initial; let update: WebUpdateRequest | null = null; let completed: WebUpdateRequest | null = null; let prepares = 0; let statusFailure = false;
@@ -53,9 +57,14 @@ async function setup(page: Page, initial = pluginState(), snapshot = attendanceS
   });
   await page.route("**/admin/plugins/change", (route) => {
     const body = route.request().postDataJSON() as Required<ChangeBody>; posts.push({ path: "change", body });
-    const modules = [...state.selection!.modules.filter((entry) => entry.id !== body.id), ...(body.action === "remove" ? [] : [{ id: body.id, source: body.source, commit: body.commit, phase: null }])];
+    const previous = state.selection!.modules.find((entry) => entry.id === body.id);
+    // As the Worker does: an update that names no choice keeps what the entry says.
+    const follow = body.follow ? body.follow === "stable" ? "stable" as const : null : previous?.follow ?? null;
+    const modules = [...state.selection!.modules.filter((entry) => entry.id !== body.id), ...(body.action === "remove" ? [] : [{ id: body.id, source: body.source, commit: body.commit, follow, phase: null }])];
     const installed = state.installed.find((item) => item.id === body.id);
-    state = { ...state, selection: { ...state.selection!, sha: "2".repeat(40), modules }, pending: [...state.pending.filter((change) => change.id !== body.id), body.action === "add" ? { kind: "add", id: body.id, source: body.source, commit: body.commit } : body.action === "upgrade" ? { kind: "upgrade", id: body.id, source: body.source, commit: body.commit, installedCommit: installed?.commit ?? commit } : { kind: "remove", id: body.id, installedCommit: installed?.commit ?? commit }] };
+    // Switching between following and held at the commit the build runs changes nothing to deploy.
+    const nothingToDeploy = body.action === "upgrade" && installed?.commit === body.commit;
+    state = { ...state, selection: { ...state.selection!, sha: "2".repeat(40), modules }, pending: nothingToDeploy ? state.pending.filter((change) => change.id !== body.id) : [...state.pending.filter((change) => change.id !== body.id), body.action === "add" ? { kind: "add", id: body.id, source: body.source, commit: body.commit } : body.action === "upgrade" ? { kind: "upgrade", id: body.id, source: body.source, commit: body.commit, installedCommit: installed?.commit ?? commit } : { kind: "remove", id: body.id, installedCommit: installed?.commit ?? commit }] };
     // As the Worker does, a commit expires a prepared update: its backup and confirmation no longer apply.
     if (update?.state === "prepared") update = { ...update, state: "expired" };
     return route.fulfill({ status: 201, json: { committed: { action: body.action, id: body.id, commit: body.commit ?? null } } });
@@ -110,10 +119,11 @@ test("Admin adds a module from its repository URL alone, confirms trust once and
   await expect(officialRow).toContainText(official.source);
   await expect(officialRow).toContainText(`Commit ${official.commit.slice(0, 12)}`);
   await expect(officialRow).toContainText("Included with LancerLogin");
-  await expect(officialRow).toContainText("Pinned by LancerLogin");
+  await expect(officialRow).toContainText("Follows its own releases");
   await expect(officialRow).not.toContainText(/Stable track|Nightly|release track/i);
   await expect(officialRow).not.toHaveAttribute("data-track", /.*/);
-  await expect(officialRow.getByRole("button", { name: /^Update / })).toBeEnabled();
+  // It follows its own releases, so with no newer release there is no Update button.
+  await expect(officialRow.getByRole("button", { name: /^Update / })).toHaveCount(0);
   await expect(officialRow.locator(".module-pending-badge")).toHaveCount(0);
   const details = officialRow.locator(".module-source-details");
   await expect(details).not.toHaveAttribute("open", /.*/);
@@ -139,7 +149,10 @@ test("Admin adds a module from its repository URL alone, confirms trust once and
   // The newest Stable release is looked up and checked by itself; the module ID comes from the repository.
   await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
   expect(posted(mock, "release")).toEqual([{ source }]);
-  expect(posted(mock, "review")).toEqual([{ action: "add", source, commit: stableRelease.commit }]);
+  // Following the module's releases is the default for a module added here.
+  expect(posted(mock, "review")).toEqual([{ action: "add", source, commit: stableRelease.commit, follow: "stable" }]);
+  await expect(dialog).toContainText("Follows its own releases");
+  await expect(dialog).toContainText(followStatement);
   await expect(dialog).toContainText("v1.0.0");
   await expect(dialog.getByRole("link", { name: "Release notes" })).toHaveAttribute("href", stableRelease.url);
   await expect(dialog).toContainText("Compatible with this installation");
@@ -148,13 +161,13 @@ test("Admin adds a module from its repository URL alone, confirms trust once and
   await expect(dialog).toContainText("same access as LancerLogin");
   const add = dialog.getByRole("button", { name: "Add Carpool" });
   await expect(add).toBeDisabled();
-  await dialog.getByRole("checkbox", { name: "I trust this source and reviewed this exact commit." }).check();
+  await dialog.getByRole("checkbox", { name: "I trust this source, and its later releases can be installed without my review of each commit." }).check();
   await expect(add).toBeEnabled();
   await page.screenshot({ path: testInfo.outputPath("plugin-add-panel.png") });
   const download = page.waitForEvent("download");
   await add.click();
   await expect(dialog).toHaveCount(0);
-  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: stableRelease.commit, selectionSha, reviewToken, trustConfirmed: true }]);
+  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: stableRelease.commit, follow: "stable", selectionSha, reviewToken, trustConfirmed: true }]);
   await expect(card.getByRole("status").filter({ hasText: "Added Carpool. Save the backup below, then confirm to install it. Carpool turns on once the update is verified." })).toBeVisible();
   // The commit starts the update card's first step: prepare, then the backup download, with no Apply changes press.
   await download;
@@ -203,7 +216,7 @@ test("a repository that declares more than one module, or an invalid module ID, 
   await dialog.getByLabel("Module ID").fill("carpool");
   await dialog.getByRole("button", { name: "Check this commit" }).click();
   await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
-  expect(posted(mock, "review").at(-1)).toEqual({ action: "add", id: "carpool", source, commit: stableRelease.commit });
+  expect(posted(mock, "review").at(-1)).toEqual({ action: "add", id: "carpool", source, commit: stableRelease.commit, follow: "stable" });
 });
 
 test("a commit the Worker refuses as incompatible shows its reason in the dialog and commits nothing", async ({ page }) => {
@@ -223,7 +236,7 @@ test("a commit the Worker refuses as incompatible shows its reason in the dialog
   await expect(dialog.getByRole("alert")).toHaveText(refusal);
   // The dialog stays on the reviewed change, which is what was posted, and nothing is reported as added or started.
   await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
-  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: stableRelease.commit, selectionSha, reviewToken, trustConfirmed: true }]);
+  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: stableRelease.commit, follow: "stable", selectionSha, reviewToken, trustConfirmed: true }]);
   expect(posted(mock, "prepare")).toEqual([]);
   await expect(card.locator(".plugin-pending")).toBeHidden();
 });
@@ -254,7 +267,7 @@ test("removal is blocked while a module is on, an incompatible update cannot be 
   // Only the Actions-scoped update token is configured: the optional selection token is explained, not reported as broken.
   await expect(card.getByText("Adding, updating and removing modules from the dashboard is not set up yet.")).toHaveAttribute("data-tone", "neutral");
   const optional = card.locator(".module-optional-credential");
-  await expect(optional).toContainText("Reading and changing the module selection from the dashboard needs the optional module management token, LANCERLOGIN_MODULE_SELECTION_TOKEN.");
+  await expect(optional).toContainText("Reading and changing the module selection from the dashboard needs the optional GitHub token with Actions and Contents: Read and write, pasted under Settings > Updates > Setup.");
   await expect(optional).toContainText("Without it, installed modules keep working; edit lancerlogin.modules.json in the private deployment repository instead.");
   await expect(optional).toContainText("\"Module management credential\" in docs/MODULE-PLUGINS.md");
   // The selection cannot be read without the token, so nothing is reported as pending or undeployed, and Apply changes is not offered.
@@ -398,8 +411,8 @@ test("module rows show current and latest versions, accent Update when outdated,
   await expect(outreachDetails.getByText("Latest on Stable: v0.2.0")).toBeHidden();
   await expect(outreachRow).toHaveAttribute("data-version-status", "current");
   await expect(outreachRow.locator(".module-pending-badge")).toHaveCount(0);
-  await expect(outreachRow.getByRole("button", { name: /^Update / })).toHaveText("Update");
-  await expect(outreachRow.getByRole("button", { name: /^Update / })).not.toHaveAccessibleName(/ to v/);
+  // An official module follows its own releases: with nothing newer there is nothing to update.
+  await expect(outreachRow.getByRole("button", { name: /^Update / })).toHaveCount(0);
   const carpoolRow = moduleRow(page, "carpool");
   await expect(carpoolRow.locator(".plugin-version")).toHaveText("v1.0.0 · v1.0.1 available");
   await expect(carpoolRow.locator(".module-source-details")).toContainText(`Commit ${commit.slice(0, 12)}`);
@@ -411,7 +424,6 @@ test("module rows show current and latest versions, accent Update when outdated,
     const same = getComputedStyle(element).backgroundColor === getComputedStyle(probe).backgroundColor; probe.remove(); return same;
   });
   expect(await accent("carpool")).toBe(true);
-  expect(await accent("hour-tracking")).toBe(false);
   // A committed change that is not deployed is the recovery state: Pending changes, with Apply changes.
   const pending = card.locator(".plugin-pending");
   await expect(pending.getByRole("heading", { name: /Pending changes/ })).toContainText("Not deployed");
@@ -521,7 +533,7 @@ test("Settings > Updates explains a used module that moved into its own reposito
   await expect(dialog.getByLabel("Git repository URL")).toHaveValue(source);
   // The known commit is checked by itself; it is the module's own ID, shown under Details.
   await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
-  expect(posted(mock, "review")).toEqual([{ action: "add", id: "carpool", source, commit }]);
+  expect(posted(mock, "review")).toEqual([{ action: "add", id: "carpool", source, commit, follow: "stable" }]);
   await dialog.locator(".plugin-change-details > summary").click();
   await expect(dialog.getByLabel("Module ID")).toHaveValue("carpool");
   await expect(dialog.getByLabel("Commit SHA")).toHaveValue(commit);
@@ -774,7 +786,38 @@ test("an added module is turned on once after the reload that installs it, and a
 
 const outreachUpdate = { ...official, version: "v0.2.0", latest: { tag: "v0.2.1", kind: "stable" as const, commit: "7".repeat(40) }, latestUnavailable: false, updateAvailable: true };
 const carpoolUpdate = { id: "carpool", source, commit, official: false, selected: true, phase: "enabled" as const, version: "v0.9.0", latest: { tag: "v1.0.0", kind: "stable" as const, commit: stableRelease.commit }, latestUnavailable: false, updateAvailable: true };
-const twoUpdates = () => pluginState({ installed: [outreachUpdate, carpoolUpdate], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit, phase: "enabled" }] } });
+// Both are pinned by the installation, so each update is a reviewed commit to the private repository.
+const twoUpdates = () => pluginState({ installed: [{ ...outreachUpdate, selected: true }, carpoolUpdate], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "hour-tracking", source: official.source, commit: official.commit, phase: "enabled" }, { id: "carpool", source, commit, phase: "enabled" }] } });
+
+test("an official module follows its own releases: Update installs a newer one with no commit and no module management credential", async ({ page }, testInfo) => {
+  // No module management credential, so the selection is unread: the official module can still be updated.
+  const mock = await setup(page, pluginState({ credential: { state: "missing", expiresAt: null }, selection: null, installed: [outreachUpdate, { ...carpoolUpdate }] }));
+  await dark(page);
+  await page.goto("/settings/modules");
+  const card = page.locator(".module-card");
+  const row = moduleRow(page, "hour-tracking");
+  await expect(row.locator(".plugin-version")).toHaveText("v0.2.0 · v0.2.1 available");
+  await expect(row.locator(".module-source-details")).toContainText("Follows its own releases");
+  const update = row.getByRole("button", { name: /^Update .+ to v0\.2\.1$/ });
+  await expect(update).toBeEnabled();
+  // A module the installation pins still needs the credential.
+  await expect(moduleRow(page, "carpool").getByRole("button", { name: /^Update / })).toBeDisabled();
+  await page.screenshot({ path: testInfo.outputPath("official-module-update-button.png") });
+  const download = page.waitForEvent("download");
+  await update.click();
+  await download;
+  expect(posted(mock, "prepare")).toEqual([{ mode: "modules" }]);
+  for (const path of ["release", "review", "change"]) expect(posted(mock, path)).toEqual([]);
+  await expect(card.getByRole("status").filter({ hasText: /^Updating .+ to v0\.2\.1\. Save the backup below, then confirm to install it\.$/ })).toBeVisible();
+  const pending = card.locator(".plugin-pending");
+  await expect(pending.getByRole("heading", { name: "Installing module changes" })).toBeVisible();
+  await expect(pending).toContainText(/Back up this installation, then confirm to install .+ to v0\.2\.1\./);
+  const confirmation = card.getByRole("button", { name: "I saved the backup: start update", exact: true });
+  await expect(confirmation).toBeEnabled();
+  await page.screenshot({ path: testInfo.outputPath("official-module-update.png"), fullPage: true });
+  await confirmation.click();
+  expect(posted(mock, "start")).toEqual([{ requestId, backupSaved: true }]);
+});
 
 // These run with and without plugins composed: a module is named by its ID when it is not installed here and by its
 // label, which may be several words ("Outreach Participation"), when it is.
@@ -854,12 +897,12 @@ test("editing the commit under Details withdraws the review, so the panel never 
   expect(posted(mock, "change")).toEqual([]);
   // The typed commit is checked by itself a moment later; trust is asked again for it.
   await expect(dialog.locator(".plugin-review code")).toHaveText(next.slice(0, 12));
-  expect(posted(mock, "review").at(-1)).toEqual({ action: "add", source, commit: next });
+  expect(posted(mock, "review").at(-1)).toEqual({ action: "add", source, commit: next, follow: "stable" });
   await expect(install).toBeDisabled();
   await dialog.getByRole("checkbox", { name: /I trust this source/ }).check();
   await install.click();
   await expect(dialog).toHaveCount(0);
-  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: next, selectionSha, reviewToken, trustConfirmed: true }]);
+  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: next, follow: "stable", selectionSha, reviewToken, trustConfirmed: true }]);
 });
 
 for (const step of ["cancelled at the backup step", "backed up but not confirmed"] as const) test(`a second update after the first was ${step} starts a new backup instead of reusing the request the commit expired`, async ({ page }) => {
@@ -918,4 +961,229 @@ test("when the update cannot start after a commit, the change waits under Pendin
   await card.getByRole("button", { name: "Apply changes", exact: true }).click();
   await download;
   expect(posted(mock, "prepare")).toEqual([{ mode: "modules" }]);
+});
+
+// Optional modules follow their releases: the default for a module added here, a choice for one already installed.
+const followedCarpool = { ...carpoolUpdate, follows: true };
+const followedState = (row: Record<string, unknown> = followedCarpool) => pluginState({ installed: [official, row as PluginState["installed"][number]], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit, follow: "stable", phase: "enabled" }] } });
+
+test("Add module follows releases unless the Admin holds it at the commit, and the choice is part of what is reviewed", async ({ page }, testInfo) => {
+  const mock = await setup(page);
+  await dark(page);
+  await page.goto("/settings/modules");
+  const card = page.locator(".module-card");
+  await card.getByRole("button", { name: "Add module" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add module" });
+  await dialog.getByLabel("Git repository URL").fill(source);
+  await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
+  // The choice sits under Details, clearly labelled, with following chosen.
+  await dialog.getByText("Details", { exact: true }).click();
+  const choice = dialog.getByRole("group", { name: "After this version" });
+  const follow = choice.getByRole("radio", { name: /^Follow releases/ }); const hold = choice.getByRole("radio", { name: /^Hold at this commit/ });
+  await expect(follow).toBeChecked(); await expect(hold).not.toBeChecked();
+  await expect(choice).toContainText("Each update installs the module's newest stable release that this LancerLogin can run.");
+  await expect(choice).toContainText("The module stays at exactly the commit above until you update it yourself.");
+  await expect(dialog.locator(".plugin-review-details")).toContainText("Follows its own releases");
+  await choice.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("add-module-follow-choice.png") });
+  // Holding withdraws the review at once and reviews the held entry: the trust tick then covers the exact commit.
+  await dialog.getByRole("checkbox", { name: /its later releases can be installed without my review/ }).check();
+  await hold.check();
+  await expect(dialog.getByRole("button", { name: /^Add / })).toBeDisabled();
+  await expect(dialog.locator(".plugin-review-details")).toContainText("Held at this commit");
+  expect(posted(mock, "review").at(-1)).toEqual({ action: "add", source, commit: stableRelease.commit, follow: "hold" });
+  await expect(dialog).not.toContainText(followStatement);
+  const trust = dialog.getByRole("checkbox", { name: "I trust this source and reviewed this exact commit." });
+  await expect(trust).not.toBeChecked();
+  await trust.check();
+  await dialog.getByRole("button", { name: "Add Carpool" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: stableRelease.commit, follow: "hold", selectionSha, reviewToken, trustConfirmed: true }]);
+});
+
+test("a module whose releases cannot be read is held at its commit, and the dialog says why", async ({ page }) => {
+  const mock = await setup(page);
+  const reason = "This module's releases could not be read: its repository is private, or GitHub did not answer. It cannot follow releases LancerLogin cannot read, so it is held at the exact commit instead.";
+  await page.route("**/admin/plugins/review", (route) => { const body = route.request().postDataJSON() as ChangeBody; mock.posts.push({ path: "review", body }); return route.fulfill({ json: reviewFor(body, { follow: { available: false, reason } }) }); });
+  await page.goto("/settings/modules");
+  await page.locator(".module-card").getByRole("button", { name: "Add module" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add module" });
+  await dialog.getByLabel("Git repository URL").fill(source);
+  await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
+  // The addition was reviewed again as held, without the Admin doing anything.
+  expect(posted(mock, "review")).toEqual([{ action: "add", source, commit: stableRelease.commit, follow: "stable" }, { action: "add", source, commit: stableRelease.commit, follow: "hold" }]);
+  await expect(dialog.locator(".plugin-review-details")).toContainText("Held at this commit");
+  await dialog.getByText("Details", { exact: true }).click();
+  const choice = dialog.getByRole("group", { name: "After this version" });
+  await expect(choice.getByRole("radio", { name: /^Hold at this commit/ })).toBeChecked();
+  await expect(choice.getByRole("radio", { name: /^Follow releases/ })).toBeDisabled();
+  await expect(choice.getByRole("status")).toHaveText(reason);
+  await dialog.getByRole("checkbox", { name: "I trust this source and reviewed this exact commit." }).check();
+  await dialog.getByRole("button", { name: "Add Carpool" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(posted(mock, "change")).toEqual([{ action: "add", id: "carpool", source, commit: stableRelease.commit, follow: "hold", selectionSha, reviewToken, trustConfirmed: true }]);
+});
+
+test("a followed module's row behaves like an official one: Update installs its newer release with no commit, and nothing shows when it is current", async ({ page }, testInfo) => {
+  const mock = await setup(page, followedState());
+  await dark(page);
+  await page.goto("/settings/modules");
+  const card = page.locator(".module-card");
+  const row = moduleRow(page, "carpool");
+  await expect(row.locator(".plugin-version")).toHaveText("v0.9.0 · v1.0.0 available");
+  await row.locator(".module-source-details").getByText("Details", { exact: true }).click();
+  await expect(row.locator(".module-source-details")).toContainText("Follows its own releases");
+  await expect(row.locator(".module-source-details")).not.toContainText("Pinned by this installation");
+  const update = row.getByRole("button", { name: /^Update .+ to v1\.0\.0$/ });
+  await expect(update).toBeEnabled();
+  await expect(row.getByRole("button", { name: /^Hold .+ at v0\.9\.0$/ })).toHaveText("Hold at this version");
+  await expect(row.getByRole("button", { name: /^Follow releases of/ })).toHaveCount(0);
+  await expect(row.getByRole("button", { name: /^Remove / })).toBeVisible();
+  await row.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("followed-module-row.png") });
+  const download = page.waitForEvent("download");
+  await update.click();
+  await download;
+  // No release lookup, review or commit: the update itself installs the newest release.
+  expect(posted(mock, "prepare")).toEqual([{ mode: "modules" }]);
+  for (const path of ["release", "review", "change"]) expect(posted(mock, path)).toEqual([]);
+  await expect(card.locator(".plugin-pending")).toContainText(/Back up this installation, then confirm to install .+ to v1\.0\.0\./);
+  // The update card names the release the request recorded, before the Admin confirms.
+  mock.update = { ...mock.update!, moduleReleases: [{ id: "carpool", tag: "v1.0.0", label: "Carpool" }] };
+  await card.getByRole("button", { name: "Refresh update status" }).click();
+  await expect(card.locator(".web-update-module-releases")).toHaveText("Modules that follow their releases, after this update: Carpool v1.0.0.");
+  await card.getByRole("button", { name: "I saved the backup: start update", exact: true }).click();
+  expect(posted(mock, "start")).toEqual([{ requestId, backupSaved: true }]);
+});
+
+test("a followed module that is current has nothing to update, and works without the module management credential", async ({ page }) => {
+  // Current: no Update button at all.
+  await setup(page, followedState({ ...followedCarpool, version: "v1.0.0", updateAvailable: false }));
+  await page.goto("/settings/modules");
+  const row = moduleRow(page, "carpool");
+  await expect(row.locator(".plugin-version")).toHaveText("v1.0.0 · Up to date");
+  await expect(row.getByRole("button", { name: /^Update / })).toHaveCount(0);
+  await expect(row.getByRole("button", { name: /^Hold / })).toBeEnabled();
+});
+
+test("without the module management credential a followed module can still be updated, from what the installed build follows", async ({ page }) => {
+  const mock = await setup(page, pluginState({ credential: { state: "missing", expiresAt: null }, selection: null, installed: [official, followedCarpool, { ...carpoolUpdate, id: "held-module" }] }));
+  await page.goto("/settings/modules");
+  const row = moduleRow(page, "carpool");
+  const update = row.getByRole("button", { name: /^Update .+ to v1\.0\.0$/ });
+  await expect(update).toBeEnabled();
+  // A held module still needs the credential, and changing the choice does too.
+  await expect(moduleRow(page, "held-module").getByRole("button", { name: /^Update / })).toBeDisabled();
+  const download = page.waitForEvent("download");
+  await update.click();
+  await download;
+  expect(posted(mock, "prepare")).toEqual([{ mode: "modules" }]);
+  expect(posted(mock, "change")).toEqual([]);
+});
+
+test("a held module can follow its releases and a followed one can be held at its version, each by one commit with nothing to install", async ({ page }) => {
+  // Held: today's row, plus Follow releases.
+  const held = pluginState({ installed: [official, carpoolUpdate], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit, phase: "enabled" }] } });
+  const mock = await setup(page, held);
+  await page.goto("/settings/modules");
+  const card = page.locator(".module-card");
+  const row = moduleRow(page, "carpool");
+  await row.locator(".module-source-details").getByText("Details", { exact: true }).click();
+  await expect(row.locator(".module-source-details")).toContainText("Pinned by this installation");
+  await expect(row.locator(".module-source-details")).not.toContainText("Follows its own releases");
+  await expect(row.getByRole("button", { name: /^Update .+ to v1\.0\.0$/ })).toBeVisible();
+  await expect(row.getByRole("button", { name: /^Remove / })).toBeVisible();
+  await row.getByRole("button", { name: /^Follow releases of/ }).click();
+  let dialog = page.getByRole("dialog", { name: /^Follow releases of/ });
+  await expect(dialog).toContainText("there is nothing to install");
+  await expect(dialog).toContainText("It starts from v0.9.0 and never goes below it.");
+  // Following widens trust from one commit to every later release, so it asks for the same acknowledgement, with the
+  // same statement, as adding a followed module. No Details, one button.
+  await expect(dialog.getByText("Details", { exact: true })).toHaveCount(0);
+  expect(posted(mock, "review")).toEqual([{ action: "upgrade", id: "carpool", source, commit, follow: "stable" }]);
+  await expect(dialog).toContainText(followStatement);
+  const followButton = dialog.getByRole("button", { name: "Follow releases", exact: true });
+  await expect(followButton).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: "I trust this source, and its later releases can be installed without my review of each commit." }).check();
+  await followButton.click();
+  await expect(dialog).toHaveCount(0);
+  expect(posted(mock, "change")).toEqual([{ action: "upgrade", id: "carpool", source, commit, follow: "stable", selectionSha, reviewToken, trustConfirmed: true }]);
+  await expect(card.getByRole("status").filter({ hasText: /now follows its own releases\. Each update installs its newest release that this LancerLogin can run\.$/ })).toBeVisible();
+  // Nothing was installed or started: no update was prepared and nothing is pending.
+  expect(posted(mock, "prepare")).toEqual([]);
+  await expect(card.locator(".plugin-pending")).toBeHidden();
+  // The row now follows: Update installs without a commit, and it can be held again.
+  await expect(row.locator(".module-source-details")).toContainText("Follows its own releases");
+  await expect(row.getByRole("button", { name: /^Follow releases of/ })).toHaveCount(0);
+  await row.getByRole("button", { name: /^Hold .+ at v0\.9\.0$/ }).click();
+  dialog = page.getByRole("dialog", { name: /^Hold .+ at v0\.9\.0$/ });
+  await expect(dialog).toContainText("Held at v0.9.0, the version installed now.");
+  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Hold at v0.9.0", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(posted(mock, "change").at(-1)).toEqual({ action: "upgrade", id: "carpool", source, commit, follow: "hold", selectionSha, reviewToken });
+  await expect(card.getByRole("status").filter({ hasText: /is held at v0\.9\.0\. It stays there until you update it or follow its releases again\.$/ })).toBeVisible();
+  await expect(row.getByRole("button", { name: /^Follow releases of/ })).toBeVisible();
+  expect(posted(mock, "prepare")).toEqual([]);
+});
+
+test("a held module whose releases cannot be read cannot be switched to following", async ({ page }) => {
+  const held = pluginState({ installed: [official, carpoolUpdate], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit, phase: "enabled" }] } });
+  const mock = await setup(page, held);
+  const reason = "Releases can be followed only for modules on github.com. This module is held at the exact commit instead.";
+  await page.route("**/admin/plugins/review", (route) => { const body = route.request().postDataJSON() as ChangeBody; return route.fulfill({ json: reviewFor(body, { follow: { available: false, reason } }) }); });
+  await page.goto("/settings/modules");
+  await moduleRow(page, "carpool").getByRole("button", { name: /^Follow releases of/ }).click();
+  const dialog = page.getByRole("dialog", { name: /^Follow releases of/ });
+  await expect(dialog.locator(".plugin-refusal")).toContainText(reason);
+  await expect(dialog.getByRole("button", { name: "Follow releases", exact: true })).toBeDisabled();
+  expect(posted(mock, "change")).toEqual([]);
+});
+
+test("Update all handles followed and held modules together: only the held one is committed, and one update installs both", async ({ page }) => {
+  const heldRow = { ...carpoolUpdate, id: "held-module" };
+  const state = pluginState({ installed: [official, followedCarpool, heldRow], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit, follow: "stable", phase: "enabled" }, { id: "held-module", source: "https://github.com/example/held.git", commit, phase: "enabled" }] } });
+  const mock = await setup(page, state);
+  await page.goto("/settings/modules");
+  const card = page.locator(".module-card");
+  const download = page.waitForEvent("download");
+  await card.getByRole("button", { name: "Update all (2)" }).click();
+  await download;
+  // The followed module needs no lookup, review or commit; the held one gets each, and keeps being held.
+  expect(posted(mock, "release")).toEqual([{ id: "held-module", source: "https://github.com/example/held.git" }]);
+  expect(posted(mock, "change")).toEqual([{ action: "upgrade", id: "held-module", source: "https://github.com/example/held.git", commit: stableRelease.commit, selectionSha, reviewToken }]);
+  expect(posted(mock, "prepare")).toEqual([{ mode: "modules" }]);
+  expect(mock.state.selection!.modules.map(({ id, follow }) => [id, follow ?? null])).toEqual([["carpool", "stable"], ["held-module", null]]);
+});
+
+test("a followed module with an undeployed change of source cannot be held at the version installed now", async ({ page }) => {
+  // The selection points Carpool at a fork that is not installed yet: the installed commit belongs to the old repository.
+  const state = pluginState({ installed: [official, followedCarpool], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source: "https://github.com/example/fork.git", commit, follow: "stable", phase: "enabled" }] } });
+  await setup(page, state);
+  await page.goto("/settings/modules");
+  const row = moduleRow(page, "carpool");
+  await expect(row.getByRole("button", { name: /^Remove / })).toBeVisible();
+  await expect(row.getByRole("button", { name: /^Hold / })).toHaveCount(0);
+});
+
+test("modules a prepared update did not look up are named, and are not reported as being updated", async ({ page }) => {
+  const second = { ...followedCarpool, id: "second-module" };
+  const state = pluginState({ installed: [official, followedCarpool, second], selection: { sha: selectionSha, present: true, officialModules: true, modules: [{ id: "carpool", source, commit, follow: "stable", phase: "enabled" }, { id: "second-module", source: "https://github.com/example/second.git", commit, follow: "stable", phase: "enabled" }] } });
+  const mock = await setup(page, state);
+  // The Worker's answer to the preparation says which module it did not look up.
+  await page.route("**/admin/web-updates/prepare", (route) => {
+    mock.posts.push({ path: "prepare", body: route.request().postDataJSON() });
+    mock.update = { ...modulesRequest({ requestId, state: "prepared", stage: "prepared", backupExported: false }), moduleReleases: [{ id: "carpool", tag: "v1.0.0", label: "Carpool" }] };
+    return route.fulfill({ json: { releaseVersion: version, workflowUrl, request: mock.update, activeRequest: mock.update, latestCompletedRequest: null, deferredModules: [{ id: "second-module", label: "Second Module" }] } });
+  });
+  await page.goto("/settings/modules");
+  const card = page.locator(".module-card");
+  const download = page.waitForEvent("download");
+  await card.getByRole("button", { name: "Update all (2)" }).click();
+  await download;
+  const text = "This update does not update Second Module: LancerLogin could not look up its releases in time, so it keeps the installed version. Update it again after this update finishes. If it is skipped again, choose Hold at this version on its row, update it there, then choose Follow releases.";
+  // The notice no longer claims both are being updated, and the card says the same beside what it does install.
+  await expect(card.locator(".module-repository-status .settings-notice")).toHaveText(text);
+  await expect(card.locator(".web-update-deferred")).toHaveText(text);
+  await expect(card.locator(".web-update-module-releases")).toHaveText("Modules that follow their releases, after this update: Carpool v1.0.0.");
 });

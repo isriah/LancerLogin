@@ -296,6 +296,7 @@ test("pin and composition changes run each affected plugin's module gate and the
   assert.deepEqual(affectedPlugins("module-tests/hour-tracking.json"), ["hour-tracking"]);
   assert.deepEqual(affectedPlugins("module-tests/attendance.json"), []);
   assert.deepEqual(affectedPlugins("scripts/test-plugin-sources.mjs"), ["carpool", "hour-tracking"]);
+  assert.deepEqual(affectedPlugins("scripts/plugin-core-tests.mjs"), ["carpool", "hour-tracking"]);
   assert.deepEqual(affectedPlugins("apps/api/src/plugin-selection.ts"), []);
   // Anything else leaves the composition suite to npm test.
   const other = selectQuickChecks({ changes: ["apps/api/src/plugin-selection.ts"], tests: withComposition, closures: new Map([["tests-ts/module-composition.test.ts", new Set(["apps/api/src/plugin-selection.ts"])]]) });

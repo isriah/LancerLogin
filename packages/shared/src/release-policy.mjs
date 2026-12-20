@@ -91,9 +91,13 @@ export function pluginTrackOffers(track, tag, prerelease) {
 export const pluginSelectionTracks = Object.freeze(["stable"]);
 export const retiredPluginSelectionTracks = Object.freeze(["nightly"]);
 export function newestPluginRelease(values, track = "stable") {
-  if (!Array.isArray(values)) return;
+  return orderedPluginReleases(values, track)[0];
+}
+/** Every published, immutable release the track offers, highest version first: the order a search for one an installation can run follows. */
+export function orderedPluginReleases(values, track = "stable") {
+  if (!Array.isArray(values)) return [];
   return values.filter((value) => value && typeof value === "object" && value.draft === false && value.immutable === true && pluginTrackOffers(track, value.tag_name, value.prerelease))
-    .sort((a, b) => compareReleaseVersions(b.tag_name, a.tag_name))[0];
+    .sort((a, b) => compareReleaseVersions(b.tag_name, a.tag_name));
 }
 
 // Development identities are installed-state metadata only, never release targets.

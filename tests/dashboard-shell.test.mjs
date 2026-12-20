@@ -648,7 +648,8 @@ test("kiosk lifecycle is managed on the Kiosks page without reopening onboarding
 test("Kiosks refresh hides redundant success while preserving actionable feedback", async () => {
   const source = await readFile("apps/dashboard/src/kiosks-page.tsx", "utf8");
   assert.doesNotMatch(source, /Kiosk status is current\./);
-  assert.match(source, /if \(!preserveNotice\) setNotice\(\{ message: "", tone: "neutral" \}\)/);
+  // The refresh clears other notices, but keeps Update all's progress and result (tests-virtual-kiosk/kiosk-bulk-update.spec.ts).
+  assert.match(source, /if \(!preserveNotice\) setNotice\(\(current\) => current\.message && current\.message === bulkNotice\.current \? current : \{ message: "", tone: "neutral" \}\)/);
   assert.match(source, /load\(\{ preserveNotice: true \}\)/);
   assert.match(source, /visiblePoll\(\(\) => load\(\), 30_000, \(error\) => setNotice\(\{ message: error\.message, tone: "error" \}\), true\)/);
   assert.match(source, /notice\.message && <p className="setup-status ui-status kiosk-notice"/);

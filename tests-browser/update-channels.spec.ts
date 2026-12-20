@@ -89,7 +89,7 @@ test("beta option reveals matching notes and preserves backup-first and controll
   const prepare = page.getByRole("button", { name: "Update to 2.0.0-beta.1" }); await expect(prepare).toBeEnabled();
   await expect(page.locator(".web-update-pill")).toHaveText("Update available");
   await expect(page.getByText("Example beta notes")).toBeVisible(); await prepare.click();
-  await expect(page.getByText(/Beta updates need the current update controller/)).toBeVisible();
+  await expect(page.getByText(/Beta updates need a newer update workflow than this repository.s upgrade-web\.yml/)).toBeVisible();
   await expect(page.locator(".web-update-pill")).toHaveText("Needs attention");
   expect(state.prepares).toEqual(["POST"]);
 });

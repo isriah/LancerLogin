@@ -1,11 +1,14 @@
 /**
- * Readiness of the optional GitHub credentials stored as Worker secrets: WEB_UPDATE_TOKEN dispatches dashboard updates and
- * MODULE_SELECTION_TOKEN commits the plugin selection. Provisioning writes each *_EXPIRES_AT secret from GitHub's
- * GitHub-Authentication-Token-Expiration header and leaves it absent for a token without an expiry.
+ * Readiness of the optional GitHub token. An Admin pastes one token into Settings > Updates and it serves both uses:
+ * "dispatch" starts dashboard updates and "selection" commits the plugin selection. Installations set up earlier may
+ * still have the pair of Worker secrets, WEB_UPDATE_TOKEN and MODULE_SELECTION_TOKEN, each with an *_EXPIRES_AT written
+ * from GitHub's GitHub-Authentication-Token-Expiration header. github-credential-store.ts decides which is in use and
+ * hands it to the rest of the Worker under those same names.
  *
- * The Worker also remembers, per isolate and per token, the expiry GitHub reports on its own calls and whether GitHub last
- * rejected the token. Changing a Worker secret starts new isolates, so this memory never outlives the token it describes.
- * It refines what the dashboard shows and the minimum-validity checks; nothing is stored in D1.
+ * The Worker also remembers, per isolate and per token, the expiry GitHub reports on its own calls, whether GitHub last
+ * rejected the token and whether it refused the token access to the repository's contents. This memory is keyed by the
+ * token, so it never outlives the token it describes. It refines what the dashboard shows and the minimum-validity
+ * checks; it is not stored.
  */
 export type CredentialKind = "dispatch" | "selection";
 export type CredentialState = "missing" | "ready" | "expiring" | "expired" | "rejected";
@@ -24,7 +27,19 @@ function observation(kind: CredentialKind, token: string): Observation {
   return fresh;
 }
 /** Test hook: forget what earlier GitHub responses reported. */
-export function resetCredentialObservations(): void { observations.clear(); }
+export function resetCredentialObservations(): void { observations.clear(); contents = undefined; }
+
+/**
+ * Whether GitHub let this token reach the deployment repository's contents. A token with only Actions starts updates
+ * but cannot change modules; GitHub says so only when a contents request is refused, and a later success clears it.
+ */
+let contents: { token: string; refused: boolean } | undefined;
+export function observeContentsAccess(token: string, allowed: boolean | undefined): void {
+  if (allowed === undefined) { if (contents?.token !== token) contents = undefined; return; }
+  contents = { token, refused: !allowed };
+}
+/** True or false once GitHub has answered a contents request made with this token in this isolate; undefined before. */
+export function contentsAccess(token: string | undefined): boolean | undefined { return token && contents?.token === token ? !contents.refused : undefined; }
 
 /** GitHub sends "2026-11-29 12:00:00 UTC" or "2026-11-29 12:00:00 -0700". */
 export function parseGitHubExpiration(value: string | null | undefined): number | undefined {

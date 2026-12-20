@@ -1,0 +1,219 @@
+# The LancerLogin launcher. This file is written once and is not meant to change: everything it runs comes from the
+# LancerLogin release it checks out (scripts/launch.mjs there), so new rules reach an installation with the release
+# instead of with a new copy of this file. It holds no release policy and reads no script from this repository.
+name: LancerLogin
+run-name: ${{ inputs.request_id != '' && format('LancerLogin web update {0}', inputs.request_id) || format('LancerLogin {0} {1}', inputs.operation, inputs.installation_slug) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Create, resume an interrupted setup, or upgrade an installation (update is sent by the dashboard)
+        required: true
+        default: create
+        type: choice
+        options:
+          - create
+          - resume
+          - upgrade
+          - update
+      release:
+        description: latest stable, or latest beta (upgrade only, on the Beta update track). The dashboard sends an exact tag.
+        required: true
+        default: latest stable
+        type: string
+      installation_slug:
+        description: Lowercase installation slug, for example example-club
+        required: true
+        type: string
+      request_id:
+        description: Leave empty. The dashboard sends its update request here.
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+jobs:
+  refused:
+    if: github.event.repository.private != true || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "::error title=private_repository_required::LancerLogin deploys only from the main branch of an adopter-owned private repository: make this repository private, or create a private repository from the template, then run this workflow there on main."
+          exit 1
+  # Names the release tag, and nothing else. A choice such as "latest stable" is turned into a tag by the newest official
+  # code, not by this file. That code is not the release that will be deployed, so it runs here: a job of its own, on its
+  # own runner, with no environment, no secret, no repository variable and a token that can read nothing in this
+  # repository. All that leaves this job is one job output, which the launch job checks again before using it.
+  resolve:
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag || steps.inputs.outputs.tag }}
+    env:
+      OPERATION: ${{ inputs.operation }}
+      RELEASE: ${{ inputs.release }}
+      SLUG: ${{ inputs.installation_slug }}
+      REQUEST: ${{ inputs.request_id }}
+    steps:
+      - name: Check the inputs
+        id: inputs
+        shell: bash
+        run: |
+          # Every input is checked as one whole string. [[ =~ ]] anchors to the whole value, where a line-by-line match would accept a
+          # value with one good line in it; a line break is refused outright, so nothing here can add a line to a runner file.
+          check() {
+            case "$2" in *$'\n'*|*$'\r'*) echo "::error title=launcher_input_invalid::The $1 input contains a line break."; exit 1 ;; esac
+            if ! [[ "$2" =~ $3 ]]; then echo "::error title=launcher_input_invalid::The $1 input is not valid. $4"; exit 1; fi
+          }
+          tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$'
+          check operation "$OPERATION" '^[a-z]{1,20}$' "Choose one of the listed operations."
+          check installation_slug "$SLUG" '^[a-z][a-z0-9-]{2,40}$' "Use 3-41 lowercase letters, digits or hyphens, starting with a letter, for example example-club."
+          check request_id "$REQUEST" '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$' "Leave it empty: only the dashboard sends one."
+          check release "$RELEASE" "$tag_pattern|^[a-z]+( [a-z]+){0,3}\$" "Enter latest stable, latest beta or a LancerLogin release tag such as v2.1.0. A commit or branch is never accepted."
+          if [[ "$RELEASE" =~ $tag_pattern ]]; then echo "tag=$RELEASE" >> "$GITHUB_OUTPUT"; else echo "choice=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Fetch the official resolver
+        if: steps.inputs.outputs.choice == 'true'
+        shell: bash
+        run: |
+          git init -q lancerlogin-resolver
+          git -C lancerlogin-resolver fetch -q --depth 1 https://github.com/isriah/LancerLogin HEAD
+          git -C lancerlogin-resolver checkout -q FETCH_HEAD
+      - if: steps.inputs.outputs.choice == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: lancerlogin-resolver/.node-version
+      - name: Resolve the release choice
+        id: resolve
+        if: steps.inputs.outputs.choice == 'true'
+        working-directory: lancerlogin-resolver
+        env:
+          LANCERLOGIN_OPERATION: ${{ inputs.operation }}
+          LANCERLOGIN_RELEASE: ${{ inputs.release }}
+          LANCERLOGIN_SLUG: ${{ inputs.installation_slug }}
+          LANCERLOGIN_REQUEST_ID: ${{ inputs.request_id }}
+          # This job's token has no permission at all; it only lifts the anonymous rate limit on public release reads.
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/launch.mjs resolve
+  launch:
+    needs: resolve
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    permissions:
+      contents: read
+    concurrency:
+      group: lancerlogin-production-installation
+      cancel-in-progress: false
+    # No secret is set here. Each phase below names the secrets it receives, and the build phase receives none of the
+    # Cloudflare, setup or update credentials.
+    env:
+      LANCERLOGIN_OPERATION: ${{ inputs.operation }}
+      LANCERLOGIN_RELEASE: ${{ inputs.release }}
+      LANCERLOGIN_SLUG: ${{ inputs.installation_slug }}
+      LANCERLOGIN_REQUEST_ID: ${{ inputs.request_id }}
+      LANCERLOGIN_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+      LANCERLOGIN_VARIABLES: ${{ toJSON(vars) }}
+    steps:
+      # Only a tag is accepted, never a commit: a fork's commit is reachable by SHA through the parent repository, so the
+      # commit to check out is the one this tag names in isriah/LancerLogin. The tag from the resolve job is checked like
+      # one that was typed in. Nothing from an input is written to the runner's environment file: the tag and commit leave
+      # this step as outputs, after both matched their whole pattern.
+      - name: Verify the inputs and the release tag in the official repository
+        id: release
+        shell: bash
+        env:
+          OPERATION: ${{ inputs.operation }}
+          RELEASE: ${{ inputs.release }}
+          SLUG: ${{ inputs.installation_slug }}
+          REQUEST: ${{ inputs.request_id }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          # Every input is checked as one whole string. [[ =~ ]] anchors to the whole value, where a line-by-line match would accept a
+          # value with one good line in it; a line break is refused outright, so nothing here can add a line to a runner file.
+          check() {
+            case "$2" in *$'\n'*|*$'\r'*) echo "::error title=launcher_input_invalid::The $1 input contains a line break."; exit 1 ;; esac
+            if ! [[ "$2" =~ $3 ]]; then echo "::error title=launcher_input_invalid::The $1 input is not valid. $4"; exit 1; fi
+          }
+          tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$'
+          check operation "$OPERATION" '^[a-z]{1,20}$' "Choose one of the listed operations."
+          check installation_slug "$SLUG" '^[a-z][a-z0-9-]{2,40}$' "Use 3-41 lowercase letters, digits or hyphens, starting with a letter, for example example-club."
+          check request_id "$REQUEST" '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$' "Leave it empty: only the dashboard sends one."
+          check release "$RELEASE" "$tag_pattern|^[a-z]+( [a-z]+){0,3}\$" "Enter latest stable, latest beta or a LancerLogin release tag such as v2.1.0. A commit or branch is never accepted."
+          case "$TAG" in *$'\n'*|*$'\r'*) TAG="" ;; esac
+          if ! [[ "$TAG" =~ $tag_pattern ]]; then
+            echo "::error title=release_tag_invalid::The release must be latest stable, latest beta or a LancerLogin release tag such as v2.1.0. A commit or branch is never accepted."
+            exit 1
+          fi
+          # The tag holds no pattern character, and only a line that names exactly this tag is read.
+          refs=$(git ls-remote --tags https://github.com/isriah/LancerLogin "refs/tags/$TAG" "refs/tags/$TAG^{}" || true)
+          sha=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$TAG^{}" '$2 == ref { print $1; exit }')
+          [ -n "$sha" ] || sha=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$TAG" '$2 == ref { print $1; exit }')
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=release_tag_unknown::The tag $TAG was not found in isriah/LancerLogin, or GitHub did not answer. Nothing was checked out or changed: run this workflow again."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Check out that release
+        uses: actions/checkout@v7
+        with:
+          repository: isriah/LancerLogin
+          ref: ${{ steps.release.outputs.sha }}
+          path: lancerlogin-source
+          persist-credentials: false
+      - name: Require a release that this workflow can run
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if [ ! -f lancerlogin-source/scripts/launch.mjs ]; then
+            echo "::error title=release_predates_launcher::LancerLogin $TAG is older than this workflow and cannot be run by it. Nothing was changed: use the Install or upgrade LancerLogin workflow for that release, or choose a newer release."
+            exit 1
+          fi
+      - name: Check out the plugin selection from this private repository
+        uses: actions/checkout@v7
+        with:
+          path: deployment-control
+          persist-credentials: false
+          sparse-checkout: |
+            lancerlogin.modules.json
+            lancerlogin.plugin-sources.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: lancerlogin-source/.node-version
+      - name: Preflight
+        working-directory: lancerlogin-source
+        env:
+          LANCERLOGIN_RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          LANCERLOGIN_RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LANCERLOGIN_SETUP_CODE: ${{ secrets.LANCERLOGIN_SETUP_CODE }}
+          LANCERLOGIN_WEB_UPDATE_TOKEN: ${{ secrets.LANCERLOGIN_WEB_UPDATE_TOKEN }}
+          LANCERLOGIN_MODULE_SELECTION_TOKEN: ${{ secrets.LANCERLOGIN_MODULE_SELECTION_TOKEN }}
+        run: node scripts/launch.mjs preflight
+      - name: Build
+        working-directory: lancerlogin-source
+        env:
+          LANCERLOGIN_RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          LANCERLOGIN_RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          LANCERLOGIN_PLUGIN_TOKEN: ${{ secrets.LANCERLOGIN_PLUGIN_TOKEN }}
+        run: node scripts/launch.mjs build
+      - name: Deploy
+        working-directory: lancerlogin-source
+        env:
+          LANCERLOGIN_RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          LANCERLOGIN_RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LANCERLOGIN_SETUP_CODE: ${{ secrets.LANCERLOGIN_SETUP_CODE }}
+          LANCERLOGIN_WEB_UPDATE_TOKEN: ${{ secrets.LANCERLOGIN_WEB_UPDATE_TOKEN }}
+          LANCERLOGIN_MODULE_SELECTION_TOKEN: ${{ secrets.LANCERLOGIN_MODULE_SELECTION_TOKEN }}
+        run: node scripts/launch.mjs deploy

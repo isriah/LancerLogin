@@ -5,6 +5,7 @@ import { bootstrapClaimKey, setupResetCookie, setupResetGrantKey, setupResetGran
 import { type D1Database, type D1Statement } from "../d1-usage.ts";
 import { startCorrectionReset } from "../participation-start-correction.ts";
 import { HttpError } from "../http-error.ts";
+import { invalidateGitHubCredentials, markRemoved } from "../github-credential-store.ts";
 import { pauseRestoredTwoWayStatements } from "../discord-label-two-way.ts";
 import { reconcileInstalledModules } from "../module-catalog.ts";
 import { RESTORE_PART_MAX_BYTES, createRestoreSession, deleteTransferSession, loadStagedRestore, parseRestoreParts, restorePartMeta, restoreSessionResult, restoreSessionStatus, sessionGone, sha256Hex as transferDigest, stagedColumnValues, stagedCommitCleanup, stagedCommitGuards, stagedRowsInsert, storeRestorePart, validTransferSessionId } from "../data-transfer.ts";
@@ -298,7 +299,10 @@ export async function deleteData(request: Request, env: Env): Promise<Response> 
   // The fingerprint match and scan integrity tables (migrations 0084 and 0088) have no foreign key to the installation
   // either, so nothing cascades to them and they are deleted here. Neither do backup and restore sessions: parts staged
   // for one hold the installation's rows, so they go too rather than wait for the clean-up.
-  else await db.batch([stagedTransfersRemoval(db), ...clearExternalModuleStatements(db, installedExternalBackupModules), ...["kiosk_scan_matches", "kiosk_fingerprint_match_settings", "kiosk_accepted_scans", "kiosk_possible_wrong_matches"].map((table) => db.prepare(`DELETE FROM ${table} WHERE installation_id = 'primary'`)), db.prepare("DELETE FROM installations WHERE id = 'primary'")]);
+  // The GitHub token an Admin pasted (migration 0118) has no foreign key either and is never restored. It goes with the
+  // installation, and both earlier Worker secrets are marked removed, so whoever sets the installation up next inherits
+  // no usable GitHub credential: not the pasted token, not a copy, and not a Worker secret that is still set.
+  else { await db.batch([stagedTransfersRemoval(db), ...clearExternalModuleStatements(db, installedExternalBackupModules), ...["kiosk_scan_matches", "kiosk_fingerprint_match_settings", "kiosk_accepted_scans", "kiosk_possible_wrong_matches", "installation_github_credentials"].map((table) => db.prepare(`DELETE FROM ${table} WHERE installation_id = 'primary'`)), ...["dispatch", "selection"].map((purpose) => db.prepare(markRemoved).bind(purpose, new Date().toISOString())), db.prepare("DELETE FROM installations WHERE id = 'primary'")]); invalidateGitHubCredentials(db); }
   return response({ deleted: true, scope: input.scope, ...(calendarRemovals === undefined ? {} : { calendarEventRemovalsQueued: calendarRemovals }) }, 200, setupResetGrant ? { "set-cookie": `${setupResetCookie}=${setupResetGrant}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${setupResetGrantMs / 1000}` } : undefined);
 }
 /**

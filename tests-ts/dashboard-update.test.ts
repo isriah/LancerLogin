@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createCachedRead, createSingleFlight, createReleaseCache, releaseCacheKey, releaseCacheTtlMs, ReleaseCheckError, fetchLatestRelease, latestReleaseUrl } from "../apps/dashboard/src/update-release.ts";
 import { kioskUpdateState, type KioskUpdateCommand } from "../apps/dashboard/src/kiosk-update-status.ts";
-import { canReloadWebUpdate, isCompletedWebUpdateHistory, deploymentLinks, diagnosticUrl, tokenCreationUrl, webUpdateError, webUpdateErrorLinks, webUpdateStatus, type WebUpdateRequest } from "../apps/dashboard/src/web-update.ts";
+import { canReloadWebUpdate, isCompletedWebUpdateHistory, deploymentLinks, diagnosticUrl, fixLinks, repositoryWorkflows, tokenCreationUrl, webUpdateError, webUpdateErrorLinks, webUpdateStatus, type WebUpdateRequest } from "../apps/dashboard/src/web-update.ts";
 import { readFileSync } from "node:fs";
 
 test("web updates require verified finalization and a newer verified target than the bundled version to reload", () => {
@@ -35,16 +35,58 @@ test("every update error code has specific copy naming what failed and how to fi
     assert.doesNotMatch(message, /operator|maintainer|—/, `${code} names the fix instead of a role`);
   }
   for (const code of ["credential_required", "credential_expired", "credential_expiring", "dispatch_credential_rejected"]) {
-    assert.match(webUpdateError(code), /LANCERLOGIN_WEB_UPDATE_TOKEN.*"Refresh web update credential"/);
-    assert.deepEqual(webUpdateErrorLinks(code, "example/private-install").map((link) => link.href).slice(0, 3), [tokenCreationUrl, "https://github.com/example/private-install/settings/environments", "https://github.com/example/private-install/actions/workflows/refresh-web-update-credential.yml"]);
+    // The fix is pasting a token on Settings > Updates: no environment secret and no workflow run.
+    assert.match(webUpdateError(code), /paste it under Settings > Updates > Setup\./);
+    assert.doesNotMatch(webUpdateError(code), /LANCERLOGIN_[A-Z_]+_TOKEN|Refresh web update credential|environment secret/);
+    assert.equal(webUpdateErrorLinks(code, "example/private-install")[0]!.href, tokenCreationUrl);
+    assert.equal(webUpdateErrorLinks(code, "example/private-install").some((link) => /settings\/environments|refresh-web-update-credential/.test(link.href)), false);
   }
-  assert.match(webUpdateError("credential_required"), /"Install or upgrade LancerLogin" workflow with operation "upgrade"/);
-  assert.match(webUpdateError("selection_credential_rejected"), /LANCERLOGIN_MODULE_SELECTION_TOKEN.*Contents: Read and write/);
+  // The manual way names the installation workflow the repository has. When that is not known the text names both, never one that may not exist.
+  assert.match(webUpdateError("credential_required", undefined, "launcher"), /running the "LancerLogin" workflow with operation "upgrade"/);
+  assert.match(webUpdateError("credential_required", undefined, "legacy"), /running the "Install or upgrade LancerLogin" workflow with operation "upgrade"/);
+  assert.match(webUpdateError("not_configured", undefined, "legacy"), /Run the "Install or upgrade LancerLogin" workflow/);
+  for (const workflows of [undefined, null, "unknown"] as const) assert.match(webUpdateError("credential_required", undefined, workflows), /running the installation workflow \("LancerLogin", or "Install or upgrade LancerLogin" in a repository created before it\) with operation "upgrade"/);
+  for (const code of ["credential_required", "not_configured"]) for (const workflows of [undefined, "launcher", "legacy", "unknown"] as const) assert.doesNotMatch(webUpdateError(code, undefined, workflows), /\{install\}/);
+  // No message tells an installation to copy a workflow file the release no longer ships.
+  for (const code of ["workflow_required", "workflow_invalid", "controller_upgrade_required"]) { assert.match(webUpdateError(code), /Update repository files under Diagnostics and manual recovery/); assert.doesNotMatch(webUpdateError(code), /this release's template|Copy it/); }
+  assert.match(webUpdateError("workflow_required"), /A repository that still has the earlier upgrade-web\.yml can enable that instead\./);
+  assert.match(webUpdateError("credential_required"), /Actions and Contents: Read and write/);
+  // One token serves both uses; a missing Contents permission is added to it without pasting again.
+  assert.match(webUpdateError("selection_credential_permission"), /Module changes need Contents: Read and write on the GitHub token\..*nothing to paste again/);
+  for (const code of ["selection_credential_required", "selection_credential_expired", "selection_credential_rejected", "selection_credential_permission"]) assert.doesNotMatch(webUpdateError(code), /LANCERLOGIN_[A-Z_]+_TOKEN|Refresh web update credential/);
   // Without a known repository only the token page can be linked; nothing is guessed.
   assert.deepEqual(webUpdateErrorLinks("credential_expired", null), [{ label: "Create a GitHub fine-grained token", href: tokenCreationUrl }]);
   assert.deepEqual(webUpdateErrorLinks("cooldown", "example/private-install"), []);
   assert.equal(deploymentLinks("bad/repo/path").environments, undefined);
-  assert.equal(deploymentLinks("example/private-install").install, "https://github.com/example/private-install/actions/workflows/provision-template.yml");
+  // The install and update links follow the workflow files the repository has.
+  const base = "https://github.com/example/private-install/actions"; const launcherPage = `${base}/workflows/lancerlogin.yml`;
+  assert.deepEqual([deploymentLinks("example/private-install", "launcher").install, deploymentLinks("example/private-install", "launcher").controller], [launcherPage, launcherPage]);
+  assert.deepEqual(fixLinks(["install"], "example/private-install", "launcher"), [{ label: "Run the LancerLogin workflow", href: launcherPage }]);
+  assert.deepEqual([deploymentLinks("example/private-install", "legacy").install, deploymentLinks("example/private-install", "legacy").controller], [`${base}/workflows/provision-template.yml`, `${base}/workflows/upgrade-web.yml`]);
+  assert.deepEqual(fixLinks(["install"], "example/private-install", "legacy"), [{ label: "Run Install or upgrade LancerLogin", href: `${base}/workflows/provision-template.yml` }]);
+  // Not known (setup not loaded, or an older Worker): the repository's Actions page, never a workflow file that may 404.
+  for (const workflows of [undefined, null, "unknown"] as const) {
+    assert.deepEqual([deploymentLinks("example/private-install", workflows).install, deploymentLinks("example/private-install", workflows).controller], [base, base], String(workflows));
+    for (const kind of ["install", "controller"] as const) assert.deepEqual(fixLinks([kind], "example/private-install", workflows), [{ label: "Open the deployment repository's Actions", href: base }]);
+    assert.deepEqual(webUpdateErrorLinks("workflow_required", "example/private-install", workflows), [{ label: "Open the deployment repository's Actions", href: base }]);
+  }
+  assert.deepEqual(webUpdateErrorLinks("credential_required", "example/private-install", "legacy").map((link) => link.label), ["Create a GitHub fine-grained token", "Run Install or upgrade LancerLogin"]);
+  assert.deepEqual(webUpdateErrorLinks("credential_required", "example/private-install", "launcher").map((link) => link.label), ["Create a GitHub fine-grained token", "Run the LancerLogin workflow"]);
+  assert.deepEqual(webUpdateErrorLinks("workflow_required", "example/private-install", "legacy"), [{ label: "Open the update controller workflow", href: `${base}/workflows/upgrade-web.yml` }]);
+  assert.deepEqual(webUpdateErrorLinks("workflow_required", "example/private-install", "launcher"), [{ label: "Open the LancerLogin workflow", href: launcherPage }]);
+
+  // Which files the repository has is decided from what it holds, not from which workflow happens to be active.
+  const files = (state: "current" | "outdated" | "permission_required" | "unknown", outdated: string[] = [], removed?: string[]) => ({ state, release: "v2.1.0", outdated, pullRequest: null, ...(removed ? { removed } : {}) });
+  const earlier = [".github/workflows/provision-template.yml", ".github/workflows/upgrade-web.yml", "scripts/run-web-upgrade.mjs"];
+  assert.equal(repositoryWorkflows({ workflow: "launcher" }), "launcher"); assert.equal(repositoryWorkflows({ workflow: "legacy" }), "legacy");
+  // An old installation whose upgrade-web.yml is disabled and that has no launcher: still a legacy repository.
+  assert.equal(repositoryWorkflows({ workflow: "none", repositoryFiles: files("outdated", [".github/workflows/lancerlogin.yml", ...earlier], earlier) }), "legacy");
+  // Files that match the release do not say which workflows they are: a repository kept in step without the launcher is current too.
+  assert.equal(repositoryWorkflows({ workflow: "unknown", repositoryFiles: files("current") }), "unknown");
+  // Leftover scripts alone are not an earlier workflow.
+  assert.equal(repositoryWorkflows({ workflow: "none", repositoryFiles: files("outdated", [".github/workflows/lancerlogin.yml"]) }), "unknown");
+  // Nothing says: unknown, for "none", "unknown", an older Worker's setup and no setup at all.
+  for (const setup of [{ workflow: "none" as const }, { workflow: "unknown" as const, repositoryFiles: files("unknown") }, { workflow: "none" as const, repositoryFiles: files("permission_required") }, {}, undefined, null]) assert.equal(repositoryWorkflows(setup), "unknown", JSON.stringify(setup));
 });
 
 test("latest release lookup aborts a stalled public feed within its bound", async () => {
@@ -356,19 +398,22 @@ test("release notes stay attached to their discovered version across cache reloa
   assert.deepEqual(await restored.check(), { tag_name: "v1.2.3", body: body.slice(0, 32_000) });
 });
 
-test("credential setup is numbered steps naming the repository, permission, secret and workflow, each with its page", async () => {
-  const { credentialSteps, permissionSteps, missingRepositoryPermission, repositoryPermissions } = await import("../apps/dashboard/src/web-update.ts");
-  const selection = credentialSteps("selection", "example/private-install");
-  assert.equal(selection.length, 6);
-  assert.deepEqual(selection.map((step) => step.link?.href), [tokenCreationUrl, undefined, undefined, undefined, "https://github.com/example/private-install/settings/environments", "https://github.com/example/private-install/actions/workflows/refresh-web-update-credential.yml"]);
-  assert.match(selection[1]!.text, /Resource owner to example\. .*Only select repositories and pick private-install\./);
-  assert.match(selection[2]!.text, /set Contents to Read and write\. Use a different token from the dashboard update token \(LANCERLOGIN_WEB_UPDATE_TOKEN\)/);
-  assert.match(selection[4]!.text, /production environment.*environment secret named LANCERLOGIN_MODULE_SELECTION_TOKEN/);
-  assert.match(selection[5]!.text, /Refresh web update credential/);
-  const dispatch = credentialSteps("dispatch", "example/private-install");
-  assert.match(dispatch[2]!.text, /set Actions to Read and write\.$/); assert.match(dispatch[4]!.text, /LANCERLOGIN_WEB_UPDATE_TOKEN/);
-  // Without a valid repository the steps still read, without links into it.
-  assert.deepEqual(credentialSteps("selection", "not a repository").map((step) => Boolean(step.link)), [true, false, false, false, false, false]);
+test("token setup is five numbered steps naming the repository and both permissions, ending with the paste", async () => {
+  const { tokenSteps, setupCredential, permissionSteps, missingRepositoryPermission, repositoryPermissions } = await import("../apps/dashboard/src/web-update.ts");
+  const steps = tokenSteps("example/private-install");
+  assert.equal(steps.length, 5);
+  assert.deepEqual(steps.map((step) => step.link?.href), [tokenCreationUrl, undefined, undefined, undefined, undefined]);
+  assert.match(steps[1]!.text, /Resource owner to example\. .*Only select repositories and pick private-install\./);
+  assert.match(steps[2]!.text, /set Actions and Contents to Read and write\.$/);
+  assert.match(steps[4]!.text, /^Paste it below and choose Save\.$/);
+  assert.doesNotMatch(steps.map((step) => step.text).join(" "), /environment secret|LANCERLOGIN_|Refresh web update credential|different token/);
+  // Without a valid repository the steps still read, without naming one.
+  assert.match(tokenSteps("not a repository")[1]!.text, /the account that owns the deployment repository/);
+  assert.match(tokenSteps(null, "Paste it under Settings > Updates > Setup and choose Save.")[4]!.text, /Settings > Updates > Setup/);
+  // A Worker older than the pasted token reports only the two earlier credentials; Setup reads them as the earlier pair.
+  const missing = { state: "missing" as const, expiresAt: null }; const ready = { state: "ready" as const, expiresAt: null };
+  assert.deepEqual(setupCredential({ repository: null, dispatchCredential: ready, selectionCredential: missing, controller: "unknown" }), { ...ready, source: "legacy", verifiedAt: null, removed: false, unreadable: false, moduleChanges: "not_set_up" });
+  assert.equal(setupCredential({ repository: null, dispatchCredential: missing, selectionCredential: missing, controller: "unknown" }).source, "none");
   assert.match(permissionSteps(repositoryPermissions)[1]!.text, /set Contents, Pull requests and Workflows to Read and write/);
   assert.match(permissionSteps(["workflows"])[1]!.text, /set Workflows to Read and write/);
   assert.equal(missingRepositoryPermission("repository_files_pull_requests_permission"), "pull_requests");

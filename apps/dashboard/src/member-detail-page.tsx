@@ -11,6 +11,7 @@ import { InfoHeading, InfoTip } from "./info-tip";
 import { attendanceTerms } from "../../../packages/shared/src/attendance-terms.ts";
 import { memberOverallExplanation, memberPolicyExplanation, statusTone, type CalcGroup } from "../../../packages/shared/src/attendance-label-sets.ts";
 import { MemberKioskPin } from "./member-kiosk-pin";
+import { AttendanceMarkStatus, AttendanceNoteForm, useAttendanceMarks } from "./attendance-mark-note";
 import { dismissReenrollSuggestion, loadReenrollSuggestions, reenrollExplanation, type ReenrollSuggestion, type ReenrollSuggestions } from "./kiosk-reenroll-suggestions";
 
 type HistoryRow = { meetingId: string; title: string; startsAt: string; endsAt: string; checkedInAt?: string; checkedOutAt?: string; reason?: string; disposition: "present" | "absent" | "excused" | "not_required"; eligibility?: string; audience?: string; policy?: string };
@@ -28,6 +29,7 @@ export function MemberDetailPage({ role, memberId, discordEnabled, debugMode, ti
   const [detail, setDetail] = useState<Detail>(); const [labelData, setLabelData] = useState<LabelData>(); const [notice, setNotice] = useState("Loading member history…"); const [editing, setEditing] = useState(false);
   const [historyNotices, setHistoryNotices] = useState<Record<string, string>>({});
   const [savingMeetingId, setSavingMeetingId] = useState<string>();
+  const attendanceMarks = useAttendanceMarks();
   const activeMember = useRef(memberId);
   activeMember.current = memberId;
   // Loaded beside the member history so a missing or older endpoint never delays or blocks the page.
@@ -43,39 +45,47 @@ export function MemberDetailPage({ role, memberId, discordEnabled, debugMode, ti
   }
   useDashboardLoadingOverlay(notice === "Loading member history…", "Loading member history…");
   async function load(message = "") { const [result, labels] = await Promise.all([api<Detail>(`/admin/members/${encodeURIComponent(memberId)}/history`), api<LabelData>("/labels")]); if (activeMember.current !== memberId) return; setDetail({ ...result, meanAnomalyMinutes: result.meanAnomalyMinutes ?? null }); setLabelData(labels); setNotice(message); }
-  useEffect(() => { setDetail(undefined); setEditing(false); setHistoryNotices({}); setSavingMeetingId(undefined); setNotice("Loading member history…"); void load().catch((error: Error) => { if (activeMember.current === memberId) setNotice(error.message); }); }, [memberId]);
+  useEffect(() => { setDetail(undefined); setEditing(false); setHistoryNotices({}); attendanceMarks.reset(); setSavingMeetingId(undefined); setNotice("Loading member history…"); void load().catch((error: Error) => { if (activeMember.current === memberId) setNotice(error.message); }); }, [memberId]);
   function historyNotice(meetingId: string, message: string) {
     setHistoryNotices((current) => ({ ...current, [meetingId]: message }));
   }
   async function changeAttendance(row: HistoryRow, disposition: "present" | "absent" | "excused" | "clear") {
     if (!detail || savingMeetingId || (disposition === "clear" && role !== "admin")) return;
     const member = detail.member;
-    let reason: string | null = "";
-    if (disposition === "clear") {
-      if (!window.confirm(`Clear all recorded attendance for ${member.firstName} ${member.lastName} in ${row.title}?`)) return;
-    } else {
-      reason = window.prompt(`Optional note for marking ${member.firstName} ${disposition}:`);
-      if (reason === null) return;
-    }
+    // Present, Excuse and Absent save at once with no note; the row then offers "Add a note" (attendance-mark-note.tsx).
+    if (disposition === "clear" && !window.confirm(`Clear all recorded attendance for ${member.firstName} ${member.lastName} in ${row.title}?`)) return;
     setSavingMeetingId(row.meetingId);
     historyNotice(row.meetingId, "Saving attendance…");
     try {
-      let message: string;
+      let message = "";
       if (disposition === "clear") {
         const result = await api<{ cleared: number }>("/attendance/cleanup", { method: "POST", body: JSON.stringify({ memberId: member.id, meetingId: row.meetingId, confirmation: "CLEAR ATTENDANCE" }) });
         message = result.cleared ? "Attendance records cleared." : "No attendance records needed clearing.";
+        attendanceMarks.forget(row.meetingId);
       } else {
-        await api("/attendance/corrections", { method: "POST", body: JSON.stringify({ memberId: member.id, meetingId: row.meetingId, disposition, reason }) });
-        message = `Marked ${disposition}.`;
+        await api("/attendance/corrections", { method: "POST", body: JSON.stringify({ memberId: member.id, meetingId: row.meetingId, disposition, reason: "" }) });
       }
       if (activeMember.current !== memberId) return;
       await load();
-      if (activeMember.current === memberId) historyNotice(row.meetingId, message);
+      if (activeMember.current !== memberId) return;
+      // The mark replaces "Saving attendance…" once the history shows the new outcome.
+      historyNotice(row.meetingId, message);
+      if (disposition !== "clear") attendanceMarks.marked(row.meetingId, disposition);
     } catch (error) {
       if (activeMember.current === memberId) historyNotice(row.meetingId, (error as Error).message);
     } finally {
       if (activeMember.current === memberId) setSavingMeetingId(undefined);
     }
+  }
+  /** Saves the note as a correction with the same outcome; the Outcome column then shows it. */
+  async function saveHistoryNote(row: HistoryRow, note: string) {
+    const mark = attendanceMarks.marks[row.meetingId];
+    if (!detail || !mark) return;
+    if (note !== mark.note) {
+      await api("/attendance/corrections", { method: "POST", body: JSON.stringify({ memberId: detail.member.id, meetingId: row.meetingId, disposition: mark.disposition, reason: note }) });
+      if (activeMember.current === memberId) await load().catch(() => undefined);
+    }
+    attendanceMarks.close(row.meetingId, note);
   }
   const policies = detail?.attendancePolicy ? detail.attendancePolicy.currentCompliances ?? [detail.attendancePolicy.currentCompliance] : [];
   return <section className="page-stack member-detail-page" aria-labelledby="member-detail-title" data-walkthrough-page="member" data-walkthrough-ready={detail ? "true" : undefined} tabIndex={-1}>
@@ -110,11 +120,13 @@ export function MemberDetailPage({ role, memberId, discordEnabled, debugMode, ti
                 {role === "admin" && <button className="ui-button ui-button--danger" type="button" disabled={Boolean(savingMeetingId) || row.disposition === "not_required"} onClick={() => void changeAttendance(row, "clear")}>Clear</button>}
               </div></details>
               {historyNotices[row.meetingId] && <small role="status">{historyNotices[row.meetingId]}</small>}
+              {attendanceMarks.marks[row.meetingId] && savingMeetingId !== row.meetingId && <AttendanceMarkStatus mark={attendanceMarks.marks[row.meetingId]!} showNote={false} onEdit={() => attendanceMarks.edit(row.meetingId)} />}
             </div>
+            {attendanceMarks.marks[row.meetingId]?.editing && <AttendanceNoteForm label={`Note for marking ${detail.member.firstName} ${attendanceMarks.marks[row.meetingId]!.disposition} in ${row.title}`} mark={attendanceMarks.marks[row.meetingId]!} onSave={(note) => saveHistoryNote(row, note)} onCancel={() => attendanceMarks.close(row.meetingId)} />}
           </div>)}
         </div></div> : <p className="empty-state">No completed meetings are available for this member yet.</p>}
       </section>
-      <EditMemberDialog member={editing ? detail.member : undefined} labelData={labelData} attendanceEnabled timeZone={timeZone} onDeleted={() => navigate("/roster")} onClose={() => setEditing(false)} onSaved={async () => { await load("Member updated."); }} />
+      <EditMemberDialog member={editing ? detail.member : undefined} labelData={labelData} attendanceEnabled timeZone={timeZone} onDeleted={() => navigate("/roster")} onClose={() => setEditing(false)} onSaved={async () => { await load("Member updated."); }} onIdChanged={(newId) => navigate(`/roster/${encodeURIComponent(newId)}`)} />
     </> : notice !== "Loading member history…" && <section className="task-card empty-page" aria-labelledby="member-unavailable-title"><h2 id="member-unavailable-title">Member unavailable</h2><p>This roster record could not be loaded. It may have been removed or the link may be out of date.</p><RouteLink href="/roster" currentPath={path} navigate={navigate}>Return to roster</RouteLink></section>}
   </section>;
 }

@@ -1,5 +1,5 @@
-import { calendarCatchUp, calendarRemovalDisconnectStatements, calendarRemovalStatusSql, discordCalendarConnect, discordCalendarLeave, discordCalendarServerForget, discordCalendarServerRecord, discordCredentialsStill, type CalendarProvider } from "../calendar-queue.ts";
-import { decryptIntegration } from "../integration-crypto.ts";
+import { DISCORD_CALENDAR_ATTENTION_HOLDS, discordCalendarHoldStatusSql, calendarCatchUp, calendarRemovalDisconnectStatements, calendarRemovalStatusSql,discordCalendarConnect, discordCalendarLeave, discordCalendarServerForget, discordCalendarServerRecord, discordCalendarUnnamedEvents, discordCalendarUnremovedClear, discordCalendarUnremovedSql, discordCredentialsStill, type CalendarProvider } from "../calendar-queue.ts";
+import { decryptIntegration, integrationKeyUsable } from "../integration-crypto.ts";
 import { clearFirstCache, firstDataService, firstIntegrationStatus, removeFirstCredential, saveFirstCredential } from "../first-data.ts";
 import { notionCommentName, notionIntegrationStatus, notionService, previewNotionColumns, removeNotionBinding, removeNotionConnection, saveNotionConnection, setNotionBinding, setNotionCommentName } from "../module-notion.ts";
 import { coreNotionCaller, coreNotionModule, notionPeopleStatus, requestNotionPeopleSync, saveNotionPeopleSettings, saveNotionPeopleView, verifyNotionPeople } from "../notion-people.ts";
@@ -34,12 +34,25 @@ async function googleCalendarIntegrationStatus(env: Env) {
  * left by deleted data (waiting, and set aside after their last attempt), and one error to explain a failure.
  */
 async function calendarQueueCounts(db: D1Database, provider: CalendarProvider) {
-  type Counts = { pending?: number; failed?: number; lastError?: string | null; pendingRemovals?: number; failedRemovals?: number; removalError?: string | null };
+  type Counts = { pending?: number; failed?: number; lastError?: string | null; pendingRemovals?: number; failedRemovals?: number; removalError?: string | null; unremoved?: number; holdKind?: string | null; holds?: number | null; holdSince?: string | null };
   const operations = `SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, MAX(CASE WHEN status = 'failed' THEN last_error ELSE NULL END) AS lastError`; const table = `${provider === "discord" ? "discord" : "google"}_calendar_operations WHERE installation_id = 'primary'`;
-  const queue = await db.prepare(`SELECT ${operations}, ${calendarRemovalStatusSql(provider)} FROM ${table}`).first<Counts>();
+  const queue = await db.prepare(`SELECT ${operations}, ${calendarRemovalStatusSql(provider)}${provider === "discord" ? `, ${discordCalendarUnremovedSql}, ${discordCalendarHoldStatusSql}` : ""} FROM ${table}`).first<Counts>();
   const removalNote = queue?.failedRemovals ? `${queue.failedRemovals} calendar event${queue.failedRemovals === 1 ? "" : "s"} of deleted meetings could not be removed: ${queue.removalError ?? "the provider refused"}` : undefined;
-  return { pendingOperations: Number(queue?.pending ?? 0) + Number(queue?.pendingRemovals ?? 0), failedOperations: Number(queue?.failed ?? 0) + Number(queue?.failedRemovals ?? 0), lastError: queue?.lastError ?? removalNote ?? undefined };
+  // Discord only: events left on servers that are no longer connected, which only the audit log lists one by one (N15 d),
+  // and the same refusal holding delivery for about two hours (ledger N7).
+  const holds = Number(queue?.holds ?? 0);
+  const calendarAttention = provider === "discord" && holds >= DISCORD_CALENDAR_ATTENTION_HOLDS && queue?.holdKind ? { reason: discordHoldReasons[queue.holdKind] ?? "Discord keeps refusing calendar requests.", holds, since: queue.holdSince ?? undefined } : undefined;
+  return { pendingOperations: Number(queue?.pending ?? 0) + Number(queue?.pendingRemovals ?? 0), failedOperations: Number(queue?.failed ?? 0) + Number(queue?.failedRemovals ?? 0), lastError: queue?.lastError ?? removalNote ?? undefined, ...(provider === "discord" ? { unremovedEvents: Number(queue?.unremoved ?? 0), ...(calendarAttention ? { calendarAttention } : {}) } : {}) };
 }
+/** What the Discord card says each kind of repeated refusal needs (DiscordCalendarHoldKind). */
+const discordHoldReasons: Record<string, string> = {
+  token: "Discord rejects the saved bot token.",
+  server: "The bot is no longer in the Discord server, or cannot see it.",
+  // Checked live 2026-12-21: once the bot is removed from the server, Discord answers every scheduled-event request with
+  // 403 (50001 Missing Access; a create 50013 Missing Permissions), the same as a missing permission.
+  permission: "The bot may have been removed from the Discord server, or it lost the Manage Events permission.",
+  configuration: "The saved Discord credentials cannot be read.",
+};
 const discordCalendarQueueStatus = (env: Env) => calendarQueueCounts(requireDatabase(env), "discord");
 export async function integrationsStatus(request: Request, env: Env): Promise<Response> {
   await requireRole(request, env, ["admin"]);
@@ -183,12 +196,26 @@ export async function discordAnomalyReportSettings(request: Request, env: Env): 
 export async function integrationCapabilities(request: Request, env: Env): Promise<Response> {
   const [, [flags, records, calendar]] = await authorizedRead(request, env, ["admin", "operator"], () => allInOrder(
     () => integrationFlags(env),
-    () => requireDatabase(env).prepare("SELECT provider, verified_at AS verifiedAt FROM encrypted_integrations WHERE installation_id = 'primary'").all<{ provider: IntegrationProvider; verifiedAt?: string | null }>(),
+    () => requireDatabase(env).prepare("SELECT provider, verified_at AS verifiedAt, ciphertext, iv FROM encrypted_integrations WHERE installation_id = 'primary'").all<{ provider: IntegrationProvider; verifiedAt?: string | null; ciphertext?: string | null; iv?: string | null }>(),
     () => googleCalendarAuthorizationRecord(env),
   ));
-  const verified = new Map((records.results ?? []).map((item) => [item.provider, Boolean(item.verifiedAt)]));
-  const googleCalendarEnabled = Boolean(calendar?.enabled);
-  return response({ integrations: { ...Object.fromEntries([...integrationProviders].map((provider) => [provider, { enabled: Boolean(flags[integrationFlagColumns[provider]]), configured: Boolean(flags[integrationFlagColumns[provider]]) && Boolean(verified.get(provider)) }])), google_calendar: { enabled: googleCalendarEnabled, configured: googleCalendarEnabled && Boolean(calendar?.verifiedAt) } } });
+  const saved = new Map((records.results ?? []).map((item) => [item.provider, item]));
+  // N16: a provider that would otherwise be usable has its saved credentials tried once, as Integrations does, so
+  // credentials that cannot be read never show as configured on Operators' pages. Nothing is stored for "unreadable",
+  // so this is the only correct signal; it costs one small AES-GCM decrypt per enabled, verified provider (at most
+  // four, no query, well under a millisecond of CPU), and providers that are off or unverified are not tried.
+  // No credential leaves this function.
+  // The predicate is the Integrations card's, so an emptied or damaged value reads as unreadable on both. Without a usable
+  // integration key nothing can be read either: not configured, but not flagged, since saving again would not help.
+  const keyUsable = integrationKeyUsable(env.INTEGRATION_KEY);
+  const capability = async (enabled: boolean, verified: boolean, provider: IntegrationProvider | "google_calendar", ciphertext: string | null | undefined, iv: string | null | undefined) => {
+    const unreadable = enabled && verified && await integrationSecretUnreadable(env, provider, ciphertext, iv);
+    return { enabled, configured: enabled && verified && keyUsable && !unreadable, ...(unreadable ? { unreadable: true } : {}) };
+  };
+  const integrations: Record<string, Awaited<ReturnType<typeof capability>>> = {};
+  for (const provider of integrationProviders) { const item = saved.get(provider); integrations[provider] = await capability(Boolean(flags[integrationFlagColumns[provider]]), Boolean(item?.verifiedAt), provider, item?.ciphertext, item?.iv); }
+  integrations.google_calendar = await capability(Boolean(calendar?.enabled), Boolean(calendar?.verifiedAt), "google_calendar", calendar?.ciphertext, calendar?.iv);
+  return response({ integrations });
 }
 /**
  * N18: when Google is the only sign-in method, new credentials that Google rejects would lock every Admin out once their
@@ -233,17 +260,23 @@ export async function integrationConfiguration(request: Request, env: Env, provi
       // events to their meetings again, and setting up another one removes them like any change of server. The server
       // is read before the batch, so every statement applies only while the stored credentials are the ones read, as
       // for a save: credentials replaced meanwhile may be for another server, and nothing is removed under a wrong one.
+      // With credentials that cannot be read and no server recorded, the events cannot be named or removed: they stay
+      // linked to their meetings (discordCalendarLeave), and the response and audit entry say how many (N15 a).
       const record = await integrationRecord(env, "discord"); const still = discordCredentialsStill(record?.ciphertext ?? null); const leftAt = new Date().toISOString(); const held = `AND ${still.sql}`;
+      const server = await storedDiscordServer(env, record);
       const results = await db.batch([
         db.prepare(`SELECT ${still.sql} AS held`).bind(...still.values),
+        discordCalendarUnnamedEvents(db, leftAt, server, still),
         db.prepare(`DELETE FROM integration_verification_challenges WHERE installation_id = 'primary' AND provider = 'discord' ${held}`).bind(...still.values),
         db.prepare(`UPDATE installations SET discord_enabled = 0 WHERE id = 'primary' ${held}`).bind(...still.values),
         db.prepare(`UPDATE organization_settings SET discord_anomaly_reports_enabled = 0, discord_anomaly_reports_enabled_at = NULL WHERE installation_id = 'primary' ${held}`).bind(...still.values),
-        ...discordCalendarLeave(db, leftAt, await storedDiscordServer(env, record), still).statements, discordCalendarServerForget(db, still), ...calendarRemovalDisconnectStatements(db, "discord", leftAt, still),
+        ...discordCalendarLeave(db, leftAt, server, still).statements, discordCalendarServerForget(db, still), discordCalendarUnremovedClear(db, still), ...calendarRemovalDisconnectStatements(db, "discord", leftAt, still),
         // The credentials go last: until then every statement above still sees the ones this request read.
         db.prepare("DELETE FROM encrypted_integrations WHERE installation_id = 'primary' AND provider = 'discord' AND ciphertext IS ?").bind(record?.ciphertext ?? null),
       ]);
       if ((results[0] as D1Result<{ held?: number }> | undefined)?.results?.[0]?.held === 0) throw new HttpError(409, "The Discord credentials were changed by another request while the integration was being removed. Nothing was changed by this request. Reload the page and try again.");
+      const kept = Number((results[1] as D1Result<{ kept?: number }> | undefined)?.results?.[0]?.kept ?? 0);
+      if (kept > 0) { await writeAudit(db, principal, "integration.removed", "integration", provider, { calendarEventsKept: kept }); return response({ configured: false, provider, calendarEventsKept: kept }); }
     } else {
       // Removing Google is written only while an Admin can still sign in with a password, checked inside the write.
       const guard = provider === "google" ? ` AND ${passwordAdminExistsSql()}` : "";

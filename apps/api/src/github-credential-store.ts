@@ -56,6 +56,15 @@ export type CredentialOrigin = {
   selection: "stored" | "legacy" | "none";
   /** GitHub refused the pasted token the repository's contents when it was saved. */
   savedWithoutContents: boolean;
+  /**
+   * Earlier Worker secrets set again in Cloudflare after they were marked removed (by a workflow, or by hand), so Settings
+   * can say why they are not used. Names only, never values. Absent when there are none, and while a pasted token is in
+   * use, which serves both purposes so the earlier secrets have no bearing. A value left in place since the marker is
+   * not listed: the docs say only deleting it in Cloudflare removes it.
+   */
+  ignoredSecrets?: Array<"WEB_UPDATE_TOKEN" | "MODULE_SELECTION_TOKEN">;
+  /** What marked them: an Admin's Remove here, or the deletion of the installation (which leaves no pasted-token row). */
+  ignoredAfter?: "removal" | "deletion";
 };
 export class CredentialSaveError extends Error {
   readonly status: number; readonly code: string;
@@ -83,8 +92,30 @@ const cacheKey = (env: CredentialEnv) => JSON.stringify([env.INTEGRATION_KEY, ..
  * it writes nothing while an update has paused writes: the update controller's database must not change underneath it.
  */
 const copy = "INSERT INTO installation_github_credentials (installation_id, purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) SELECT 'primary', ?, ?, ?, ?, NULL, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1) ON CONFLICT(installation_id, purpose) DO UPDATE SET ciphertext = excluded.ciphertext, iv = excluded.iv, key_version = 1, expires_at = excluded.expires_at, verified_at = NULL, updated_at = excluded.updated_at, updated_by = NULL WHERE installation_github_credentials.ciphertext IS NOT NULL";
-/** A marker row for an earlier secret: removed, never used or copied again. Written only outside update maintenance. */
-export const markRemoved = "INSERT INTO installation_github_credentials (installation_id, purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) SELECT 'primary', ?, NULL, NULL, NULL, NULL, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1) ON CONFLICT(installation_id, purpose) DO UPDATE SET ciphertext = NULL, iv = NULL, expires_at = NULL, verified_at = NULL, updated_at = excluded.updated_at, updated_by = NULL";
+/**
+ * A marker row for an earlier secret: removed, never used or copied again. Written only outside update maintenance.
+ * Binds purpose, the fingerprint of the Worker secret beside it (markerFingerprint, kept in verified_at, which a marker
+ * otherwise leaves empty) and the time.
+ */
+export const markRemoved = "INSERT INTO installation_github_credentials (installation_id, purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) SELECT 'primary', ?, NULL, NULL, NULL, ?, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1) ON CONFLICT(installation_id, purpose) DO UPDATE SET ciphertext = NULL, iv = NULL, expires_at = NULL, verified_at = excluded.verified_at, updated_at = excluded.updated_at, updated_by = NULL";
+/**
+ * What a marker records about the Worker secret of its name when it is written, so a value set later can be told apart
+ * from the one left in place: "secret:none" when none was set, otherwise "secret:" and 48 hex digits of HMAC-SHA-256
+ * under INTEGRATION_KEY, which does not give the value back. null without a usable key: nothing is then reported.
+ */
+export async function markerFingerprint(value: string | undefined, key: string | undefined): Promise<string | null> {
+  if (!value) return "secret:none";
+  if (!integrationKeyUsable(key)) return null;
+  try {
+    const hmac = await crypto.subtle.importKey("raw", new TextEncoder().encode(`lancerlogin-github-marker:${key}`), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const digest = new Uint8Array(await crypto.subtle.sign("HMAC", hmac, new TextEncoder().encode(value)));
+    return `secret:${[...digest.slice(0, 24)].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  } catch { return null; }
+}
+/** The markers for both earlier secrets, each with its fingerprint: Remove, and the deletion of an installation. */
+export async function markRemovedStatements<S extends { bind(...values: unknown[]): S }>(database: { prepare(sql: string): S }, env: CredentialEnv, purposes: ReadonlyArray<"dispatch" | "selection">, now: string): Promise<S[]> {
+  return Promise.all(purposes.map(async (purpose) => database.prepare(markRemoved).bind(purpose, await markerFingerprint(env[legacy.find((entry) => entry.purpose === purpose)!.token], env.INTEGRATION_KEY), now)));
+}
 
 type Opened = { token: string; contents?: string };
 async function open(row: Row | undefined, key: string | undefined): Promise<Opened | undefined> {
@@ -118,6 +149,22 @@ async function earlier(env: CredentialEnv, database: Database, rows: Map<string,
 
 async function resolve(env: CredentialEnv, database: Database): Promise<Resolved> {
   const rows = await readRows(database);
+  const resolved = await resolveTokens(env, database, rows);
+  // Only a value that differs from the one beside the marker when it was written was set again; a marker without a
+  // fingerprint (written before they were recorded) says nothing, so nothing is reported for it.
+  if (resolved.githubCredential.source !== "stored") {
+    const ignored: NonNullable<CredentialOrigin["ignoredSecrets"]> = [];
+    for (const entry of legacy) {
+      const row = rows.get(entry.purpose); const value = env[entry.token];
+      if (!row || row.ciphertext !== null || !value || !row.verified_at?.startsWith("secret:")) continue;
+      const now = await markerFingerprint(value, env.INTEGRATION_KEY);
+      if (now !== null && now !== row.verified_at) ignored.push(entry.token);
+    }
+    if (ignored.length) { resolved.githubCredential.ignoredSecrets = ignored; resolved.githubCredential.ignoredAfter = rows.has("github") ? "removal" : "deletion"; }
+  }
+  return resolved;
+}
+async function resolveTokens(env: CredentialEnv, database: Database, rows: Map<string, Row>): Promise<Resolved> {
   const [dispatchSecret, selectionSecret] = legacy;
   const resolved: Resolved = { WEB_UPDATE_TOKEN: undefined, WEB_UPDATE_TOKEN_EXPIRES_AT: undefined, MODULE_SELECTION_TOKEN: undefined, MODULE_SELECTION_TOKEN_EXPIRES_AT: undefined, githubCredential: { source: "none", verifiedAt: null, removed: false, unreadable: false, selection: "none", savedWithoutContents: false } };
   const origin = resolved.githubCredential;
@@ -295,25 +342,42 @@ export async function removeGitHubCredential(env: CredentialEnv, actorId: string
   const current = await withGitHubCredentials(unresolved(env), { fresh: true });
   const keepSelection = current.githubCredential?.source === "stored" && current.githubCredential.selection === "legacy" && Boolean((await readRows(database)).get("selection")?.ciphertext);
   const now = new Date().toISOString();
-  await writeUnlessPaused(database, [null, null, null, null, now, actorId], [database.prepare(markRemoved).bind("dispatch", now), ...(keepSelection ? [] : [database.prepare(markRemoved).bind("selection", now)])]);
+  await writeUnlessPaused(database, [null, null, null, null, now, actorId], await markRemovedStatements(database, env, keepSelection ? ["dispatch"] : ["dispatch", "selection"], now));
   return { moduleChanges: keepSelection ? "kept" : "removed" };
 }
 
-/** One contents re-probe per isolate a minute for a saved token, unless an Admin asked (Check again). */
+/**
+ * One contents re-probe per isolate a minute for a saved token, whoever asks: the automatic re-check before a module
+ * change and Check again alike, so repeated clicks cannot ask GitHub more often.
+ */
+const contentsProbeIntervalMs = 60_000;
 let lastContentsProbe: { ciphertext: string; at: number } | undefined;
+/**
+ * When the contents re-probe may next ask GitHub about the saved token (a past time when it may now), or null when it
+ * would not ask at all: no pasted token saved without Contents. One D1 read.
+ */
+export async function contentsRecheckAvailableAt(env: CredentialEnv): Promise<number | null> {
+  try {
+    const database = env.DB; if (!database || !integrationKeyUsable(env.INTEGRATION_KEY)) return null;
+    const pasted = (await readRows(database)).get("github");
+    if (!pasted?.ciphertext || (await open(pasted, env.INTEGRATION_KEY))?.contents !== "refused") return null;
+    return lastContentsProbe?.ciphertext === pasted.ciphertext ? lastContentsProbe.at + contentsProbeIntervalMs : 0;
+  } catch { return null; }
+}
 /**
  * A pasted token that was saved without access to the repository's contents: asks GitHub again, because the owner can
  * add Contents to it without pasting. When GitHub no longer refuses and the transition guard allows it (no
- * upgrade-web.yml in the repository), records that, so the token serves module changes too. At most two GitHub reads.
- * Returns whether the state changed; never throws.
+ * upgrade-web.yml in the repository), records that, so the token serves module changes too, and audits it in the same
+ * batch (actorId: the Admin whose request asked, if any; never the token or its ciphertext). At most two GitHub reads,
+ * at most once a minute per isolate. Returns whether the state changed; never throws.
  */
-export async function refreshContentsAccess(env: CredentialEnv, { force = false }: { force?: boolean } = {}): Promise<boolean> {
+export async function refreshContentsAccess(env: CredentialEnv, { actorId }: { actorId?: string } = {}): Promise<boolean> {
   try {
     const database = env.DB; if (!database || !integrationKeyUsable(env.INTEGRATION_KEY)) return false;
     const pasted = (await readRows(database)).get("github");
     const opened = await open(pasted, env.INTEGRATION_KEY);
     if (!pasted?.ciphertext || !opened || opened.contents !== "refused") return false;
-    if (!force && lastContentsProbe?.ciphertext === pasted.ciphertext && Date.now() - lastContentsProbe.at < 60_000) return false;
+    if (lastContentsProbe?.ciphertext === pasted.ciphertext && Date.now() - lastContentsProbe.at < contentsProbeIntervalMs) return false;
     lastContentsProbe = { ciphertext: pasted.ciphertext, at: Date.now() };
     const repo = repository(env);
     // Only GitHub's refusal (403) shows a token without Contents; a missing file (404) is an answer from a token with it.
@@ -321,10 +385,17 @@ export async function refreshContentsAccess(env: CredentialEnv, { force = false 
     if (probe.status !== 200 && probe.status !== 404) return false;
     await requireNoEarlierWorkflow(env, opened.token);
     const sealed = await encryptIntegration({ token: opened.token }, env.INTEGRATION_KEY);
-    // updated_at stays, so this is not audited as an Admin's save; the old ciphertext must still be the one read.
-    const changed = await database.prepare(`UPDATE installation_github_credentials SET ciphertext = ?, iv = ? WHERE installation_id = 'primary' AND purpose = 'github' AND ciphertext = ? AND NOT EXISTS (${paused}) RETURNING purpose`).bind(sealed.ciphertext, sealed.iv, pasted.ciphertext).all();
+    // updated_at stays, so the table's trigger does not audit this as an Admin's save; the old ciphertext must still be
+    // the one read. The record of the re-seal is written only if the re-seal was: it is keyed on the new ciphertext,
+    // which is unique (a fresh IV), and is in the same batch, so neither can land without the other.
+    const now = new Date().toISOString();
+    const statements = [
+      database.prepare(`UPDATE installation_github_credentials SET ciphertext = ?, iv = ? WHERE installation_id = 'primary' AND purpose = 'github' AND ciphertext = ? AND NOT EXISTS (${paused}) RETURNING purpose`).bind(sealed.ciphertext, sealed.iv, pasted.ciphertext),
+      database.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', (SELECT id FROM users WHERE id = ?), 'web_update.credential_contents_recorded', 'github_credential', 'github', json_object('contents', 'readable'), ? WHERE EXISTS (SELECT 1 FROM installations WHERE id = 'primary') AND EXISTS (SELECT 1 FROM installation_github_credentials WHERE installation_id = 'primary' AND purpose = 'github' AND ciphertext = ?)").bind(`github-credential:${crypto.randomUUID()}`, actorId ?? null, now, sealed.ciphertext),
+    ];
+    const changed = database.batch ? (await database.batch(statements))[0] as Result | undefined : await (async () => { const result = await statements[0]!.all(); await statements[1]!.run(); return result; })();
     invalidateGitHubCredentials(database);
-    if (!changed.results?.length) return false;
+    if (!changed?.results?.length) return false;
     observeContentsAccess(opened.token, true);
     return true;
   } catch { return false; }

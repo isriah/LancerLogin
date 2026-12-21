@@ -98,6 +98,17 @@ export function parseModuleSource(value: unknown, moduleId: string, allowFileSou
   return url;
 }
 
+/**
+ * Whether two repository URLs name the same repository: compared ignoring case, the protocol, and a trailing `.git` or
+ * slash, so https://GitHub.com/Owner/Repo.git and github.com/owner/repo are the same. Used to tell whether a module comes
+ * from the repository LancerLogin knows for it.
+ */
+export function sameRepository(left: string, right: string): boolean {
+  const key = (value: string) => value.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  const a = key(left); const b = key(right);
+  return a.length > 0 && a === b;
+}
+
 /** Serialize a selection exactly as the dashboard commits it: stable key order, two-space indent, trailing newline. */
 export function serializeSelection(document: { modules: readonly SelectionEntry[]; officialModules?: boolean }): string {
   const value: Record<string, unknown> = { format: 1 };

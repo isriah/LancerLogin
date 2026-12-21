@@ -11,9 +11,11 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { Stop, buildPhase, launch, launchEnvironment, launchRequest, launcherSecrets, pluginTokenVariable, releaseTag, resolveRelease, withoutSecrets } from "../scripts/launch.mjs";
+import { Stop, apiBuildDirectory, buildPhase, launch, launchEnvironment, launchRequest, launcherSecrets, pluginTokenVariable, releaseTag, resolveRelease, windowsRefusal, withoutSecrets } from "../scripts/launch.mjs";
 import { checkUpdateCredential, configuredRelease, deployedState, installedRelease, provisionDeploy, provisionPreflight, provisionSummary, verifyDeployment } from "../scripts/provision.mjs";
 import { createLiveUpgradeIO, discoverInstallationResources, executeWebUpgrade, upgradeHelp, validateUpgradeEnvironment } from "../scripts/run-web-upgrade.mjs";
+import * as moduleCheck from "../scripts/check-provision-modules.mjs";
+import * as updater from "../scripts/run-web-upgrade.mjs";
 import { rehearseLauncherPhases } from "../scripts/rehearse-web-upgrade.mjs";
 import { findShell, requireTool, toolSkip } from "./fixtures/host-tools.mjs";
 
@@ -114,6 +116,9 @@ test("the launcher gives secrets only to preflight and deploy, and only the plug
   assert.deepEqual(secretsIn(phase("deploy")), cloud);
   assert.deepEqual(secretsIn(phase("build")), [pluginTokenVariable]);
   for (const step of steps) if (!/launch\.mjs (preflight|build|deploy)$/m.test(step)) assert.deepEqual(secretsIn(step), [], step.split("\n")[0]);
+  // The job's own token (contents: read) reaches only preflight, for its public release reads (ledger N53 b).
+  assert.deepEqual(steps.filter((step) => /github\.token/.test(step)), [phase("preflight")]);
+  assert.match(phase("preflight"), /GH_TOKEN: \$\{\{ github\.token \}\}/);
   // Every phase is told the tag and commit the verification step printed, and nothing else decides them.
   for (const name of ["preflight", "build", "deploy"]) assert.match(phase(name), /LANCERLOGIN_RELEASE_TAG: \$\{\{ steps\.release\.outputs\.tag \}\}\n\s+LANCERLOGIN_RELEASE_SHA: \$\{\{ steps\.release\.outputs\.sha \}\}/, name);
   // Every secret the launcher names is one launch.mjs knows to keep from children, and the other way round.
@@ -311,11 +316,13 @@ test("no child of the build phase receives a secret, for an installation and for
     const env = launchEnvironment(launcherEnv({ ...hostile, LANCERLOGIN_OPERATION: operation, ...(operation === "update" ? { LANCERLOGIN_RELEASE: "v2.1.0", LANCERLOGIN_REQUEST_ID: "11111111-1111-1111-1111-111111111111" } : {}) }));
     const upgrade = { firstPartyModuleIds: async () => ["first"], followedListFile: "followed-modules.resolved.json", composeUpdateModules: async ({ environment, selectionPath, officialModulesPath, followedModulesPath }) => { children.push({ child: "compose", env: environment, selectionPath, officialModulesPath, followedModulesPath }); return ["plugin"]; } };
     const built = await buildPhase(env, launchRequest(env), { upgrade, exists: (path) => path.endsWith("lancerlogin.modules.json"), run: async (program, args, options) => { children.push({ child: [program, ...args].join(" "), env: options.env }); } });
-    const names = children.map(({ child }) => child.replace(process.execPath, "node").replace(/^npm\.cmd/, "npm"));
+    const names = children.map(({ child }) => child.replace(process.execPath, "node"));
     const selection = resolve("../deployment-control/lancerlogin.modules.json");
+    // Wrangler resolves a relative --outdir from the config's folder, so the bundle check is given the absolute folder.
+    const apiBuild = `node node_modules/wrangler/bin/wrangler.js deploy --dry-run --outdir ${resolve(".provision/api-build")} --config .provision/wrangler.json`;
     assert.deepEqual(names, operation === "update"
-      ? ["npm ci --no-audit", "compose", "npm --workspace @lancerlogin/dashboard run build", "node node_modules/wrangler/bin/wrangler.js deploy --dry-run --outdir .provision/api-build --config .provision/wrangler.json"]
-      : ["npm ci --no-audit", `node scripts/compose-modules.mjs --follow-releases --selection ${selection}`, "npm --workspace @lancerlogin/dashboard run build", "node node_modules/wrangler/bin/wrangler.js deploy --dry-run --outdir .provision/api-build --config .provision/wrangler.json"], operation);
+      ? ["npm ci --no-audit", "compose", "npm --workspace @lancerlogin/dashboard run build", apiBuild]
+      : ["npm ci --no-audit", `node scripts/compose-modules.mjs --follow-releases --selection ${selection}`, "npm --workspace @lancerlogin/dashboard run build", apiBuild], operation);
     for (const [index, { child, env: childEnv }] of children.entries()) {
       // Composition alone gets the optional read-only plugin token, to fetch private plugins.
       assert.deepEqual(leaked(childEnv), index === 1 ? [pluginTokenVariable] : [], `${operation}: ${child}`);
@@ -343,6 +350,46 @@ test("no child of the build phase receives a secret, for an installation and for
   assert.doesNotMatch(body, /process\.env/);
 });
 
+/** Node options that make the child report another process.platform, so the entry's platform check runs on any host. */
+const asPlatform = (platform) => process.platform === platform ? [] : ["--import", `data:text/javascript,${encodeURIComponent(`Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });`)}`];
+
+test("on Windows the entry stops at once with one line instead of a spawn error", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lancerlogin-launcher-windows-"));
+  try {
+    for (const phase of ["resolve", "preflight", "build", "deploy"]) {
+      const result = spawnSync(process.execPath, [...asPlatform("win32"), join(repositoryRoot, "scripts/launch.mjs"), phase], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 60_000, env: launcherEnv({ SystemRoot: process.env.SystemRoot ?? "" }) });
+      assert.equal(result.status, 1, phase);
+      assert.equal(result.stderr, `${windowsRefusal}\n`, phase);
+      assert.equal(result.stdout, "", phase);
+    }
+    assert.match(windowsRefusal, /^[^\n]+ cannot run on Windows\.$/);
+    assert.equal(existsSync(join(root, ".provision")), false, "nothing ran");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("the build phase's API bundle check is written to .provision/api-build in its checkout", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lancerlogin-launcher-api-build-"));
+  try {
+    await mkdir(join(root, ".provision"), { recursive: true });
+    await writeFile(join(root, "worker.js"), "export default { fetch() { return new Response(\"synthetic\"); } };\n");
+    await writeFile(join(root, ".provision/wrangler.json"), JSON.stringify({ name: "synthetic-api", main: "../worker.js", compatibility_date: "2025-01-01" }));
+    const env = launchEnvironment(launcherEnv());
+    const children = [];
+    // Only the bundle check runs for real, with this checkout's Wrangler, in the phase's working directory.
+    await buildPhase(env, launchRequest(env), { root, exists: () => false, run: async (program, args, options) => {
+      children.push({ args, cwd: options.cwd });
+      if (options.label !== "api_build") return;
+      const result = spawnSync(program, [join(repositoryRoot, args[0]), ...args.slice(1)], { cwd: options.cwd, encoding: "utf8", windowsHide: true, timeout: 120_000, env: { ...options.env, CI: "true", WRANGLER_SEND_METRICS: "false" } });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    } });
+    const build = children.at(-1);
+    assert.equal(build.cwd, root);
+    assert.equal(build.args[build.args.indexOf("--outdir") + 1], resolve(root, apiBuildDirectory));
+    assert.ok(existsSync(join(root, ".provision/api-build/worker.js")), "the bundle is in .provision/api-build");
+    assert.equal(existsSync(join(root, ".provision/.provision")), false, "not in .provision/.provision");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("the phases run in order through the launcher, and the synthetic rehearsal passes through them", async () => {
   const cases = await rehearseLauncherPhases();
   assert.deepEqual(cases.map((entry) => entry.synthetic), [true, true]);
@@ -352,7 +399,8 @@ test("the phases run in order through the launcher, and the synthetic rehearsal 
   const root = await mkdtemp(join(tmpdir(), "lancerlogin-launcher-order-"));
   try {
     await writeFile(join(root, "package.json"), JSON.stringify({ version: "2.1.0" }));
-    const entry = (phase, values = {}) => spawnSync(process.execPath, [join(repositoryRoot, "scripts/launch.mjs"), phase], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 60_000, env: launcherEnv({ SystemRoot: process.env.SystemRoot ?? "", ...values }) });
+    // On a Windows host the entry is run as on the Linux runner, past its Windows refusal.
+    const entry = (phase, values = {}) => spawnSync(process.execPath, [...asPlatform("linux"), join(repositoryRoot, "scripts/launch.mjs"), phase], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 60_000, env: launcherEnv({ SystemRoot: process.env.SystemRoot ?? "", ...values }) });
     for (const phase of ["build", "deploy"]) { const result = entry(phase); assert.equal(result.status, 1, phase); assert.match(result.stdout, /^::error title=launch_phase_out_of_order::/m, phase); }
     const identity = entry("preflight", { LANCERLOGIN_RELEASE_TAG: "v2.0.9" });
     assert.equal(identity.status, 1); assert.match(identity.stdout, /^::error title=release_identity_mismatch::Selected tag v2\.0\.9 does not match package version v2\.1\.0/m);
@@ -509,7 +557,7 @@ const healthOf = (version, extra = {}) => ({ service: "lancerlogin-api", ok: tru
 function syntheticAccount(initial = {}) {
   const state = { database: false, pages: false, pagesAddress: `${slug}-dashboard.pages.dev`, worker: false, secrets: [], installed: undefined, track: "beta", trackTable: true, admin: false, adminTable: true, health: "from-installed", subdomain: "account", tokens: {}, workflows: { "upgrade-web.yml": "active" }, patch: 200, ...initial };
   const requests = []; const children = []; const log = [];
-  const settings = () => ({ bindings: [{ name: "DB", type: "d1", id: databaseId }, ...(state.installed ? [{ name: "RELEASE_VERSION", type: "plain_text", text: state.installed }] : [])] });
+  const settings = () => ({ bindings: [{ name: "DB", type: "d1", id: databaseId }, ...(state.installed ? [{ name: "RELEASE_VERSION", type: "plain_text", text: state.installed }] : []), ...(state.bindings ?? [])] });
   const request = async (url, init = {}) => {
     url = String(url); const method = init.method ?? "GET"; requests.push({ url, method, init });
     if (url.startsWith("https://api.github.com/repos/example/private-install")) {
@@ -541,9 +589,12 @@ function syntheticAccount(initial = {}) {
     if (path === `/workers/scripts/${slug}-api/settings`) return state.worker ? result(settings()) : new Response(null, { status: 404 });
     if (path === `/workers/scripts/${slug}-api/secrets`) return result(state.secrets.map((name) => ({ name, type: "secret_text" })));
     if (path === `/d1/database/${databaseId}/query`) {
-      const { sql } = JSON.parse(init.body); assert.match(sql, /^SELECT /, "provisioning only reads D1 itself");
+      const { sql, params = [] } = JSON.parse(init.body); assert.match(sql, /^SELECT /, "provisioning only reads D1 itself");
       const rows = /name = 'installation_update_settings'/.test(sql) ? [{ tables: state.trackTable ? 1 : 0 }] : /FROM installation_update_settings/.test(sql) ? [{ update_channel: state.track }]
-        : /name = 'installations'/.test(sql) ? [{ tables: state.adminTable ? 1 : 0 }] : /FROM installations/.test(sql) ? [{ installations: state.admin ? 1 : 0 }] : undefined;
+        : /name = 'installations'/.test(sql) ? [{ tables: state.adminTable ? 1 : 0 }] : /FROM installations/.test(sql) ? [{ installations: state.admin ? 1 : 0 }]
+        // The module-drop check (extracted-modules.ts): the table list, then one count per module the build would drop.
+        : sql === "SELECT name FROM sqlite_master WHERE type = 'table'" ? ["carpool_plans", "hours_entries", "platform_modules"].map((name) => ({ name }))
+        : / AS used$/.test(sql) ? [{ used: state.moduleUse?.[params[0]] ?? 0 }] : undefined;
       assert.ok(rows, sql);
       return result([{ success: true, results: rows }]);
     }
@@ -750,7 +801,7 @@ test("an unusable optional token never blocks resume or upgrade, and stops creat
   };
   const ready = await check("upgrade", { "dispatch-token": { expires: "2099-11-05 00:00:00 UTC" } });
   assert.deepEqual(ready.credential, { state: "configured", selection: "missing" });
-  assert.match(ready.log, /The dashboard update token expires 2099-11-05T00:00:00\.000Z\./);
+  assert.match(ready.log, /The GitHub token expires 2099-11-05T00:00:00\.000Z\./);
   // The launcher by itself is an update workflow the token can start.
   assert.deepEqual((await check("upgrade", {}, {}, { "lancerlogin.yml": "active" })).credential, { state: "configured", selection: "missing" });
   const cases = [
@@ -799,7 +850,7 @@ test("an unusable optional token never blocks resume or upgrade, and stops creat
     assert.equal(skippedDispatch.children.some((child) => child.command.includes("refresh-web-update-credential")), false);
   });
   const summary = provisionSummary({ operation: "upgrade", tag: "v2.1.0", slug, repository: "example/private-install", apiUrl: "https://example-club-api.account.workers.dev", dashboardUrl: "https://example-club-dashboard.pages.dev", databaseId, admin: "exists", credential: { state: "skipped", reason: "dispatch_credential_rejected" } }).join("\n");
-  assert.match(summary, /### Dashboard update token not installed\n\n`LANCERLOGIN_WEB_UPDATE_TOKEN` is set but could not be used \(`dispatch_credential_rejected`\)/);
+  assert.match(summary, /### GitHub token not installed\n\n`LANCERLOGIN_WEB_UPDATE_TOKEN` is set but could not be used \(`dispatch_credential_rejected`\)/);
 });
 
 test("the health check after a deployment waits for the release just deployed and names what answered instead", async () => {
@@ -818,16 +869,16 @@ test("the health check after a deployment waits for the release just deployed an
   await assert.rejects(verifyDeployment({ ...target, operation: "create" }, syntheticAccount({ health: "down" }).io), (error) => /with the operation resume and the same slug/.test(error.detail));
 });
 
-test("an upgrade or resume never takes a plugin below the commit the installation runs, and GitHub failing never stops it", async () => {
+test("an upgrade or resume never takes a plugin below the commit the installation runs, nor composes it again unchecked", async () => {
   const source = "https://github.com/example/lancerlogin-carpool.git"; const outreach = "https://github.com/example/lancerlogin-outreach.git";
   const start = "a".repeat(40); const installedCommit = "b".repeat(40); const newest = "c".repeat(40);
   const pkg = (moduleId, version) => ({ encoding: "base64", content: Buffer.from(JSON.stringify({ version, lancerlogin: { moduleId, contract: 1, core: ">=2.0.0-beta.1 <3.0.0" } })).toString("base64") });
   const versions = { [start]: "1.0.0", [installedCommit]: "1.1.0", [newest]: "1.2.0" };
-  const run = (operation, { github = "up", health = {} } = {}) => inCheckout(async (root) => {
+  const run = (operation, { github = "up", health = {}, bindings = [] } = {}) => inCheckout(async (root) => {
     await mkdir(join(root, "scripts")); await writeFile(join(root, "scripts/official-modules.json"), JSON.stringify({ format: 1, status: "active", modules: [{ id: "hour-tracking", source: outreach, commit: start }] }));
     const selectionPath = join(root, "lancerlogin.modules.json");
     await writeFile(selectionPath, JSON.stringify({ format: 1, modules: [{ id: "carpool", source, follow: "stable", commit: start }, { id: "held", source: "https://github.com/example/held.git", commit: start }] }));
-    const account = syntheticAccount(operation === "create" ? {} : existingInstallation({ health: { ...healthOf("2.0.1"), ...health } }));
+    const account = syntheticAccount(operation === "create" ? {} : existingInstallation({ health: { ...healthOf("2.0.1"), ...health }, bindings }));
     const asked = [];
     const request = async (url, init = {}) => {
       url = String(url);
@@ -841,6 +892,7 @@ test("an upgrade or resume never takes a plugin below the commit the installatio
       if (path === "/commits/v1.2.0") return Response.json({ sha: newest });
       if (path === "/commits/v1.1.0") return Response.json({ sha: installedCommit });
       if (path === "/commits/v1.0.0") return Response.json({ sha: start });
+      if (path === "/releases/tags/v1.1.0") return Response.json({ tag_name: "v1.1.0", draft: false, prerelease: false, immutable: true });
       if (path === "/contents/package.json") return Response.json(pkg(moduleId, versions[searchParams.get("ref")]));
       if (path.startsWith("/compare/")) return Response.json({ status: "ahead" });
       return new Response(null, { status: 404 });
@@ -859,18 +911,37 @@ test("an upgrade or resume never takes a plugin below the commit the installatio
     assert.equal(moved.official, newest); assert.deepEqual(moved.followed, [{ id: "carpool", source, commit: newest }]);
     // The workflow's own token goes with these public reads, to api.github.com only.
     assert.ok(moved.asked.length > 0 && moved.asked.every(({ authorization }) => authorization === "Bearer ghs_synthetic0123456789abcdef"));
-    // GitHub down, or the repositories gone: the commits the installation runs are composed, and the run goes on.
-    for (const github of ["down", "gone"]) {
-      const kept = await run(operation, { github, health: running });
-      assert.equal(kept.official, installedCommit, `${operation} ${github}`); assert.deepEqual(kept.followed, [{ id: "carpool", source, commit: installedCommit }]);
-      assert.match(kept.log, /GitHub could not be read for it; composing the installed commit b{40}/);
-    }
-    // Only an older release is published now (the newer ones were withdrawn): still the installed commit.
+    // N53 (e): GitHub down, or the repositories gone: the installed release cannot be checked again and the floor is
+    // older, so the run stops before any change instead of composing either.
+    for (const github of ["down", "gone"]) await assert.rejects(run(operation, { github, health: running }), stopped("plugin_installed_unreadable"), `${operation} ${github}`);
+    // Only an older release is published now (the newer ones were withdrawn): still the installed commit, once its own
+    // release passes the checks a recorded release gets.
     const older = await run(operation, { github: "older", health: running });
     assert.equal(older.official, installedCommit); assert.deepEqual(older.followed, [{ id: "carpool", source, commit: installedCommit }]);
+    assert.ok(older.asked.some(({ url }) => url.endsWith("/releases/tags/v1.1.0")));
+    // N53 (f): a Worker deployed by this release lists only official plugins on /health; the followed plugin's commit is
+    // read from the Worker's settings, with the account's Cloudflare credential.
+    const { pluginCommitVariables } = await import("../scripts/official-module-releases.mjs");
+    const recorded = Object.entries(pluginCommitVariables({ "hour-tracking": { source: outreach, commit: installedCommit, official: true, floor: start }, carpool: { source, commit: installedCommit, selected: true, floor: start } })).map(([name, text]) => ({ name, type: "plain_text", text }));
+    const officialOnly = { pluginCommits: { "hour-tracking": running.pluginCommits["hour-tracking"] }, pluginCommitsRecorded: true };
+    const fromSettings = await run(operation, { github: "older", health: officialOnly, bindings: recorded });
+    assert.equal(fromSettings.official, installedCommit); assert.deepEqual(fromSettings.followed, [{ id: "carpool", source, commit: installedCommit }]);
+    // Recorded with verified commits, they are kept when GitHub is down: an outage does not block a normal run.
+    const verifiedRecorded = Object.entries(pluginCommitVariables({ "hour-tracking": { source: outreach, commit: installedCommit, official: true, floor: start }, carpool: { source, commit: installedCommit, selected: true, floor: start } }, { verified: true })).map(([name, text]) => ({ name, type: "plain_text", text }));
+    const outage = await run(operation, { github: "down", health: officialOnly, bindings: verifiedRecorded });
+    assert.equal(outage.official, installedCommit); assert.deepEqual(outage.followed, [{ id: "carpool", source, commit: installedCommit }]);
+    // The Worker says they are recorded but the settings do not have them: stop, rather than lose the followed plugin.
+    await assert.rejects(run(operation, { github: "older", health: officialOnly }), stopped("plugin_commits_unreadable"));
+    // N53 review 1: a Worker of this release with no variables (provision-template.yml), or with variables left from
+    // another build, says pluginCommitsRecorded: false and lists every plugin on /health, which is what is read.
+    const leftOver = [{ name: "PLUGIN_COMMITS_1", type: "plain_text", text: JSON.stringify({ carpool: { commit: start, sourceHash: hash(source), floor: start } }) }];
+    for (const bindings of [[], leftOver]) {
+      const listed = await run(operation, { github: "older", health: { ...running, pluginCommitsRecorded: false }, bindings });
+      assert.equal(listed.official, installedCommit); assert.deepEqual(listed.followed, [{ id: "carpool", source, commit: installedCommit }]);
+    }
     // The module ran from another repository (a fork) before the selection named this one: nothing of it is kept, with
     // GitHub answering or not.
-    const fromFork = { pluginCommits: { "hour-tracking": running.pluginCommits["hour-tracking"], carpool: { commit: installedCommit, sourceHash: hash("https://github.com/other/fork.git"), floor: start } } };
+    const fromFork = { pluginCommits: { "hour-tracking": { commit: start, sourceHash: hash(outreach), floor: start }, carpool: { commit: installedCommit, sourceHash: hash("https://github.com/other/fork.git"), floor: start } } };
     assert.deepEqual((await run(operation, { github: "down", health: fromFork })).followed, []);
     assert.deepEqual((await run(operation, { health: fromFork })).followed, [{ id: "carpool", source, commit: newest }]);
     // A Worker from before the field reports no commits: the behaviour before it, the shipped and starting commits.
@@ -894,4 +965,98 @@ test("the build phase composes the plugin releases preflight resolved, and resol
   assert.equal(await commands(() => true), `scripts/compose-modules.mjs --official-list ${official} --followed-list ${followed} --selection ${resolve("../deployment-control/lancerlogin.modules.json")}`);
   assert.equal(await commands((path) => path.endsWith("lancerlogin.modules.json")), `scripts/compose-modules.mjs --follow-releases --selection ${resolve("../deployment-control/lancerlogin.modules.json")}`);
   assert.equal(await commands((path) => path === official), "scripts/compose-modules.mjs --follow-releases", "one list without the other is not used");
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The module-drop check runs in preflight, before npm ci and the builds, and again at the start of deploy.
+
+const shippedOfficial = { format: 1, status: "active", modules: [{ id: "hour-tracking", source: "https://github.com/example/lancerlogin-outreach.git", commit: "a".repeat(40) }] };
+const carpoolEntry = { id: "carpool", source: "https://github.com/example/lancerlogin-carpool.git", commit: "c".repeat(40) };
+
+test("an upgrade that would drop a module in use is refused in preflight before any build, and deploy still refuses it", async () => {
+  await inCheckout(async (root) => {
+    await mkdir(join(root, "scripts")); await writeFile(join(root, "scripts/official-modules.json"), JSON.stringify(shippedOfficial));
+    await mkdir(join(root, "apps/dashboard/dist"), { recursive: true });
+    // No selection file: the build composes the official modules alone, so Carpool, which the installation uses, would be dropped.
+    const selectionPath = join(root, "control/lancerlogin.modules.json");
+    const account = syntheticAccount(existingInstallation({ moduleUse: { carpool: 2 } }));
+    // The plugins' GitHub releases cannot be read here, so the shipped commits are composed.
+    const request = async (url, init) => String(url).startsWith("https://api.github.com/") ? new Response(null, { status: 404 }) : account.io.request(url, init);
+    const io = { ...account.io, request, releases: { root, selectionPath, directory: ".provision" } };
+    // scripts/check-provision-modules.mjs in-process, as its main() runs it in deploy: the modules composition recorded, against the installation's D1.
+    const checked = [];
+    io.run = async (program, args, options = {}) => {
+      if (args[0] === "scripts/check-provision-modules.mjs") {
+        const refusal = await moduleCheck.moduleDropRefusal({ composed: await moduleCheck.composedModuleIds(), query: moduleCheck.d1Query({ accountId: options.env.CLOUDFLARE_ACCOUNT_ID, apiToken: options.env.CLOUDFLARE_API_TOKEN, databaseId, request }) });
+        checked.push(refusal);
+        if (refusal) throw new Error("script_failed");
+      }
+      return account.io.run(program, args, options);
+    };
+    const builds = [];
+    const deps = { root, exists: () => false, run: async (program, args) => { builds.push(args.join(" ")); return ""; },
+      provision: { provisionPreflight: (env, launched) => provisionPreflight(env, launched, io), provisionDeploy: (env, launched) => provisionDeploy(env, launched, io) } };
+    const env = launcherEnv({ ...allSecrets, LANCERLOGIN_SETUP_CODE: "", LANCERLOGIN_WEB_UPDATE_TOKEN: "", LANCERLOGIN_MODULE_SELECTION_TOKEN: "", LANCERLOGIN_PLUGIN_TOKEN: "" });
+
+    let refused;
+    await assert.rejects(launch("preflight", env, deps), (error) => { refused = error; return stopped("module_migration_required")(error); });
+    assert.match(refused.detail, /^Upgrade refused before any change: Carpool \(carpool\) is in use and now a separate plugin that this build does not include\. Add the module's plugin entry .* to lancerlogin\.modules\.json/);
+    // Nothing was installed, composed or built, and the build phase cannot start without a finished preflight.
+    await assert.rejects(launch("build", env, deps), stopped("launch_phase_out_of_order"));
+    assert.deepEqual(builds, [], "no build command ran");
+    assert.equal(account.children.length, 0);
+    assert.equal(account.requests.every((entry) => entry.method === "GET" || entry.url.endsWith("/query")), true, "preflight only reads");
+    assert.equal(existsSync(join(root, ".provision/launch-state.json")), false);
+
+    // Carpool is disabled and its data deleted: preflight passes and the build runs.
+    account.state.moduleUse = {};
+    await launch("preflight", env, deps);
+    await launch("build", env, deps);
+    assert.equal(builds[0], "ci --no-audit", "the build phase ran");
+    // Composition recorded the official modules alone. Carpool is used again before deploy: deploy refuses, with the same code and text.
+    await writeFile(join(root, ".provision/module-migrations.json"), JSON.stringify({ format: 1, modules: [{ id: "hour-tracking" }] }));
+    account.state.moduleUse = { carpool: 1 };
+    await assert.rejects(launch("deploy", env, deps), { message: "script_failed" });
+    assert.deepEqual(checked, [{ code: refused.code, message: refused.detail }]);
+    assert.equal(account.children.length, 0, "nothing was migrated or deployed");
+    // Unused again: deploy runs the check first, then the changes.
+    account.state.moduleUse = {};
+    await launch("deploy", env, deps);
+    assert.deepEqual(checked.at(-1), undefined);
+    assert.equal(account.children[0].command, "scripts/check-provision-modules.mjs");
+    assert.ok(account.children.some((child) => child.command === "wrangler deploy --config .provision/wrangler.json"));
+  });
+});
+
+test("a dashboard update that would drop a module in use fails its request in preflight before any build, and again at deploy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lancerlogin-planned-modules-"));
+  try {
+    await mkdir(join(root, "scripts")); await writeFile(join(root, "scripts/official-modules.json"), JSON.stringify(shippedOfficial));
+    const selectionPath = join(root, "lancerlogin.modules.json");
+    let carpoolRows = 2;
+    const query = async (sql, params = []) => {
+      if (sql === "SELECT name FROM sqlite_master WHERE type = 'table'") return ["carpool_plans", "platform_modules"].map((name) => ({ name }));
+      if (/ AS used$/.test(sql)) return [{ used: params[0] === "carpool" ? carpoolRows : 0 }];
+      assert.fail(`unexpected query ${sql}`);
+    };
+    const records = []; const record = async (code) => { records.push(code); };
+    // Without a selection, only the official modules would be composed: the unclaimed request fails with the code the dashboard explains.
+    await assert.rejects(updater.plannedModuleGuard({ selectionPath, source: root, query, record }), { message: "module_migration_required" });
+    assert.deepEqual(records, ["module_migration_required:carpool"]);
+    // A selection that keeps Carpool's plugin refuses nothing.
+    await writeFile(selectionPath, JSON.stringify({ format: 1, modules: [carpoolEntry] }));
+    await updater.plannedModuleGuard({ selectionPath, source: root, query, record });
+    assert.equal(records.length, 1);
+    // An unreadable selection is composition's to refuse; the check then runs at deploy.
+    await writeFile(selectionPath, "{"); const lines = [];
+    await updater.plannedModuleGuard({ selectionPath, source: root, query, record, log: (line) => lines.push(line) });
+    assert.equal(records.length, 1); assert.match(lines.join("\n"), /runs at the start of deploy/);
+    // Deploy: composition left Carpool out, so the request fails with the same code.
+    carpoolRows = 1;
+    await assert.rejects(updater.preflightModules({ pinnedSelectionSha: null, selectionPath, compose: async () => ["hour-tracking"], query, refuse: record }), { message: "module_migration_required" });
+    assert.deepEqual(records, ["module_migration_required:carpool", "module_migration_required:carpool"]);
+    // The launcher's preflight phase (inspect) runs the guard; deploy (preflight with the prebuilt modules) runs preflightModules.
+    const source = readFileSync(join(repositoryRoot, "scripts/run-web-upgrade.mjs"), "utf8");
+    assert.match(source.slice(source.indexOf("    async inspect() {"), source.indexOf("    async preflight() {")), /await plannedModuleGuard\(\{ selectionPath: selection, source,/);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

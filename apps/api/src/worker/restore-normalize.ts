@@ -187,6 +187,12 @@ export function normalizeStagedPart(table: BackupTable, rows: unknown[], source:
   return { payload: stagedPayload(table, tableColumns[table], normalized.rows), paused: normalized.paused };
 }
 
+/**
+ * Tables that no longer exist (ledger N31). The fingerprint relay tables were dropped in migration 0122. Attendance never
+ * exported them, but a backup file that names them, with or without rows, restores without them instead of being refused.
+ */
+export const retiredBackupTables: ReadonlySet<string> = new Set(["kiosk_fingerprint_sync", "kiosk_fingerprint_keys", "kiosk_fingerprint_deliveries"]);
+
 export function normalizeBackup(value: unknown, scope: BackupScope, excludeModules?: unknown, stagedRows?: ReadonlyMap<BackupTable, number>): NormalizedBackup {
   if (!isObject(value) || value.product !== "LancerLogin" || !Number.isSafeInteger(Number(value.schemaVersion)) || Number(value.schemaVersion) < 1 || Number(value.schemaVersion) > backupSchemaVersion || value.scope !== scope || typeof value.exportedAt !== "string" || !validTimestamp(value.exportedAt) || !isObject(value.tables)) throw new HttpError(400, "The selected file is not a matching current LancerLogin backup");
   const sourceSchemaVersion = Number(value.schemaVersion);
@@ -197,7 +203,8 @@ export function normalizeBackup(value: unknown, scope: BackupScope, excludeModul
   const community22 = sourceSchemaVersion === 22 && value.format === undefined && value.formatVersion === undefined && value.ownership === undefined
     && canonicalBackupJson(Object.keys(value.tables).sort()) === canonicalBackupJson([...communityTables].sort());
   const schemaVersion = community22 ? 21 : sourceSchemaVersion;
-  const sourceTables = value.tables;
+  // Tables dropped from the schema are skipped wherever a backup names them, and everything else restores as usual.
+  const sourceTables = Object.fromEntries(Object.entries(value.tables).filter(([table]) => !retiredBackupTables.has(table)));
   if (sourceSchemaVersion >= 31 && (value.format !== backupEnvelopeFormat || value.formatVersion !== backupEnvelopeVersion || canonicalBackupJson(value.ownership) !== canonicalBackupJson(backupOwnership(scope, sourceSchemaVersion)))) throw new HttpError(400, "Backup ownership does not match this Community-based application");
   // Rows of modules that were first-party when this backup was made sit in Core's section (extracted-modules.ts).
   // They restore through the installed plugin's adapter, or are refused unless discarded like any unavailable plugin section.

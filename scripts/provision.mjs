@@ -31,11 +31,13 @@ export const followedListFile = "followed-modules.resolved.json";
 /**
  * Resolves, for the build phase, the commit of every plugin that follows its releases (official plugins, and selection
  * entries with "follow": "stable"), as the update controller does for a dashboard update. `pluginCommits` is what the
- * installation's Worker reports on /health: with it a plugin is never composed below the commit the installation runs,
- * and a GitHub read that fails composes that commit. Without it (create, or a Worker that does not answer) a plugin
- * whose releases cannot be read is composed at its shipped or starting commit, as before. Read-only on GitHub, with the
- * workflow's own token when the job has one, sent to api.github.com alone. Never stops the run: if nothing can be
- * written, the build resolves the releases itself.
+ * installation runs, from the Worker's settings or its /health (inspectInstallation): with it a plugin is never composed
+ * below the commit the installation runs, and that commit is composed again only as the floor or a checked release.
+ * Without it (create, or a Worker that does not answer) a plugin whose releases cannot be read is composed at its
+ * shipped or starting commit, as before. Read-only on GitHub, with the workflow's own token when the job has one, sent
+ * to api.github.com alone. Stops the run only when an installed release above its floor cannot be checked again
+ * (plugin_installed_unreadable or _unverified); otherwise, if nothing can be written, the build resolves the
+ * releases itself.
  */
 export async function resolvePluginReleases(pluginCommits, io = defaultIo()) {
   const files = io.releases;
@@ -55,11 +57,18 @@ export async function resolvePluginReleases(pluginCommits, io = defaultIo()) {
     await writeFile(resolve(files.root, files.directory, officialListFile), JSON.stringify(resolved.official));
     await writeFile(resolve(files.root, files.directory, followedListFile), JSON.stringify(resolved.followed));
     return resolved;
-  } catch {
+  } catch (error) {
+    // A module installed above its floor whose commit could not be checked again: the build would resolve it without
+    // knowing what is installed, so the run stops here, before any change.
+    if (Object.hasOwn(installedPluginStops, String(error?.message))) throw new Stop(error.message, installedPluginStops[error.message]);
     io.log("The plugin releases could not be resolved before the build; the build resolves them itself.");
     return undefined;
   }
 }
+const installedPluginStops = {
+  plugin_installed_unreadable: "Stopped before any change because GitHub could not be read for a module, named in the log above, that this installation runs at a release newer than its floor, so that release could not be checked before it is installed again. Run this workflow again in a few minutes. If the module's repository was renamed, deleted or made private, hold the module at a commit in lancerlogin.modules.json, or remove it, first.",
+  plugin_installed_unverified: "Stopped before any change because this installation runs a commit of a module, named in the log above, that is not a published stable release of its repository and is newer than the release this run would install. It is not installed again unchecked, and the older release would take the module backwards. Publish a release of that commit, or hold the module at a commit in lancerlogin.modules.json, then run this workflow again.",
+};
 
 /** One Cloudflare API read or write in the selected account. Never throws: status 0 is a network failure. */
 function cloudflare(env, io) {
@@ -177,7 +186,7 @@ export async function checkUpdateCredential(env, request, io = defaultIo()) {
       const expiry = (label, value) => value ? `${label} expires ${value}.` : `${label} has no expiration date.`;
       const checked = await verifyDispatchCredential(target, io.request);
       const plugin = await verifySelectionCredential(target, io.request);
-      io.log([expiry("The dashboard update token", checked.expiresAt), ...(plugin ? [expiry("The plugin selection token", plugin.expiresAt)] : [])].join(" "));
+      io.log([expiry("The GitHub token", checked.expiresAt), ...(plugin ? [expiry("The plugin selection token", plugin.expiresAt)] : [])].join(" "));
       return undefined;
     } catch (error) {
       const code = safeErrorCode(error, "");
@@ -267,8 +276,8 @@ async function prepareWorkerConfig(env, cf) {
 }
 /** One read-only D1 statement over HTTPS, as a JSON body: never shell text, argv or runner logs. */
 function d1Reader(cf, databaseId) {
-  return async (sql) => {
-    const { status, body } = await cf(`/d1/database/${databaseId}/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql }) });
+  return async (sql, params = []) => {
+    const { status, body } = await cf(`/d1/database/${databaseId}/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(params.length ? { sql, params } : { sql }) });
     if (status !== 200 || body?.success !== true || !Array.isArray(body.result) || body.result.some((entry) => entry?.success === false)) throw new Stop("database_request_failed", `Cloudflare did not answer a read of the installation's D1 database (HTTP ${status || "000"}), so nothing was changed: check that CLOUDFLARE_API_TOKEN has D1: Edit, then run this workflow again.`);
     return body.result[0]?.results ?? [];
   };
@@ -294,9 +303,12 @@ export async function inspectInstallation(env, request, subdomain, io = defaultI
   const workerRead = await exists(`/workers/scripts/${slug}-api/settings`, `the Worker ${slug}-api`);
   const worker = workerRead.state;
   let workerSecrets = "missing";
-  // What the Worker's /health says each plugin's commit is; undefined when there is no Worker or it does not answer.
-  let pluginCommits;
+  // Each plugin's commit: from the Worker's settings (PLUGIN_COMMITS_* variables) when its /health says they record
+  // what it was built with, else as its /health lists them (every plugin, then); when /health does not answer, from
+  // the settings if they have them. Undefined when there is no Worker or neither says.
+  let pluginCommits; let recordedCommits;
   if (worker === "exists") {
+    recordedCommits = (await import("./official-module-releases.mjs")).pluginCommitsFromSettings(workerRead.body?.result?.bindings);
     const { status, body } = await cf(`/workers/scripts/${slug}-api/secrets`);
     if (status !== 200 || body?.success !== true || !Array.isArray(body.result)) throw failedRead(`the secret names of the Worker ${slug}-api`, status);
     const names = new Set(body.result.map((entry) => entry?.name));
@@ -333,17 +345,24 @@ export async function inspectInstallation(env, request, subdomain, io = defaultI
     // one: database migrations are forward-only, and Cloudflare blocks some Worker rollbacks.
     const validSubdomain = subdomainPattern.test(subdomain ?? "");
     const apiOrigin = `https://${slug}-api.${validSubdomain ? subdomain : ""}.workers.dev`;
-    let installed; let source = `${apiOrigin}/health`;
+    let installed; let answered = false; let source = `${apiOrigin}/health`;
     if (validSubdomain) {
       for (let attempt = 0; attempt < 3 && !installed; attempt++) {
         if (attempt) await io.sleep(1_000);
         try {
           const response = await io.request(`${apiOrigin}/health`, { redirect: "manual", signal: AbortSignal.timeout(20_000) });
-          if (response.ok) { const health = await response.json(); installed = installedRelease(health); pluginCommits = health?.pluginCommits; }
+          if (response.ok) {
+            const health = await response.json(); installed = installedRelease(health); answered = true;
+            if (health?.pluginCommitsRecorded !== true) pluginCommits = health?.pluginCommits;
+            else if (recordedCommits) pluginCommits = recordedCommits;
+            else throw new Stop("plugin_commits_unreadable", `Stopped before any change because the Worker ${slug}-api reports that its settings record the plugin commits it runs, but Cloudflare did not return them, so the run cannot tell which plugin releases it runs. Wait a minute for a deployment to settle, then run this workflow again.`);
+          }
           if (response.ok || response.status < 500 && response.status !== 408 && response.status !== 429) break;
-        } catch { /* Retried, then read from the Worker's settings. */ }
+        } catch (error) { if (error instanceof Stop) throw error; /* Retried, then read from the Worker's settings. */ }
       }
     }
+    // /health did not answer: what the settings record, if anything, is the best there is.
+    if (!answered) pluginCommits = recordedCommits;
     if (!installed) {
       // A Worker that cannot answer still has its configuration: every deployment sets the release as the plain-text
       // variable RELEASE_VERSION, which Cloudflare returns with the Worker's settings.
@@ -380,6 +399,23 @@ export async function inspectInstallation(env, request, subdomain, io = defaultI
   return { ...prepared, pages, worker, workerSecrets, admin, rotateSetupCode, pluginCommits };
 }
 
+/**
+ * Refuses, before npm ci and the builds, an upgrade or resume whose build would drop a module that moved into a plugin
+ * while the installation still uses it: the same refusal, code and text that deploy repeats with the modules composition
+ * recorded (check-provision-modules.mjs moduleDropRefusal). Composition has not run yet, so the module IDs are the ones
+ * the selection and the release's official list plan (compose-modules.mjs plannedModuleIds): composition composes exactly
+ * those or fails. When they cannot be read, composition refuses the build itself and deploy still runs the check.
+ */
+export async function preflightModuleDrop(plan, cf, io = defaultIo()) {
+  const files = io.releases;
+  if (!files) return;
+  let composed;
+  try { composed = await (await import("./compose-modules.mjs")).plannedModuleIds({ selectionPath: files.selectionPath, officialModulesPath: resolve(files.root, "scripts/official-modules.json") }); }
+  catch { io.log("The module selection could not be read before the build, so the check for a module that would be dropped runs at the start of deploy."); return; }
+  const refusal = await (await import("./check-provision-modules.mjs")).moduleDropRefusal({ composed, query: d1Reader(cf, plan.databaseId) });
+  if (refusal) throw new Stop(refusal.code, refusal.message);
+}
+
 /** Preflight: every check, no change. Runs before npm ci. */
 export async function provisionPreflight(env, request, io = defaultIo()) {
   validateProvisionRequest(env, request);
@@ -388,6 +424,8 @@ export async function provisionPreflight(env, request, io = defaultIo()) {
   await verifyAccountToken(env, io);
   const subdomain = await checkAccountPermissions(env, io);
   const plan = await inspectInstallation(env, request, subdomain, io);
+  // Reads D1 only. Deploy repeats it (scripts/check-provision-modules.mjs) with the modules composition recorded.
+  if (request.operation !== "create" && plan.d1 === "exists") await preflightModuleDrop(plan, cloudflare(env, io), io);
   // The commits the installation runs bound what the build composes: a plugin never goes backwards (create has none).
   const { installedCommits } = await import("./official-module-releases.mjs");
   await resolvePluginReleases(request.operation === "create" ? undefined : installedCommits({ pluginCommits: plan.pluginCommits }), io);
@@ -438,7 +476,7 @@ export function provisionSummary({ operation, tag, slug, repository, apiUrl, das
     "", "| Variable | Value |", "| --- | --- |", `| \`LANCERLOGIN_INSTALLATION_SLUG\` | \`${slug}\` |`, `| \`LANCERLOGIN_DATABASE_ID\` | \`${databaseId}\` |`, `| \`LANCERLOGIN_API_URL\` | \`${apiUrl}\` |`);
   if (credential.state !== "configured") {
     lines.push("");
-    if (credential.state === "skipped") lines.push("### Dashboard update token not installed", "", `\`LANCERLOGIN_WEB_UPDATE_TOKEN\` is set but could not be used (\`${credential.reason}\`); the warning on this run gives the cause. The token is optional, so this ${operation} continued as if it were not set and did not install it. The dashboard keeps the token it already has, and **Settings > Updates > Setup status** shows whether that one has expired or been rejected; one-click updates stay off until a working token is installed. This workflow's \`upgrade\` operation keeps updating LancerLogin without a token; to use it instead, delete the secret, which also stops the warning. To turn one-click updates back on:`);
+    if (credential.state === "skipped") lines.push("### GitHub token not installed", "", `\`LANCERLOGIN_WEB_UPDATE_TOKEN\` is set but could not be used (\`${credential.reason}\`); the warning on this run gives the cause. The token is optional, so this ${operation} continued as if it were not set and did not install it. The dashboard keeps the token it already has, and **Settings > Updates > Setup status** shows whether that one has expired or been rejected; one-click updates stay off until a working token is installed. This workflow's \`upgrade\` operation keeps updating LancerLogin without a token; to use it instead, delete the secret, which also stops the warning. To turn one-click updates back on:`);
     else lines.push("### Dashboard updates are not set up yet", "", "`LANCERLOGIN_WEB_UPDATE_TOKEN` is not set, so the dashboard cannot start updates. LancerLogin works without it. To set up dashboard updates:");
     lines.push("", `1. Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) with access to only the repository \`${repository}\` and the repository permission **Actions: Read and write**. LancerLogin reads its expiration date from GitHub.`,
       `2. Store it as the environment secret \`LANCERLOGIN_WEB_UPDATE_TOKEN\` in the \`production\` environment in [Settings > Environments](${environments}).`,
@@ -488,6 +526,8 @@ export async function provisionDeploy(env, request, io = defaultIo()) {
   await wrangler(["d1", "migrations", "apply", plan.databaseName, "--remote", ...config]);
   const generate = plan.workerSecrets === "missing";
   // New or incomplete Worker: deploy, then upload its generated secrets. Existing Worker: deploy without rotating them.
+  // Every composed plugin's commit goes into the Worker's settings, where the next run reads it (inspectInstallation).
+  await (await import("./official-module-releases.mjs")).recordPluginCommits(workerConfigPath, ".");
   await wrangler(["deploy", ...config]);
   if (generate) {
     const secrets = { SESSION_KEY: randomBytes(32).toString("base64url"), INTEGRATION_KEY: randomBytes(32).toString("base64url"), BOOTSTRAP_CODE_HASH: bootstrapCodeHash(env.LANCERLOGIN_SETUP_CODE) };

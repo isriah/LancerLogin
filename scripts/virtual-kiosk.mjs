@@ -503,14 +503,17 @@ async function kioskStatus(kiosk, api, worker) {
   };
 }
 
-const kioskCommands = ["reload_display", "restart_service", "reboot", "reset_network_pin", "install_latest", "erase_unlinked_fingerprints"];
+const kioskCommands = ["reload_display", "restart_service", "reboot", "reset_network_pin", "install_latest", "erase_unlinked_fingerprints", "remove_fingerprint_link"];
 
-/** Queues a kiosk command as the dashboard's Manage kiosk page does. A virtual kiosk reports a development build, so an update confirms replacing it. */
-async function queueCommand(kiosk, command, api) {
+/**
+ * Queues a kiosk command as the dashboard's Manage kiosk page does. A virtual kiosk reports a development build, so an
+ * update confirms replacing it. Remove link takes the held link ({ slot, memberId, rosterId }) as the Kiosks page lists it.
+ */
+async function queueCommand(kiosk, command, api, link) {
   const pairing = await readJson(join(kiosk.directory, "pairing.json"));
   if (!pairing?.kioskId) fail(`Pair ${kiosk.name} before sending it commands`);
   const path = `/admin/kiosks/${encodeURIComponent(pairing.kioskId)}/commands`;
-  const first = await api.call("POST", path, { command });
+  const first = await api.call("POST", path, { command, ...(link === undefined ? {} : { link }) });
   if (first.status === 409 && command === "install_latest" && /development build/.test(first.text)) return api.ok("POST", path, { command, replaceDevelopmentBuild: true });
   if (first.status < 200 || first.status >= 300) fail(first.body?.error ?? `Queuing ${command} returned ${first.status}`);
   return first.body;
@@ -570,7 +573,8 @@ function startPanel({ port, kiosks, worker, api, urls }) {
         }
         if (!kioskCommands.includes(input.command)) return json(response, 400, { error: `Command must be one of ${kioskCommands.join(", ")}` });
         kiosk.note(`dashboard command ${input.command} queued`);
-        return json(response, 202, await queueCommand(kiosk, input.command, api));
+        if ((input.command === "remove_fingerprint_link") !== (input.link !== undefined)) return json(response, 400, { error: "Remove link needs the held link, { slot, memberId, rosterId }, and no other command takes one" });
+        return json(response, 202, await queueCommand(kiosk, input.command, api, input.link));
       }
       // The kiosk's link to the Worker: how many scan deliveries it still refuses itself, and the deliveries it has seen.
       const link = /^\/api\/kiosks\/(\d)\/link$/.exec(pathname);

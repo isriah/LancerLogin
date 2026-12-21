@@ -358,7 +358,7 @@ test("the five scheduled scans search an index, and only the anomaly scan sorts 
   const scans: [string, string, RegExp][] = [
     ["Google operations", "o.updated_at AS updatedAt", /SEARCH o USING INDEX idx_google_calendar_operations_queue \(installation_id=\? AND next_attempt_at/],
     ["Discord operations", "o.actor_user_id AS actorUserId", /SEARCH o USING INDEX idx_discord_calendar_operations_queue \(installation_id=\? AND next_attempt_at/],
-    ["notice expiry", "FROM discord_attendance_notifications WHERE installation_id = 'primary' AND status = 'delivered'", /SEARCH discord_attendance_notifications USING INDEX idx_discord_attendance_notifications_expiry \(installation_id=\? AND status=\?\)/],
+    ["notice expiry", "FROM discord_attendance_notifications WHERE installation_id = 'primary' AND status IN ('delivered', 'pending', 'failed')", /SEARCH discord_attendance_notifications USING INDEX idx_discord_attendance_notifications_expiry \(installation_id=\? AND status=\?\)/],
     ["absence notices", "LEFT JOIN discord_attendance_notifications n", /SEARCH m USING INDEX idx_meetings_ended \(installation_id=\? AND ends_at/],
     ["anomaly reports", "LEFT JOIN discord_anomaly_reports r", /SEARCH m USING INDEX idx_meetings_ended \(installation_id=\? AND ends_at/],
   ];
@@ -737,6 +737,43 @@ for (const create of createOutcomes) {
   });
 }
 
+// Ledger N13 (a): a create that may have reached Google is queued again before its meeting is deleted. The new pending
+// operation replaces the failed one, but the event Google may have made is still there and must still be deleted.
+const requeues = [
+  { name: "the meeting is edited", run: (app: Fixture, id: string) => app.request("PATCH", `/meetings/${id}`, meetingBody(2, "Test Meeting edited after a failed create")) },
+  { name: "Retry failed delivery", run: (app: Fixture) => app.request("POST", "/admin/integrations/google-calendar/retry", {}) },
+  { name: "Sync all", run: (app: Fixture) => app.request("POST", "/admin/integrations/google-calendar/sync-all") },
+];
+for (const requeue of requeues) for (const create of createOutcomes.filter((outcome) => outcome.queued)) {
+  test(`a Google create that may have reached Google (${create.name}), queued again by ${requeue.name}, still has its event deleted with its meeting`, async (context) => {
+    const app = await fixture(context, { google: true }); context.mock.method(console, "error", () => {});
+    const id = (await app.request("POST", "/meetings", meetingBody(2), 201)).body.meeting.id as string;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => init?.method === "POST" && String(input).includes("/events") ? create.answer(() => realFetch(input, init)) : realFetch(input, init);
+    await cronPass(app); globalThis.fetch = realFetch;
+    assert.equal(app.remote.google.size, create.made ? 1 : 0);
+    await requeue.run(app, id);
+    assert.deepEqual(app.rows("SELECT action, status FROM google_calendar_operations"), [{ action: "upsert", status: "pending" }], "the failed create was replaced by a pending one");
+    const deleted = await app.request("DELETE", `/meetings/${id}`, { scope: "occurrence" });
+    assert.equal(deleted.body.calendarDelivery.google_calendar.queued, 1, "the delete is queued for the event Google may have made");
+    app.remote.requests.length = 0; await app.deliver();
+    assert.deepEqual(app.remote.requests.map((request) => request.replace(/ ll[0-9a-f]+$/, "")), ["google DELETE"], "only the delete is sent, never a create for the deleted meeting");
+    assert.equal(app.remote.google.size, 0, "no event is left on Google");
+    assert.equal(app.count("SELECT COUNT(*) AS n FROM google_calendar_operations WHERE status != 'delivered'"), 0);
+  });
+}
+test("a create Google refused for good and then queued again still queues no delete when its meeting is deleted", async (context) => {
+  const app = await fixture(context, { google: true }); context.mock.method(console, "error", () => {});
+  const id = (await app.request("POST", "/meetings", meetingBody(2), 201)).body.meeting.id as string;
+  const refused = createOutcomes.find((outcome) => !outcome.queued)!; const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => init?.method === "POST" && String(input).includes("/events") ? refused.answer(() => realFetch(input, init)) : realFetch(input, init);
+  await cronPass(app); globalThis.fetch = realFetch;
+  await app.request("POST", "/admin/integrations/google-calendar/retry", {});
+  const deleted = await app.request("DELETE", `/meetings/${id}`, { scope: "occurrence" });
+  assert.equal(deleted.body.calendarDelivery.google_calendar.queued, 0);
+  app.remote.requests.length = 0; await app.deliver(); assert.deepEqual(app.remote.requests, []);
+});
+
 test("Retry failed delivery only makes failed work due again, and the scheduler sends it", async (context) => {
   const app = await fixture(context, { google: true });
   seedMeetings(app, 5); await app.request("POST", "/admin/integrations/google-calendar/sync-all");
@@ -990,6 +1027,22 @@ test("a permission Discord refuses for removing events holds deletes and removal
   assert.deepEqual([app.remote.discord.size, app.count("SELECT COUNT(*) AS n FROM calendar_event_removals")], [6, 0]);
 });
 
+test("Sync all ends a hold on deletes and removals, as Retry does (N7)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  const ids = seedMeetings(app, 3); await app.request("POST", "/admin/integrations/discord/calendar/sync-all"); await app.deliver();
+  await app.request("DELETE", `/meetings/${ids[0]}`, { scope: "occurrence" }); await app.request("DELETE", `/meetings/${ids[1]}`, { scope: "occurrence" });
+  app.db.sqlite.exec("INSERT INTO calendar_event_removals(installation_id,provider,event_id,target,attempts,next_attempt_at,updated_at) VALUES('primary','discord','900000000000000882',NULL,0,'2026-01-01','2026-01-01')");
+  const allow = refuseDeletes(context, 403);
+  for (let slot = 0; slot < 6; slot += 1) await cronPass(app, slot);
+  const later = new Date(Date.now() + 10 * 60_000).toISOString();
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM discord_calendar_operations WHERE action = 'delete' AND status = 'pending' AND next_attempt_at > ?", later), 1, "one delete is held");
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM calendar_event_removals WHERE next_attempt_at > ?", later), 1, "the removal is held");
+  // The Admin fixes the permission and presses Sync all instead of Retry.
+  allow(); await app.request("POST", "/admin/integrations/discord/calendar/sync-all"); await app.deliver();
+  assert.deepEqual([app.remote.discord.size, app.count("SELECT COUNT(*) AS n FROM calendar_event_removals")], [1, 0]);
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM discord_calendar_operations WHERE status != 'delivered'"), 0);
+});
+
 /** `minutes` pass: Discord work whose time falls within them is due. Stands for the clock, which the tests cannot move. */
 const elapse = (app: Fixture, minutes: number) => { const until = new Date(Date.now() + minutes * 60_000).toISOString(); const now = new Date().toISOString();
   for (const table of ["discord_calendar_operations", "calendar_event_removals"]) app.db.sqlite.prepare(`UPDATE ${table} SET next_attempt_at = '2026-01-01T00:00:00.000Z' WHERE next_attempt_at > ? AND next_attempt_at <= ?`).run(now, until); };
@@ -1133,4 +1186,157 @@ test("the Attendance disable confirmation leaves out removals already delivered 
   assert.deepEqual(await disableCalendar(app), { google_calendar: { waitingRemovals: 1, upcomingEvents: 0 }, discord: { waitingRemovals: 1, upcomingEvents: 0 } });
   await disableAttendance(app);
   assert.deepEqual(app.rows("SELECT provider, COUNT(*) AS n FROM calendar_event_removals WHERE next_attempt_at IS NOT NULL GROUP BY provider ORDER BY provider"), [{ provider: "discord", n: 1 }, { provider: "google_calendar", n: 1 }], "disabling recorded what was counted");
+});
+
+test("a Discord event whose delivery died before Delete attendance data is found by its own location and removed, and no other event is touched (N7)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  // Events on the same server that are not this installation's: another installation's LancerLogin event, an event a
+  // person made, and one a person made with a location that only looks like LancerLogin's.
+  const foreign: [string, string, string][] = [["800000000000000001", "Test Other Installation Meeting", "LancerLogin Â· 0123456789abcdef01234567"], ["800000000000000002", "Test Team Social", "Room 101"], ["800000000000000003", "Test Look-alike", "LancerLogin Â· somewhere"]];
+  for (const [id, name, location] of foreign) { app.remote.discord.set(id, { name }); app.remote.discordLocations.set(id, location); }
+  seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  // Discord creates the event, and then the slice is stopped before its closing batch.
+  const database = app.env.DB as { batch: (statements: never[]) => Promise<unknown> }; const batch = database.batch; let stopped = false;
+  database.batch = (statements) => {
+    if (!stopped && (statements as { sql?: string }[]).some((statement) => statement.sql?.startsWith("UPDATE discord_calendar_event_mappings SET event_id = ?"))) { stopped = true; return Promise.reject(new SchedulerBudgetError("D1 query")); }
+    return batch(statements);
+  };
+  context.mock.method(console, "error", () => {});
+  for (let slot = 0; slot < 9 && !stopped; slot += 1) await cronPass(app, slot);
+  database.batch = batch; assert.ok(stopped);
+  const orphan = [...app.remote.discord.keys()].find((id) => !foreign.some(([other]) => other === id)); assert.ok(orphan, "Discord created the event");
+  // The data is deleted before the delivery is retried: nothing in the database names the event any more.
+  const deleted = await app.request("DELETE", "/admin/data", { scope: "attendance", confirmation: "DELETE ATTENDANCE" });
+  assert.equal(deleted.body.calendarEventRemovalsQueued, 0, "there is no event id the deletion could record");
+  // A meeting added afterwards gets its own event, which the sweep must leave alone.
+  const fresh = await app.request("POST", "/meetings", meetingBody(3, "Test Meeting after the deletion"), 201); await app.deliver();
+  const freshEvent = app.rows<{ eventId: string }>("SELECT event_id AS eventId FROM discord_calendar_event_mappings WHERE meeting_id = ?", fresh.body.meeting.id)[0]!.eventId;
+  // The check waits until a delivery still in flight would have finished.
+  await cronPass(app, 0); assert.ok(app.remote.discord.has(orphan), "not before the in-flight delivery's lease could have ended");
+  app.db.sqlite.exec("UPDATE integration_state SET updated_at = '2026-01-01T00:00:00.000Z' WHERE state_key LIKE 'calendar-orphan:%'");
+  app.remote.requests.length = 0;
+  for (let slot = 0; slot < 4; slot += 1) await cronPass(app, slot);
+  assert.equal(app.remote.discord.has(orphan), false, "the orphaned event is removed");
+  assert.deepEqual([...app.remote.discord.keys()].sort(), [...foreign.map(([id]) => id), freshEvent].sort(), "every other event stays");
+  assert.equal(app.remote.requests.filter((request) => request === "discord GET").length, 1, "one list of the server's events");
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key LIKE 'calendar-orphan:%'"), 0, "the check is done");
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM calendar_event_removals"), 0);
+});
+
+test("a Discord refusal that keeps coming back marks calendar delivery as needing attention after about two hours, until an Admin retries or delivery succeeds (N7)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  seedMeetings(app, 2); await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  const realFetch = globalThis.fetch; context.mock.method(console, "error", () => {}); let refusing = true;
+  globalThis.fetch = async (input, init) => refusing && String(input).includes("/scheduled-events") ? Response.json({ message: "401: Unauthorized", code: 0 }, { status: 401 }) : realFetch(input, init);
+  const card = async () => ((await app.request("GET", "/admin/integrations")).body.integrations as { provider: string; calendarAttention?: { reason: string; holds: number; since: string } }[]).find((item) => item.provider === "discord")!;
+  const escalations = () => app.count("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'discord.calendar_hold_escalated'");
+  // An hour covers each operation's own backoff too, which reaches an hour once it has been refused often (Retry keeps attempts).
+  const holdOnce = async (slot: number) => { await cronPass(app, slot); elapse(app, 61); };
+  for (let hold = 1; hold < 8; hold += 1) await holdOnce(hold);
+  assert.equal((await card()).calendarAttention, undefined, "seven holds, under two hours, are not yet a stronger signal");
+  await holdOnce(8);
+  const attention = (await card()).calendarAttention; assert.ok(attention, "the eighth hold in a row marks the integration");
+  assert.equal(attention.holds, 8); assert.match(attention.reason, /token/i);
+  assert.equal(escalations(), 1, "and records it once in the audit log");
+  await holdOnce(9); await holdOnce(10);
+  assert.equal((await card()).calendarAttention?.holds, 10, "it keeps holding, and keeps counting"); assert.equal(escalations(), 1, "with no second audit entry");
+  // Retry failed delivery clears the mark, even while the cause is not fixed yet.
+  await app.request("POST", "/admin/integrations/discord/calendar/retry", {});
+  assert.equal((await card()).calendarAttention, undefined, "Retry starts the count again");
+  for (let hold = 1; hold <= 8; hold += 1) await holdOnce(hold);
+  assert.ok((await card()).calendarAttention, "eight more holds mark it again");
+  await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  assert.equal((await card()).calendarAttention, undefined, "Sync all clears it as well");
+  // A few holds, then the token is fixed and the hold ends by itself: a delivery that goes through resets the count.
+  for (let hold = 1; hold <= 5; hold += 1) await holdOnce(hold);
+  assert.equal(app.count("SELECT CAST(content_hash AS INTEGER) AS n FROM integration_state WHERE state_key = 'calendar-hold'"), 5);
+  refusing = false; elapse(app, 61); await app.deliver();
+  assert.equal(app.remote.discord.size, 2);
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key = 'calendar-hold'"), 0, "five holds and then a success start the count again");
+});
+
+const orphanCheck = (app: Fixture, meetingId: string, generation = 1, server: string | null = null) => app.db.sqlite.prepare("INSERT INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) VALUES ('primary', 'discord', ?, ?, '0', '2026-01-01T00:00:00.000Z')").run(`calendar-orphan:${meetingId}:${generation}`, server);
+
+test("Needs attention clears when the work that goes through is event removals (N7 review 1)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  seedMeetings(app, 10); await app.request("POST", "/admin/integrations/discord/calendar/sync-all"); await app.deliver();
+  assert.equal(app.remote.discord.size, 10);
+  // The bot loses Manage Events, and then the data is deleted: only removals are queued, and each is refused.
+  const allow = refuseDeletes(context, 403);
+  await app.request("DELETE", "/admin/data", { scope: "attendance", confirmation: "DELETE ATTENDANCE" });
+  for (let hold = 1; hold <= 8; hold += 1) { await cronPass(app, hold); app.db.sqlite.exec("UPDATE calendar_event_removals SET next_attempt_at = '2026-01-01T00:00:00.000Z' WHERE next_attempt_at IS NOT NULL"); }
+  assert.equal(app.count("SELECT CAST(content_hash AS INTEGER) AS n FROM integration_state WHERE state_key = 'calendar-hold'"), 8);
+  // The permission comes back and the removals go through by themselves.
+  allow(); await app.deliver();
+  assert.equal(app.remote.discord.size, 0);
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key = 'calendar-hold'"), 0, "a removal that went through starts the count again");
+});
+
+test("while the credentials cannot be read, a due orphan check is postponed, not counted as a hold on every pass (N7 review 2)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  orphanCheck(app, "test-gone-meeting");
+  const stored = app.rows<{ ciphertext: string }>("SELECT ciphertext FROM encrypted_integrations WHERE provider = 'discord'")[0]!.ciphertext;
+  app.db.sqlite.prepare("UPDATE encrypted_integrations SET ciphertext = ? WHERE provider = 'discord'").run(stored.slice(0, -8) + "AAAAAAA=");
+  context.mock.method(console, "error", () => {});
+  for (let slot = 0; slot < 4; slot += 1) await cronPass(app, slot);
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key = 'calendar-hold'"), 0, "nothing was held, so nothing counts");
+  assert.deepEqual(app.rows("SELECT content_hash AS checks, updated_at > ? AS later FROM integration_state WHERE state_key LIKE 'calendar-orphan:%'", new Date().toISOString()), [{ checks: "1", later: 1 }], "the check waits a day and counts the try");
+});
+
+test("due orphan checks leave the removals their full allowance, and only real creates in doubt are remembered (N7 review 3)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  // A delivered meeting whose event was lost after it started: its mapping has no event, but its create was not in doubt.
+  seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all"); await app.deliver();
+  app.db.sqlite.exec("UPDATE discord_calendar_event_mappings SET event_id = NULL");
+  await app.request("DELETE", "/admin/data", { scope: "attendance", confirmation: "DELETE ATTENDANCE" });
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key LIKE 'calendar-orphan:%'"), 0, "a delivered create is not in doubt");
+  for (const id of ["900000000000000771", "900000000000000772", "900000000000000773"]) app.db.sqlite.prepare("INSERT INTO calendar_event_removals(installation_id,provider,event_id,target,attempts,next_attempt_at,updated_at) VALUES('primary','discord',?,NULL,0,'2026-01-01','2026-01-01')").run(id);
+  for (const id of ["test-gone-a", "test-gone-b", "test-gone-c"]) orphanCheck(app, id);
+  await cronPass(app);
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM calendar_event_removals"), 0, "one pass sends all three removals");
+});
+
+test("a create in doubt whose meeting was deleted first is still remembered when its data is deleted (N7 review 3, confirming pass)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  const [id] = seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  // Discord creates the event, then the delivery dies before its closing batch.
+  const database = app.env.DB as { batch: (statements: never[]) => Promise<unknown> }; const batch = database.batch; let stopped = false;
+  database.batch = (statements) => {
+    if (!stopped && (statements as { sql?: string }[]).some((statement) => statement.sql?.startsWith("UPDATE discord_calendar_event_mappings SET event_id = ?"))) { stopped = true; return Promise.reject(new SchedulerBudgetError("D1 query")); }
+    return batch(statements);
+  };
+  context.mock.method(console, "error", () => {});
+  for (let slot = 0; slot < 9 && !stopped; slot += 1) await cronPass(app, slot);
+  database.batch = batch; assert.ok(stopped); assert.equal(app.remote.discord.size, 1);
+  // The lease ends and the meeting is deleted the ordinary way: the deletion settles the upsert as delivered, with no event.
+  app.db.sqlite.exec("UPDATE discord_calendar_operations SET lease_expires_at = '2026-01-01T00:00:00.000Z' WHERE action = 'upsert'");
+  await app.request("DELETE", `/meetings/${id}`, { scope: "occurrence" });
+  assert.deepEqual(app.rows("SELECT status, event_id AS eventId FROM discord_calendar_operations WHERE action = 'upsert'"), [{ status: "delivered", eventId: null }]);
+  await app.request("DELETE", "/admin/data", { scope: "attendance", confirmation: "DELETE ATTENDANCE" });
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key LIKE 'calendar-orphan:%'"), 1, "the create in doubt is remembered");
+});
+
+test("a meeting that comes back before its orphan check runs adopts the event instead of getting a second one (N7 review 4)", async (context) => {
+  const app = await fixture(context, { discord: true });
+  seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  const database = app.env.DB as { batch: (statements: never[]) => Promise<unknown> }; const batch = database.batch; let stopped = false;
+  database.batch = (statements) => {
+    if (!stopped && (statements as { sql?: string }[]).some((statement) => statement.sql?.startsWith("UPDATE discord_calendar_event_mappings SET event_id = ?"))) { stopped = true; return Promise.reject(new SchedulerBudgetError("D1 query")); }
+    return batch(statements);
+  };
+  context.mock.method(console, "error", () => {});
+  for (let slot = 0; slot < 9 && !stopped; slot += 1) await cronPass(app, slot);
+  database.batch = batch; assert.ok(stopped); assert.equal(app.remote.discord.size, 1);
+  await app.request("DELETE", "/admin/data", { scope: "attendance", confirmation: "DELETE ATTENDANCE" });
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key LIKE 'calendar-orphan:%'"), 1);
+  // The same meeting comes back (a restore, say) and Sync all runs before the check is due.
+  seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  app.remote.requests.length = 0; await app.deliver();
+  app.db.sqlite.exec("UPDATE integration_state SET updated_at = '2026-01-01T00:00:00.000Z' WHERE state_key LIKE 'calendar-orphan:%'");
+  for (let slot = 0; slot < 4; slot += 1) await cronPass(app, slot);
+  await app.deliver();
+  assert.equal(app.remote.discord.size, 1, "one event: the meeting's own");
+  assert.equal(app.remote.requests.includes("discord POST"), false, "no second create");
+  assert.deepEqual(app.rows("SELECT event_id AS eventId FROM discord_calendar_event_mappings").map((row) => row.eventId), [...app.remote.discord.keys()]);
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE state_key LIKE 'calendar-orphan:%'"), 0, "the check is settled by the delivery that linked the event");
 });

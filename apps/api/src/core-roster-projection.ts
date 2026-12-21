@@ -11,6 +11,56 @@ export async function activeRosterIdentity(db: D1Database, installationId: strin
   return db.prepare("SELECT id,external_id AS externalId,first_name AS firstName,last_name AS lastName,email FROM members WHERE installation_id=? AND id=? AND active=1").bind(installationId, memberId).first<{ id: string; externalId: string; firstName: string; lastName: string; email: string | null }>();
 }
 
+/**
+ * An active member found by a member ID someone typed (SDK 1.19.0). `externalId` is the member's current ID; `formerId`
+ * is true when the typed ID is one the member had before an Admin changed it.
+ */
+export type TypedRosterIdentity = { id: string; externalId: string; firstName: string; lastName: string; email: string | null; formerId: boolean };
+
+/** At most this many typed IDs per call. */
+const typedIdLimit = 500;
+
+/**
+ * The active members typed member IDs name, by Core's rules (SDK 1.19.0): IDs ignore case, the member who holds an ID
+ * now always wins over one who held it before, and a former ID (kept when an Admin changes a member's ID) still names
+ * that member. An ID held now only by an inactive member, or that names two members differing only by case, finds no
+ * one. Returns a map from each typed ID, exactly as given, to its member; IDs that find no one are left out. At most 500
+ * IDs; blank ones are ignored. One D1 batch, no matter how many IDs.
+ */
+export async function activeRosterIdentitiesByTypedIds(db: D1Database, installationId: string, typedIds: readonly string[]): Promise<Map<string, TypedRosterIdentity>> {
+  const ids = [...new Set(typedIds.filter((value) => typeof value === "string" && value.trim() !== ""))];
+  if (ids.length > typedIdLimit) throw new HttpError(400, `Look up at most ${typedIdLimit} member IDs at a time`);
+  const found = new Map<string, TypedRosterIdentity>();
+  if (!ids.length) return found;
+  type Row = { id: string; externalId: string; firstName: string; lastName: string; email: string | null; active: number; formerId: string | null };
+  const json = JSON.stringify(ids);
+  const columns = "m.id,m.external_id AS externalId,m.first_name AS firstName,m.last_name AS lastName,m.email,m.active";
+  const [current, former] = await db.batch([
+    db.prepare(`SELECT ${columns},NULL AS formerId FROM members m WHERE m.installation_id=? AND m.external_id COLLATE NOCASE IN (SELECT value FROM json_each(?))`).bind(installationId, json),
+    // member_former_ids.external_id is COLLATE NOCASE, so this comparison ignores case.
+    db.prepare(`SELECT ${columns},f.external_id AS formerId FROM member_former_ids f JOIN members m ON m.installation_id=f.installation_id AND m.id=f.member_id WHERE f.installation_id=? AND f.external_id IN (SELECT value FROM json_each(?))`).bind(installationId, json),
+  ]) as [{ results?: Row[] }, { results?: Row[] }];
+  const identity = (row: Row, formerId: boolean): TypedRosterIdentity => ({ id: row.id, externalId: row.externalId, firstName: row.firstName, lastName: row.lastName, email: row.email ?? null, formerId });
+  for (const typed of ids) {
+    const lower = typed.toLowerCase();
+    const holders = (current.results ?? []).filter((row) => row.externalId.toLowerCase() === lower);
+    const exact = holders.find((row) => row.externalId === typed);
+    // A current holder decides the answer, active or not: an inactive holder of the ID finds no one.
+    const holder = exact ?? (holders.length === 1 ? holders[0] : undefined);
+    if (holder) { if (Number(holder.active) === 1) found.set(typed, identity(holder, false)); continue; }
+    if (holders.length) continue;
+    const formerHolders = (former.results ?? []).filter((row) => String(row.formerId).toLowerCase() === lower);
+    if (formerHolders.length === 1 && Number(formerHolders[0]!.active) === 1) found.set(typed, identity(formerHolders[0]!, true));
+  }
+  return found;
+}
+
+/** The active member one typed member ID names, by the rules of `activeRosterIdentitiesByTypedIds`, or null. One D1 batch. */
+export async function activeRosterIdentityByTypedId(db: D1Database, installationId: string, typedId: string): Promise<TypedRosterIdentity | null> {
+  if (typeof typedId !== "string" || typedId.trim() === "") return null;
+  return (await activeRosterIdentitiesByTypedIds(db, installationId, [typedId])).get(typedId) ?? null;
+}
+
 /** The active member a Discord account is linked to, or null. A Discord account is linked to one member at most. */
 export async function activeRosterIdentityForDiscord(db: D1Database, installationId: string, discordUserId: string) {
   if (!/^\d{10,24}$/.test(discordUserId)) return null;

@@ -40,6 +40,7 @@ export const repositoryFilePaths: readonly string[] = [
   "scripts/workflow-annotations.mjs",
 ];
 export const launcherPath = ".github/workflows/lancerlogin.yml";
+const earlierWorkflowPath = ".github/workflows/upgrade-web.yml";
 /** Everything the launcher replaces: the three earlier workflows and the scripts only they ran from the repository. */
 export const retiredRepositoryFilePaths: readonly string[] = repositoryFilePaths.filter((path) => path !== launcherPath);
 /** sha: the release blob to write, or null to delete the file. installed: the blob on main, which a deletion expects. */
@@ -113,10 +114,10 @@ function fileChanges(installation: Map<string, string>, release: Map<string, str
   return repositoryFilePaths.flatMap((path) => { const sha = release.get(path); return sha && installation.get(path) !== sha ? [{ path, sha, installed: installation.get(path) ?? null }] : []; });
 }
 /** The changes that bring the installation's fixed files at `ref` to what the release asks. */
-export async function outdatedRepositoryFiles(call: GitHubCall, repo: string, tag: string, { retire = false }: RepositoryFileOptions = {}, ref = "main", knownRelease?: Map<string, string>): Promise<{ changes: RepositoryFileChange[]; release: Map<string, string> }> {
+export async function outdatedRepositoryFiles(call: GitHubCall, repo: string, tag: string, { retire = false }: RepositoryFileOptions = {}, ref = "main", knownRelease?: Map<string, string>): Promise<{ changes: RepositoryFileChange[]; release: Map<string, string>; installation: Map<string, string> }> {
   const [installation, release] = await Promise.all([fileShas(call, repo, ref), knownRelease ?? fileShas(call, officialRepository, tag)]);
   if (!release.size) throw new Error("repository_files_unavailable");
-  return { changes: fileChanges(installation, release, retire), release };
+  return { changes: fileChanges(installation, release, retire), release, installation };
 }
 const removedPaths = (changes: RepositoryFileChange[]) => { const removed = changes.filter((change) => change.sha === null).map((change) => change.path); return removed.length ? { removed } : {}; };
 const pullRequestLink = (repo: string, value: unknown): PullRequestLink | null => {
@@ -192,6 +193,23 @@ function decodeBase64(value: string): Uint8Array {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
+/**
+ * GitHub's state for the launcher workflow, or null when the repository does not have it (a deleted workflow stays
+ * listed as "deleted"). Only a 404 means it is absent; GitHub not answering is never read that way.
+ */
+async function launcherWorkflowState(call: GitHubCall, repo: string): Promise<string | null> {
+  const response = await call(`/repos/${repo}/actions/workflows/${launcherPath.slice(launcherPath.lastIndexOf("/") + 1)}`);
+  if (response.status === 404) return null;
+  const info = response.ok ? await json(response) as { state?: unknown } | undefined : undefined;
+  if (typeof info?.state !== "string") throw new Error("repository_files_unavailable");
+  return info.state === "deleted" ? null : info.state;
+}
+/**
+ * Called once the proposal is known and before anything is written. leavesEarlierWorkflow: upgrade-web.yml is in the
+ * repository once the pull request is merged, because it stays or because the pull request adds it.
+ */
+export type ProposalGuard = (proposal: { leavesEarlierWorkflow: boolean }) => void | Promise<void>;
+
 export type Permission = "contents" | "workflows" | "pull_requests";
 export const permissionCodes: Record<Permission, string> = { contents: "repository_files_contents_permission", workflows: "repository_files_workflows_permission", pull_requests: "repository_files_pull_requests_permission" };
 const permissionNames: Record<Permission, string> = { contents: "Contents", workflows: "Workflows", pull_requests: "Pull requests" };
@@ -202,8 +220,12 @@ const permissionNames: Record<Permission, string> = { contents: "Contents", work
  * added or updated and every earlier workflow and script deleted; each deletion is of the exact blob read on the commit
  * the branch is built on. Needs the token to have Contents, Pull requests and Workflows: Read and write; a refusal names
  * the permission to add. Never merges.
+ *
+ * A pull request that deletes the earlier workflows is refused while the repository has the launcher but it is disabled
+ * (GitHub keeps a workflow disabled after its file changes): merged, it would leave no update workflow that runs.
+ * guard sees what the pull request leaves (see ProposalGuard) and can refuse it before anything is written.
  */
-export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo: string, version: string | undefined, options: RepositoryFileOptions = {}): Promise<RepositoryFilesProposal> {
+export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo: string, version: string | undefined, options: RepositoryFileOptions = {}, guard?: ProposalGuard): Promise<RepositoryFilesProposal> {
   const release = installedReleaseTag(version) ?? fail(503, "release_unavailable", "Repository files can only be updated to an installed official release.");
   const missing = (permission: Permission): never => fail(403, permissionCodes[permission], `The dashboard update credential needs ${permissionNames[permission]}: Read and write on ${repo}.`);
   const step = async (permission: Permission, path: string, init?: RequestInit) => {
@@ -215,13 +237,22 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
   const unavailable = (): never => fail(503, "provider_unavailable", "GitHub did not complete the repository file update. Nothing was merged; try again later.");
   const post = (body: unknown, method = "POST"): RequestInit => ({ method, body: JSON.stringify(body) });
 
-  let outdated: RepositoryFileChange[]; let releaseFiles: Map<string, string>;
-  try { const read = await outdatedRepositoryFiles(call, repo, release, options); outdated = read.changes; releaseFiles = read.release; }
+  let outdated: RepositoryFileChange[]; let releaseFiles: Map<string, string>; let installed: Map<string, string>;
+  try { const read = await outdatedRepositoryFiles(call, repo, release, options); outdated = read.changes; releaseFiles = read.release; installed = read.installation; }
   catch (error) { if (permissionDenied(error)) missing("contents"); if ((error as Error).message === "repository_files_unavailable") unavailable(); throw error; }
   if (!outdated.length) fail(409, "repository_files_current", `The repository's workflow files already match ${release}.`);
   const files = outdated.map((file) => file.path); const removed = removedPaths(outdated);
   const retiring = Boolean(removed.removed);
   const branch = syncBranch(release);
+
+  // Checked before an open pull request is handed back too: merging that one would leave no update workflow just the same.
+  if (retiring) {
+    let state: string | null;
+    try { state = await launcherWorkflowState(call, repo); } catch (error) { if ((error as Error).message === "repository_files_unavailable") return unavailable(); throw error; }
+    if (state !== null && state !== "active") fail(409, "repository_files_launcher_disabled", `The LancerLogin workflow, lancerlogin.yml, is in ${repo} but disabled. This pull request removes the earlier workflows, so merging it would leave no update workflow that runs. Enable it on the repository's Actions page first, then choose Update repository files again. No change was made.`);
+  }
+  const leaves = (changes: RepositoryFileChange[], files: Map<string, string>) => { const change = changes.find((file) => file.path === earlierWorkflowPath); return change ? change.sha !== null : files.has(earlierWorkflowPath); };
+  await guard?.({ leavesEarlierWorkflow: leaves(outdated, installed) });
 
   // Reading pull requests first finds a missing Pull requests permission before anything is written.
   let existing: PullRequestLink | null;
@@ -235,14 +266,14 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
   const baseTree = commit?.tree?.sha;
   if (typeof baseTree !== "string" || !shaPattern.test(baseTree)) return unavailable();
 
-  // A deletion is only of the blob it expects: read the same files again at the exact commit the branch is built on.
-  // If main moved in between and any of them differs, nothing is written; the next attempt reads the new state.
-  if (retiring) {
-    let pinned: RepositoryFileChange[];
-    try { pinned = (await outdatedRepositoryFiles(call, repo, release, options, mainSha, releaseFiles)).changes; }
-    catch (error) { if (permissionDenied(error)) missing("contents"); return unavailable(); }
-    if (JSON.stringify(pinned) !== JSON.stringify(outdated)) return unavailable();
-  }
+  // What was reviewed and guarded is what the branch is built on: read the same files again at the exact commit it is
+  // built on, so a deletion is only of the blob it expects and a push in between (one that adds upgrade-web.yml, say)
+  // cannot slip past the guard. If anything differs, nothing is written; the next attempt reads the new state.
+  let pinned: { changes: RepositoryFileChange[]; installation: Map<string, string> };
+  try { pinned = await outdatedRepositoryFiles(call, repo, release, options, mainSha, releaseFiles); }
+  catch (error) { if (permissionDenied(error)) missing("contents"); return unavailable(); }
+  if (JSON.stringify(pinned.changes) !== JSON.stringify(outdated)) return unavailable();
+  await guard?.({ leavesEarlierWorkflow: leaves(pinned.changes, pinned.installation) });
   const entries: Array<{ path: string; mode: "100644"; type: "blob"; content?: string; sha?: null }> = [];
   for (const file of outdated) {
     if (file.sha === null) { entries.push({ path: file.path, mode: "100644", type: "blob", sha: null }); continue; }
@@ -282,6 +313,8 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
     ...list(removed.removed!),
     "",
     "After merging: install, resume and upgrade with the \"LancerLogin\" workflow instead of \"Install or upgrade LancerLogin\". \"Refresh web update credential\" is gone: to set or renew the GitHub token, paste it under Setup in Settings > Updates. Dashboard updates then run through the launcher.",
+    "",
+    "Merge it soon. Opening it needed Contents, Pull requests and Workflows on the GitHub token, and until it is merged the earlier workflows stay beside a token that can change this repository's files. Once it is merged, remove Pull requests and Workflows from the token on GitHub; updates and module changes need only Actions and Contents.",
     "",
     "lancerlogin.modules.json, other installation files and secrets are not changed.",
     "",

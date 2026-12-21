@@ -101,6 +101,14 @@ export const rescanScanRefusals = new Set(["possible_wrong_match"]);
 // never refused this way.
 export const moduleCheckOutRefusal = "module_check_out_refused";
 
+// A heartbeat reply's `features` names this when the Worker keeps a refused scan's rosterId for review (ledger N34 a).
+// A Worker before it refuses a review record with an unknown field, so records carry it only after a reply named it.
+export const scanRosterIdFeature = "scanRosterId";
+/** Retained scan records as this Worker accepts them: without rosterId unless it said it keeps them. */
+export function scanReviewRecordsFor(records, rosterIdAccepted) {
+  return rosterIdAccepted ? records : records.map(({ rosterId: _rosterId, ...record }) => record);
+}
+
 // Older APIs send no code. Recognize only their exact semantic messages.
 function legacyRejectionCode(status, error) {
   if (status === 404 && /(?:fingerprint|identity) is not linked to an active roster member/i.test(error)) return "roster_inactive";
@@ -166,7 +174,9 @@ export async function sendAttendance(config, event, { fetchImpl = fetch } = {}) 
     // pin travels only on a scan sent straight from a Require PIN kiosk; it is never part of a queued event. A scan
     // queued after the kiosk checked its cached hash says pinCheck "offline" instead. discordCode takes the place of
     // memberId on a scan sent straight from the code screen, and is likewise never part of a queued event.
-    body: JSON.stringify({ eventId: event.eventId, ...(typeof event.discordCode === "string" ? { discordCode: event.discordCode } : { memberId: event.memberId }), ...(event.meetingId ? { meetingId: event.meetingId } : {}), occurredAt: event.occurredAt, ...(event.pairingId ? { pairingId: event.pairingId } : {}), ...(Number.isInteger(event.matchScore) ? { matchScore: event.matchScore } : {}), ...(typeof event.pin === "string" ? { pin: event.pin } : {}), ...(event.pinCheck === "offline" ? { pinCheck: "offline" } : {}), rescanSupported: true, ...(event.moduleChecks === true ? { moduleChecks: true } : {}) }),
+    // rosterId goes with the memberId of a fingerprint, badge or code scan: the Worker records the scan for that roster
+    // member, never for whoever holds the typed ID now (ledger N34 a). A Worker before it ignores it.
+    body: JSON.stringify({ eventId: event.eventId, ...(typeof event.discordCode === "string" ? { discordCode: event.discordCode } : { memberId: event.memberId, ...(typeof event.rosterId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(event.rosterId) ? { rosterId: event.rosterId } : {}) }), ...(event.meetingId ? { meetingId: event.meetingId } : {}), occurredAt: event.occurredAt, ...(event.pairingId ? { pairingId: event.pairingId } : {}), ...(Number.isInteger(event.matchScore) ? { matchScore: event.matchScore } : {}), ...(typeof event.pin === "string" ? { pin: event.pin } : {}), ...(event.pinCheck === "offline" ? { pinCheck: "offline" } : {}), rescanSupported: true, ...(event.moduleChecks === true ? { moduleChecks: true } : {}) }),
   });
   if (response.status >= 400 && response.status < 500) {
     const contentType = response.headers.get("content-type") ?? "";

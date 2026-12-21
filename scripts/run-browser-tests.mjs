@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { browserGroups, parsePart, partitionGroup, specsForGroup } from "./browser-groups.mjs";
 import { prepareTestComposition, readTestSelection } from "./test-plugin-sources.mjs";
@@ -20,6 +21,8 @@ const playwrightCli = join(workspace, "node_modules", "playwright", "cli.js");
 //
 // --group <core|plugin|integration> runs one release-gate group from tests-browser/groups.json (see browser-groups.mjs).
 // core must run plugin-free; plugin and integration must run composed, so their plugin specs can never skip silently.
+// A spec a plugin carries in core-tests/ is listed there with "overlay": a composed group fails when the composed plugin
+// did not supply it.
 const takeOption = (args, name) => {
   const index = args.indexOf(name);
   if (index < 0) return { args, value: undefined };
@@ -41,10 +44,16 @@ if (group) {
 const partOption = takeOption(groupOption.args, "--part");
 if (partOption.value && !group) throw new Error("--part needs --group");
 if (partOption.value && partOption.args.some((arg) => arg === "--shard" || arg.startsWith("--shard="))) throw new Error("--part replaces --shard; use one of them");
+// The module IDs this run composed, from the staged manifest the composition leaves (as overlayComposedPlugins reads it).
+const composedModules = () => {
+  const staged = join(workspace, ".provision", "module-migrations.json");
+  return selection && existsSync(staged) ? (JSON.parse(readFileSync(staged, "utf8")).modules ?? []).map((module) => module.id) : [];
+};
 const groupSpecs = () => {
-  if (!partOption.value) return specsForGroup(group, workspace);
+  const options = { composedModules: composedModules() };
+  if (!partOption.value) return specsForGroup(group, workspace, options);
   const { part, parts } = parsePart(partOption.value);
-  return partitionGroup(group, parts, workspace)[part - 1].files;
+  return partitionGroup(group, parts, workspace, options)[part - 1].files;
 };
 // --server <build|dev> chooses how playwright.config.ts serves the dashboard: a production build (the CI default) or the
 // Vite dev server (the local default).

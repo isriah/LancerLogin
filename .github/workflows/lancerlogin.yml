@@ -198,6 +198,9 @@ jobs:
           LANCERLOGIN_SETUP_CODE: ${{ secrets.LANCERLOGIN_SETUP_CODE }}
           LANCERLOGIN_WEB_UPDATE_TOKEN: ${{ secrets.LANCERLOGIN_WEB_UPDATE_TOKEN }}
           LANCERLOGIN_MODULE_SELECTION_TOKEN: ${{ secrets.LANCERLOGIN_MODULE_SELECTION_TOKEN }}
+          # Only lifts the anonymous rate limit on preflight's public release reads (publicReadToken); child processes
+          # never receive it (withoutSecrets). The job's token can only read this repository's contents.
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/launch.mjs preflight
       - name: Build
         working-directory: lancerlogin-source

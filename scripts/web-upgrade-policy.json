@@ -590,6 +590,26 @@
       "name": "0118_github_credentials.sql",
       "sha256": "0719a7b74647474501eb48992132d609e4e39cfaebbaa792e262d27b267b8c85",
       "forwardCompatible": true
+    },
+    {
+      "name": "0119_member_former_ids.sql",
+      "sha256": "b4e15739325d2f17890d00898bbc3d8f57bf8f517ddfc13dcb871a144c9845ce",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0120_member_id_change_keeps_fingerprints.sql",
+      "sha256": "98dcbfc1d61f806d291c8a1aac53b28b4cf571768e4c4627872d3afdca8de77b",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0121_fingerprint_link_review.sql",
+      "sha256": "a26e7d60611d3776021ab929cb83a953d71d997b8b87bd00a4730cc9cdf1396a",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0122_drop_fingerprint_relay_tables.sql",
+      "sha256": "298492524c369448d87100a44af3d052b572e6be632130dc1ba9ed18c689a4eb",
+      "forwardCompatible": true
     }
   ]
 }

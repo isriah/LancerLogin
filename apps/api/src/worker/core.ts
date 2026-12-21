@@ -58,7 +58,7 @@ export type RecurrenceFrequency = "daily" | "weekly" | "biweekly" | "monthly";
 export type MeetingInput = { meetingId?: string; title?: string; startsAt?: string; endsAt?: string | null; required?: boolean; notes?: string | null; weightCategoryId?: string | null; audienceMode?: "all" | "labels"; audienceLabelIds?: string[]; requireCheckOut?: boolean | null; discordCheckIn?: "off" | "on" | "code" | null; impactToken?: string; recurrence?: { frequency?: RecurrenceFrequency; until?: string } };
 export type MeetingWeightCategory = { id: string; name: string; weight: number; minimumDurationMinutes?: number | null; position: number; active: number | boolean };
 export type MeetingWeightCategoryInput = { name?: string; weight?: number; minimumDurationMinutes?: number | null; active?: boolean };
-export type KioskCommandType = "reload_display" | "restart_service" | "reboot" | "reset_network_pin" | "install_latest" | "erase_unlinked_fingerprints";
+export type KioskCommandType = "reload_display" | "restart_service" | "reboot" | "reset_network_pin" | "install_latest" | "erase_unlinked_fingerprints" | "remove_fingerprint_link";
 export type KioskAuthenticationMethod = "fingerprint" | "rfid" | "nfc" | "member_id" | "qr";
 export const kioskAuthenticationMethods = new Set<KioskAuthenticationMethod>(["fingerprint", "rfid", "nfc", "member_id", "qr"]);
 export type KioskKind = "pi" | "web";
@@ -83,12 +83,13 @@ export function response(body: unknown, status = 200, extraHeaders?: HeadersInit
   return Response.json(body, { status, headers });
 }
 /**
- * Responses from a POST that only previews (an impact check, a dry-run import, a Discord role preview): they queue no
- * scheduler work, so the router does not poke the scheduler for them even though their path is one whose writes do.
- * A poke wakes the Durable Object, which then runs alarm slices with nothing to deliver.
+ * Responses from a POST that only previews (an impact check, a dry-run import, a Discord role preview, or a plugin's
+ * `respondReadOnly`): they queue no scheduler work, so the router does not poke the scheduler for them even though their
+ * path is one whose writes do. A poke wakes the Durable Object, which then runs alarm slices with nothing to deliver.
+ * The router's check is one WeakSet lookup.
  */
 export const previewResponses = new WeakSet<Response>();
-export function previewResponse(body: unknown): Response { const result = response(body); previewResponses.add(result); return result; }
+export function previewResponse(body: unknown, status = 200): Response { const result = response(body, status); previewResponses.add(result); return result; }
 export function withCors(result: Response, request: Request, env: Env): Response {
   const headers = new Headers(result.headers);
   const origin = request.headers.get("origin");
@@ -129,6 +130,15 @@ const integrationTitles = { google: "Google OAuth", resend: "Resend", discord: "
  */
 export class IntegrationUnreadableError extends HttpError {
   constructor(provider: keyof typeof integrationTitles) { super(503, `The saved ${integrationTitles[provider]} credentials can't be read. Enter them again under Settings > Integrations.`, undefined, "integration_unreadable"); }
+}
+/**
+ * For a route anyone can call (plain Google sign-in, Discord's interactions endpoint): a refusal caused by this
+ * installation's setup, which is every 503 its credential read throws (no or a bad integration key, credentials missing,
+ * off or unreadable), becomes `message` with no code, so a stranger learns nothing about how it is configured. Signed-in
+ * Admin routes keep the specific text. Use as `.catch(publicSetupRefusal(message))`.
+ */
+export function publicSetupRefusal(message: string): (error: unknown) => never {
+  return (error) => { if (error instanceof HttpError && error.status === 503) throw new HttpError(503, message); throw error; };
 }
 const INTEGRATION_KEY_INVALID = "Integration encryption is not configured correctly: INTEGRATION_KEY must be 32 random bytes";
 /** The one place saved integration credentials are decrypted for use: a failure is an IntegrationUnreadableError, never a raw crypto error. */

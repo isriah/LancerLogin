@@ -1,5 +1,5 @@
-import { DISCORD_CALENDAR_HORIZON_DAYS, calendarLifecycleQueue, calendarTargets, completeCalendarRemoval, discordCalendarSyncStatements, dueCalendarWork, failCalendarRemoval, calendarCatchUp, calendarFailedRetry, calendarRemovalRetry, calendarWaitingCount, discordCalendarHold, discordCalendarHoldRelease, discordCalendarUnlinkedEvent, leaseDiscordCalendarRemoval, DISCORD_REMOVAL_LEASE_MS, DISCORD_CALENDAR_HOLD_MS, dropCalendarRemoval, type DiscordCalendarHoldScope, type CalendarQueueSummary, type CalendarRemoval } from "../calendar-queue.ts";
-import { type D1Database, type D1Result } from "../d1-usage.ts";
+import { DISCORD_CALENDAR_HORIZON_DAYS, DISCORD_ORPHAN_PREFIX, discordCalendarHoldCount, discordCalendarHoldCountClear, type DiscordCalendarHoldKind, calendarLifecycleQueue,calendarTargets, completeCalendarRemoval, discordCalendarSyncStatements, dueCalendarWork, failCalendarRemoval, calendarCatchUp, calendarFailedRetry, calendarRemovalRetry, calendarWaitingCount, discordCalendarHold, discordCalendarHoldRelease, discordCalendarUnlinkedEvent, discordCalendarUnremovedClear, leaseDiscordCalendarRemoval, DISCORD_REMOVAL_LEASE_MS, DISCORD_CALENDAR_HOLD_MS, dropCalendarRemoval, type DiscordCalendarHoldScope, type CalendarQueueSummary, type CalendarRemoval } from "../calendar-queue.ts";
+import { type D1Database, type D1Result, type D1Statement } from "../d1-usage.ts";
 import { SchedulerBudgetError, type PassCost } from "../scheduler-budget.ts";
 import { HttpError } from "../http-error.ts";
 import { DiscordRateLimitError } from "../discord-rate-limit.ts";
@@ -53,7 +53,8 @@ const DISCORD_UNKNOWN_GUILD = 10004;
  * says nothing about the event, which is still there for anyone who can see the server, so it never counts as gone.
  */
 const discordCalendarEventGone = (error: unknown) => error instanceof DiscordResponseError && error.discordStatus === 404 && error.discordCode !== DISCORD_UNKNOWN_GUILD;
-type DiscordCalendarQueueHold = { ms: number; scope: DiscordCalendarHoldScope };
+/** `kind` is set for a refusal that only an Admin can end, so that holds of it in a row are counted (ledger N7). */
+type DiscordCalendarQueueHold = { ms: number; scope: DiscordCalendarHoldScope; kind?: DiscordCalendarHoldKind };
 /**
  * What a refusal holds of Discord's calendar queue and for how long, or null when the failure is the operation's own (a
  * title Discord will not take, an outage). A rate limit, a rejected token and a server the bot is not in would refuse
@@ -62,15 +63,80 @@ type DiscordCalendarQueueHold = { ms: number; scope: DiscordCalendarHoldScope };
  */
 function discordCalendarQueueHold(error: unknown, action: "upsert" | "delete"): DiscordCalendarQueueHold | null {
   if (error instanceof DiscordRateLimitError) return { ms: Math.min(3_600_000, Math.max(60_000, error.retryAfterMs)), scope: "all" };
-  if (error instanceof DiscordTokenError || (error instanceof DiscordResponseError && error.discordCode === DISCORD_UNKNOWN_GUILD)) return { ms: DISCORD_CALENDAR_HOLD_MS, scope: "all" };
-  if (error instanceof DiscordPermissionError) return { ms: DISCORD_CALENDAR_HOLD_MS, scope: action };
+  if (error instanceof DiscordTokenError) return { ms: DISCORD_CALENDAR_HOLD_MS, scope: "all", kind: "token" };
+  if (error instanceof DiscordResponseError && error.discordCode === DISCORD_UNKNOWN_GUILD) return { ms: DISCORD_CALENDAR_HOLD_MS, scope: "all", kind: "server" };
+  if (error instanceof DiscordPermissionError) return { ms: DISCORD_CALENDAR_HOLD_MS, scope: action, kind: "permission" };
   return null;
 }
 const DISCORD_EVENT_LOST_IN_PROGRESS = "This meeting's Discord event was removed on Discord after the meeting started. Discord cannot be given a new event for a meeting in progress, so it has none.";
-type DiscordScheduledEvent = { id?: string; entity_metadata?: { location?: string } };
+type DiscordScheduledEvent = { id?: string; creator_id?: string | null; entity_metadata?: { location?: string } };
 async function discordCalendarCorrelationLocation(meetingId: string, generation: number): Promise<string> { return `LancerLogin · ${(await sha256(`discord-calendar:primary:${meetingId}:${generation}`)).slice(0, 24)}`; }
 async function reconcileDiscordCalendarEvent(config: Record<string, string>, correlationLocation: string, listEvents: () => Promise<DiscordScheduledEvent[]>): Promise<string | undefined> {
   return (await listEvents()).find((event) => event.entity_metadata?.location === correlationLocation && typeof event.id === "string" && event.id.length > 0)?.id;
+}
+/** How long after a meeting's data was deleted its create in doubt is checked: a delivery still in flight has finished by then. */
+const ORPHAN_CHECK_DELAY_MS = 10 * 60_000;
+/** The first key after every `calendar-orphan:` key (';' follows ':'), so the due read searches the primary key by range. */
+const ORPHAN_PREFIX_END = `${DISCORD_ORPHAN_PREFIX.slice(0, -1)};`;
+const ORPHAN_CHECK_LIMIT = 10;
+/** Checks that could not run (another server, Discord unreachable) are tried once a day, this many times, then dropped. */
+const ORPHAN_CHECK_ATTEMPTS = 7;
+/** One list of the server's events (counted up to three times, as discordRequest may retry a short rate limit) and one batch. */
+const DISCORD_ORPHAN_SWEEP_COST: PassCost = { d1: 1, external: 3 };
+type DiscordOrphanCheck = { key: string; server: string | null; checks: number };
+/**
+ * Looks for the events of creates in doubt whose meetings were deleted outright (discordCalendarOrphanChecks, ledger N7)
+ * in one list of the server's events (shared with this pass's reconciliation) and queues a removal for each one found;
+ * the removal goes out through calendar_event_removals as any other. An event is taken only when its location is exactly
+ * the correlation location of the remembered meeting and generation: that location is a hash of this installation's own
+ * meeting id, so an event another installation or a person made never matches, whatever it is called or where it is.
+ * When the event names its creator and the saved Application ID is known, they must match as well. No removal is queued
+ * for an event that a mapping holds, or while the meeting and generation have a mapping or an upsert again (a restore
+ * brought it back: its own delivery reconciles it). Returns the hold to start when Discord refused the list.
+ */
+/**
+ * Statements that put orphan checks that could not run off for a day, counting the try; after ORPHAN_CHECK_ATTEMPTS
+ * tries a check is dropped with an audit entry naming `error`.
+ */
+function postponeDiscordOrphanChecks(db: D1Database, postponed: DiscordOrphanCheck[], error: string): D1Statement[] {
+  const now = new Date().toISOString(); const later = new Date(Date.now() + 86_400_000).toISOString();
+  return postponed.flatMap((check) => check.checks + 1 >= ORPHAN_CHECK_ATTEMPTS
+    ? [db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ?").bind(check.key), db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', NULL, 'calendar.event_removal_abandoned', 'integration', 'discord', ?, ?)").bind(crypto.randomUUID(), JSON.stringify({ check: check.key, ...(check.server ? { serverId: check.server } : {}), error }), now)]
+    : [db.prepare("UPDATE integration_state SET content_hash = ?, updated_at = ? WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ?").bind(String(check.checks + 1), later, check.key)]);
+}
+async function sweepDiscordCalendarOrphans(db: D1Database, config: Record<string, string>, checks: DiscordOrphanCheck[], listEvents: () => Promise<DiscordScheduledEvent[]>): Promise<DiscordCalendarQueueHold | null> {
+  const now = new Date().toISOString(); const later = new Date(Date.now() + 86_400_000).toISOString();
+  // A check for another server cannot be made with this connection; it waits a day, as one Discord could not answer.
+  const here = checks.filter((check) => !check.server || check.server === config.guildId); const elsewhere = checks.filter((check) => !here.includes(check));
+  const postpone = (postponed: DiscordOrphanCheck[], error: string) => postponeDiscordOrphanChecks(db, postponed, error);
+  let events: DiscordScheduledEvent[] = []; let held: DiscordCalendarQueueHold | null = null; let listed = false;
+  if (here.length) try { events = await listEvents(); listed = true; } catch (error) {
+    if (error instanceof SchedulerBudgetError) throw error;
+    held = discordCalendarQueueHold(error, "delete");
+  }
+  // A list Discord answered is a request it accepted: holds in a row are counted from nothing again.
+  const statements = [...postpone(elsewhere, "The server this event may be on is no longer the connected one"), ...(listed ? [discordCalendarHoldCountClear(db)] : postpone(here, "Discord's event list could not be read"))];
+  if (listed) for (const check of here) {
+    const separator = check.key.lastIndexOf(":"); const meetingId = check.key.slice(DISCORD_ORPHAN_PREFIX.length, separator); const generation = Number(check.key.slice(separator + 1));
+    const location = await discordCalendarCorrelationLocation(meetingId, generation);
+    const found = events.filter((event) => event.entity_metadata?.location === location && typeof event.id === "string" && /^\d{10,24}$/.test(event.id) && !(event.creator_id && config.applicationId && event.creator_id !== config.applicationId));
+    const unclaimed = "NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings m WHERE m.installation_id = 'primary' AND (m.event_id = ? OR (m.meeting_id = ? AND m.generation = ?))) AND NOT EXISTS (SELECT 1 FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.meeting_id = ? AND o.generation = ? AND o.action = 'upsert')";
+    for (const event of found) statements.push(
+      db.prepare(`INSERT OR IGNORE INTO calendar_event_removals (installation_id, provider, event_id, target, attempts, next_attempt_at, updated_at) SELECT 'primary', 'discord', ?, ?, 0, ?, ? WHERE ${unclaimed}`).bind(event.id, config.guildId, now, now, event.id, meetingId, generation, meetingId, generation),
+      db.prepare(`INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', NULL, 'discord.calendar_orphan_found', 'meeting', ?, ?, ? WHERE ${unclaimed} AND EXISTS (SELECT 1 FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = 'discord' AND event_id = ?)`).bind(crypto.randomUUID(), meetingId, JSON.stringify({ eventId: event.id, serverId: config.guildId }), now, event.id, meetingId, generation, meetingId, generation, event.id),
+    );
+    // The check is done only while the meeting and generation are nobody's: when they have a mapping or an upsert again
+    // (a restore brought the meeting back), that upsert reconciles by location and settles the check itself. Until then
+    // the check waits a day, so the event is not lost if that upsert goes away again.
+    statements.push(
+      db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings m WHERE m.installation_id = 'primary' AND m.meeting_id = ? AND m.generation = ?) AND NOT EXISTS (SELECT 1 FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.meeting_id = ? AND o.generation = ? AND o.action = 'upsert')").bind(check.key, meetingId, generation, meetingId, generation),
+      db.prepare("UPDATE integration_state SET updated_at = ?, content_hash = CAST(CAST(content_hash AS INTEGER) + 1 AS TEXT) WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ?").bind(later, check.key),
+      // A meeting that keeps its mapping without ever linking the event (it ended first, say) does not keep the check forever.
+      db.prepare(`DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND CAST(content_hash AS INTEGER) >= ${ORPHAN_CHECK_ATTEMPTS}`).bind(check.key),
+    );
+  }
+  if (statements.length) await db.batch(statements);
+  return held;
 }
 /**
  * The scheduled Discord calendar delivery: the oldest due operations, then due event removals. Nothing else delivers to
@@ -88,14 +154,28 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
   // the horizon is checked here as well, for operations queued before that and meetings moved since. A meeting that
   // already has an event keeps it in sync. Work due at once goes deletes first, then by meeting start (calendar-queue.ts).
   const horizon = discordCalendarHorizon(Date.now());
-  const { operations, removals } = await dueCalendarWork<DiscordCalendarOperation>(db, "discord", `SELECT o.meeting_id AS meetingId, o.generation, o.action, o.event_id AS eventId, o.status, o.attempts, o.revision, o.actor_user_id AS actorUserId, o.lease_token AS claimedBefore, NULL AS removalAttempts, NULL AS removalTarget FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.status != 'delivered' AND o.next_attempt_at IS NOT NULL AND o.next_attempt_at <= ? AND (o.status != 'processing' OR o.lease_expires_at <= ?) AND NOT (o.action = 'upsert' AND EXISTS (SELECT 1 FROM meetings hm WHERE hm.installation_id = o.installation_id AND hm.id = o.meeting_id AND hm.starts_at > ?) AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings hx WHERE hx.installation_id = o.installation_id AND hx.meeting_id = o.meeting_id AND hx.generation = o.generation AND hx.event_id IS NOT NULL)) ORDER BY o.next_attempt_at, o.starts_at LIMIT ${DISCORD_CALENDAR_OPERATION_BATCH_LIMIT}`, [now, now, horizon], "NULL, 0, 'delete', r.event_id, 'pending', 0, 0, NULL, NULL", DISCORD_CALENDAR_OPERATION_BATCH_LIMIT, now);
-  if (!operations.length && !removals.length) return discordCalendarEmptySummary();
+  // The same read finds the orphan checks that are due (discordCalendarOrphanChecks), as rows with action 'orphan', so an
+  // idle pass still costs one query. A check is due ORPHAN_CHECK_DELAY_MS after it was recorded, once a delivery still in
+  // flight then would have finished (and linked or recorded its event itself), and a day after a check that could not run.
+  const orphanDue = new Date(Date.now() - ORPHAN_CHECK_DELAY_MS).toISOString();
+  const due = await dueCalendarWork<DiscordCalendarOperation>(db, "discord", `SELECT * FROM (SELECT o.meeting_id AS meetingId, o.generation, o.action, o.event_id AS eventId, o.status, o.attempts, o.revision, o.actor_user_id AS actorUserId, o.lease_token AS claimedBefore, NULL AS removalAttempts, NULL AS removalTarget FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.status != 'delivered' AND o.next_attempt_at IS NOT NULL AND o.next_attempt_at <= ? AND (o.status != 'processing' OR o.lease_expires_at <= ?) AND NOT (o.action = 'upsert' AND EXISTS (SELECT 1 FROM meetings hm WHERE hm.installation_id = o.installation_id AND hm.id = o.meeting_id AND hm.starts_at > ?) AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings hx WHERE hx.installation_id = o.installation_id AND hx.meeting_id = o.meeting_id AND hx.generation = o.generation AND hx.event_id IS NOT NULL)) ORDER BY o.next_attempt_at, o.starts_at LIMIT ${DISCORD_CALENDAR_OPERATION_BATCH_LIMIT}) UNION ALL SELECT * FROM (SELECT s.state_key, 0, 'orphan', s.external_id, 'pending', CAST(s.content_hash AS INTEGER), 0, NULL, NULL, NULL, NULL FROM integration_state s WHERE s.installation_id = 'primary' AND s.provider = 'discord' AND s.state_key >= '${DISCORD_ORPHAN_PREFIX}' AND s.state_key < '${ORPHAN_PREFIX_END}' AND s.updated_at <= ? LIMIT ${ORPHAN_CHECK_LIMIT})`, [now, now, horizon, orphanDue], "NULL, 0, 'delete', r.event_id, 'pending', 0, 0, NULL, NULL", DISCORD_CALENDAR_OPERATION_BATCH_LIMIT, now);
+  const removals = due.removals; const operations = due.operations.filter((row) => String(row.action) !== "orphan");
+  const orphanChecks = due.operations.filter((row) => String(row.action) === "orphan").map((row) => ({ key: String(row.meetingId), server: (row.eventId as string | null) ?? null, checks: Number(row.attempts ?? 0) }));
+  if (!operations.length && !removals.length && !orphanChecks.length) return discordCalendarEmptySummary();
   // Without its configuration nothing here can proceed: everything due is held, so the job neither asks to run again at
   // once nor reads the same work on every round.
   // One end time for a hold, so the refused operation and the work held behind it fall due together.
   let heldUntil: string | undefined; const holdEnd = (held: DiscordCalendarQueueHold) => heldUntil ??= new Date(Date.now() + held.ms).toISOString();
-  const hold = (held: DiscordCalendarQueueHold) => db.batch(discordCalendarHold(db, holdEnd(held), now, held.scope));
-  let config: Record<string, string>; try { config = await discordConfiguration(env); } catch (error) { if (error instanceof SchedulerBudgetError) throw error; await hold({ ms: DISCORD_CALENDAR_HOLD_MS, scope: "all" }); return { ...discordCalendarEmptySummary(), queued: operations.length }; }
+  // The hold's batch also counts it, when it is a refusal only an Admin can end (discordCalendarHoldCount, ledger N7).
+  const hold = (held: DiscordCalendarQueueHold) => db.batch([...discordCalendarHold(db, holdEnd(held), now, held.scope), ...(held.kind ? discordCalendarHoldCount(db, held.kind, now) : [])]);
+  // Due orphan checks are put off for a day like any check that cannot run, and only real work is held and counted, so a
+  // check alone neither holds nor escalates on every pass (ledger N7).
+  let config: Record<string, string>; try { config = await discordConfiguration(env); } catch (error) {
+    if (error instanceof SchedulerBudgetError) throw error;
+    if (orphanChecks.length) await db.batch(postponeDiscordOrphanChecks(db, orphanChecks, "The saved Discord credentials could not be read"));
+    if (operations.length || removals.length) await hold({ ms: DISCORD_CALENDAR_HOLD_MS, scope: "all", kind: "configuration" });
+    return { ...discordCalendarEmptySummary(), queued: operations.length };
+  }
   const full = operations.length + removals.length === DISCORD_CALENDAR_OPERATION_BATCH_LIMIT;
   const summary = discordCalendarEmptySummary();
   // One list per batch: each meeting's correlation location is unique, so events this batch creates are never looked up.
@@ -122,10 +202,15 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
           db.prepare("UPDATE discord_calendar_event_mappings SET event_id = NULL, synced_at = ?, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND active = 0 AND EXISTS (SELECT 1 FROM discord_calendar_operations WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND action = 'delete' AND lease_token = ?)").bind(completedAt, completedAt, operation.meetingId, operation.generation, operation.meetingId, operation.generation, operation.leaseToken),
           db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND external_id = ? AND EXISTS (SELECT 1 FROM discord_calendar_operations WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND action = 'delete' AND lease_token = ?)").bind(`calendar:${operation.meetingId}`, operation.eventId, operation.meetingId, operation.generation, operation.leaseToken),
           db.prepare("UPDATE discord_calendar_operations SET status = CASE WHEN revision = ? THEN 'delivered' ELSE 'pending' END, attempts = attempts + 1, next_attempt_at = CASE WHEN revision = ? THEN NULL ELSE ? END, lease_token = NULL, lease_expires_at = NULL, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND action = 'delete' AND lease_token = ?").bind(operation.revision, operation.revision, completedAt, completedAt, operation.meetingId, operation.generation, operation.leaseToken),
+          // Discord took a request: holds in a row are counted from nothing again.
+          discordCalendarHoldCountClear(db),
         ]);
       } else {
         const meeting = await db.prepare("SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, notes, required, attendance_weight AS attendanceWeight FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(operation.meetingId).first<{ id: string; title: string; startsAt: string; endsAt: string; notes?: string | null; required: number; attendanceWeight: number }>();
-        const mapping = await db.prepare("SELECT event_id AS eventId, active FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ?").bind(operation.meetingId, operation.generation).first<{ eventId?: string | null; active: number }>();
+        // orphanCheck: this meeting and generation were remembered as a create in doubt when the meeting's data was
+        // deleted, and the meeting is back (a restore): Discord may have its event at this location already (ledger N7).
+        const orphanKey = `${DISCORD_ORPHAN_PREFIX}${operation.meetingId}:${operation.generation}`;
+        const mapping = await db.prepare("SELECT x.*, EXISTS (SELECT 1 FROM integration_state s WHERE s.installation_id = 'primary' AND s.provider = 'discord' AND s.state_key = ?) AS orphanCheck FROM (SELECT event_id AS eventId, active FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ?) x").bind(orphanKey, operation.meetingId, operation.generation).first<{ eventId?: string | null; active: number; orphanCheck: number }>();
         if (!meeting || !mapping?.active) { await db.prepare("UPDATE discord_calendar_operations SET status = 'delivered', next_attempt_at = NULL, lease_token = NULL, lease_expires_at = NULL, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND action = 'upsert' AND lease_token = ?").bind(now, operation.meetingId, operation.generation, operation.leaseToken).run(); summary.skipped += 1; summary.outcomes.push({ meetingId: operation.meetingId, title, status: "skipped", reason: "Meeting is no longer active" }); continue; }
         title = meeting.title;
         if (Date.parse(meeting.endsAt) < Date.now()) { await db.prepare("UPDATE discord_calendar_operations SET status = 'delivered', next_attempt_at = NULL, lease_token = NULL, lease_expires_at = NULL, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND action = 'upsert' AND lease_token = ?").bind(now, operation.meetingId, operation.generation, operation.leaseToken).run(); summary.skipped += 1; summary.outcomes.push({ meetingId: operation.meetingId, title, status: "skipped", reason: "Meeting has already ended" }); continue; }
@@ -138,7 +223,7 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
         let eventId = mapping.eventId ?? undefined;
         // A row that still carries a lease token was claimed by a delivery whose closing write never ran (the slice was
         // stopped, or the budget refused the write): Discord may already have the event, whatever the row says now.
-        let needsReconciliation = started || operation.status === "processing" || Number(operation.attempts) > 0 || Boolean(operation.claimedBefore);
+        let needsReconciliation = started || operation.status === "processing" || Number(operation.attempts) > 0 || Boolean(operation.claimedBefore) || Number(mapping.orphanCheck) > 0;
         if (eventId) try { await discordRequest(config, `/guilds/${config.guildId}/scheduled-events/${eventId}`, { method: "PATCH", body: JSON.stringify(payload) }); needsReconciliation = false; } catch (error) { if (discordCalendarEventGone(error)) { eventId = undefined; needsReconciliation = true; } else throw error; }
         if (!eventId && needsReconciliation) eventId = await reconcileDiscordCalendarEvent(config, correlationLocation, listEvents);
         if (eventId && needsReconciliation) await discordRequest(config, `/guilds/${config.guildId}/scheduled-events/${eventId}`, { method: "PATCH", body: JSON.stringify(payload) });
@@ -161,6 +246,9 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
           // outright, or the Discord connection was replaced for another server or removed, while Discord was answering.
           // (A row that another delivery claimed since is still there, and that delivery finds the event by its location.)
           ...discordCalendarUnlinkedEvent(db, config.guildId || null, operation.meetingId, operation.generation, eventId, completedAt),
+          discordCalendarHoldCountClear(db),
+          // The meeting's event is linked now (found by its location, or created when there was none): its check is settled.
+          db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND EXISTS (SELECT 1 FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND event_id = ?)").bind(orphanKey, operation.meetingId, operation.generation, eventId),
         ]);
         if ((completion[3]?.meta?.changes ?? 1) > 0) await db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', ?, 'discord.calendar_synced', 'meeting', ?, ?, ?)").bind(crypto.randomUUID(), operation.actorUserId ?? null, operation.meetingId, JSON.stringify({ eventId }), completedAt).run();
       }
@@ -171,6 +259,7 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
   // Once Discord has refused for want of a permission or a valid token, or rate limited the bot, the rest of the queue
   // would be refused the same way: this batch's removals are not sent and keep their attempts (only an attempt that was
   // made counts), the due work the refusal covers is held (discordCalendarHold), and the job does not ask to run again at once.
+  const refusedServers = new Set<string>();
   const refused = (removal: CalendarRemoval, error: unknown) => failCalendarRemoval(db, "discord", removal, error instanceof Error ? error.message : "Discord calendar delivery failed", error instanceof DiscordRateLimitError ? error.retryAfterMs : 0);
   for (const removal of removals) {
     if (stopped) break;
@@ -179,6 +268,7 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
     // server when the bot now configured can still do that there (the same bot moved to another server, say), and
     // never sent to the configured server. A target that is not a server id cannot be asked at all.
     const elsewhere = Boolean(removal.target && removal.target !== config.guildId);
+    if (elsewhere && refusedServers.has(removal.target!)) continue;
     if (elsewhere && !/^\d{10,24}$/.test(removal.target!)) { await dropCalendarRemoval(db, "discord", removal); continue; }
     // The removal is leased before it is sent (leaseDiscordCalendarRemoval): one that was cancelled since this job
     // read it, or whose event an active mapping holds, belongs to a server that came back and must not be removed. The
@@ -190,17 +280,24 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
     try {
       try { await discordRequest(config, `/guilds/${elsewhere ? removal.target : config.guildId}/scheduled-events/${removal.eventId}`, { method: "DELETE" }); }
       catch (error) { if (!discordCalendarEventGone(error)) throw error; }
-      await completeCalendarRemoval(db, "discord", removal);
+      // The connected server took the request: holds in a row are counted from nothing again (ledger N7).
+      await completeCalendarRemoval(db, "discord", removal, elsewhere ? [] : [discordCalendarHoldCountClear(db)]);
     } catch (error) {
       if (error instanceof SchedulerBudgetError) throw error;
       // The other server refused this bot or does not know it: that says nothing about the configured server, so the
       // queue is not held; the removal is given up and recorded with the server it was for. A rejected token, a rate
-      // limit or an outage is the bot's own trouble and is handled as for any removal.
+      // limit or an outage is retried as for any removal, but holds nothing of the connected server's work (below).
       if (elsewhere && (error instanceof DiscordPermissionError || (error instanceof DiscordResponseError && error.discordStatus < 500))) { await dropCalendarRemoval(db, "discord", removal); continue; }
       await refused(removal, error);
+      // A rate limit or a rejected token met on another server's route is that removal's own trouble (N15 e): it waits on
+      // its own backoff (failCalendarRemoval, at least Discord's retry-after) and the connected server's work goes on. If
+      // the token is really rejected everywhere, the connected server's next request meets that and holds the queue.
+      // That server's other removals are not sent in this pass (they would meet the same answer) and stay due.
+      if (elsewhere) { if (discordCalendarQueueHold(error, "delete")) refusedServers.add(removal.target!); continue; }
       held = discordCalendarQueueHold(error, "delete"); if (held) stopped = true;
     }
   }
+  if (orphanChecks.length && !stopped && passAllows(env, DISCORD_ORPHAN_SWEEP_COST)) held = await sweepDiscordCalendarOrphans(db, config, orphanChecks, listEvents) ?? held;
   if (held) await hold(held);
   if (full && !stopped) passMore(env);
   return summary;
@@ -213,7 +310,9 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
 async function queueAllDiscordCalendarMeetings(db: D1Database, principal: Principal, env: Env) {
   const now = new Date().toISOString(); const upcoming = calendarTargets.upcoming(now);
   const catchUp = calendarCatchUp(db, "discord", now, principal.userId);
-  const results = await db.batch([...catchUp.statements, calendarRemovalRetry(db, "discord", now), calendarWaitingCount(db, "discord", now),
+  // Sync all also clears the count of old-server events that could not be removed (discordCalendarUnremovedClear), and
+  // ends a hold as Retry does: deletes and removals a refusal held back go out with the rest (ledger N7).
+  const results = await db.batch([...catchUp.statements, ...discordCalendarHoldRelease(db, now), discordCalendarUnremovedClear(db), discordCalendarHoldCountClear(db), calendarRemovalRetry(db, "discord", now), calendarWaitingCount(db, "discord", now),
     db.prepare(`SELECT COUNT(*) AS selected, COALESCE(SUM(CASE WHEN julianday(m.starts_at) > julianday(?) + ${DISCORD_CALENDAR_HORIZON_DAYS} AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings d WHERE d.installation_id = 'primary' AND d.meeting_id = m.id AND d.event_id IS NOT NULL) THEN 1 ELSE 0 END), 0) AS deferred FROM meetings m WHERE m.id IN (${upcoming.sql})`).bind(now, ...upcoming.values)]);
   const counts = (results.at(-1) as D1Result<{ selected: number; deferred: number }>).results?.[0];
   return { ...discordCalendarEmptySummary(), queued: catchUp.queued(results, 0), selected: Number(counts?.selected ?? 0), deferred: Number(counts?.deferred ?? 0), deletesQueued: catchUp.deletesQueued(results, 0), remaining: 0, waiting: Number((results.at(-2) as D1Result<{ waiting: number }>).results?.[0]?.waiting ?? 0), perPass: calendarPerPass.discord };
@@ -225,9 +324,10 @@ async function queueAllDiscordCalendarMeetings(db: D1Database, principal: Princi
  */
 export async function retryDiscordCalendarOperations(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); await requireIntegrationConfigured(env, "discord"); const db = requireDatabase(env); const now = new Date().toISOString();
-  const results = await db.batch([calendarFailedRetry(db, "discord", now), calendarRemovalRetry(db, "discord", now), ...discordCalendarHoldRelease(db, now), calendarWaitingCount(db, "discord", now)]);
+  // Retry also starts the count of holds in a row again (ledger N7): the Admin has seen the problem and acted on it.
+  const results = await db.batch([discordCalendarHoldCountClear(db), calendarFailedRetry(db, "discord", now), calendarRemovalRetry(db, "discord", now), ...discordCalendarHoldRelease(db, now), calendarWaitingCount(db, "discord", now)]);
   // Everything the request made due again: failed operations, set-aside removals, and the work a hold was keeping back.
-  const result = { synced: 0, queued: results.slice(0, -1).reduce((total, made) => total + (made.meta?.changes ?? 0), 0), failed: 0 };
+  const result = { synced: 0, queued: results.slice(1, -1).reduce((total, made) => total + (made.meta?.changes ?? 0), 0), failed: 0 };
   await writeAudit(db, principal, "discord.calendar_retry_requested", "integration", "discord", result);
   return response({ ...result, waiting: Number((results.at(-1) as D1Result<{ waiting: number }>).results?.[0]?.waiting ?? 0), scheduler: calendarSchedulerMode(env), perPass: calendarPerPass.discord });
 }

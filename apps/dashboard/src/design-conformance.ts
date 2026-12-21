@@ -6,6 +6,7 @@ export type DashboardConformanceSurface = {
   routes: readonly string[];
   overlays: readonly string[];
   states: readonly string[];
+  /** Spec files in tests-browser. A plugin's own specs come from its core-tests/ (tests-browser/groups.json `overlay`). */
   browserSpecs: readonly string[];
 };
 

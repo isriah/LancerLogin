@@ -2,6 +2,9 @@ import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 
+const maximumFormerMemberIds = 8;
+export const heldForReassignedId = "member_id_reassigned";
+
 function normalize(mappings) {
   if (!mappings || typeof mappings !== "object" || Array.isArray(mappings)) throw new Error("Invalid slot mappings");
   const clean = {};
@@ -12,6 +15,18 @@ function normalize(mappings) {
     if (mapping.rosterId !== undefined) {
       if (typeof mapping.rosterId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(mapping.rosterId)) throw new Error("Invalid immutable roster identity");
       clean[slot].rosterId = mapping.rosterId;
+    }
+    if (mapping.formerMemberIds !== undefined) {
+      // Member IDs this mapping had before its member's ID changed, kept until every journal has followed (rekeyByRoster).
+      const former = mapping.formerMemberIds;
+      if (clean[slot].rosterId === undefined || !Array.isArray(former) || !former.length || former.length > maximumFormerMemberIds || new Set(former).size !== former.length
+        || former.some(value => typeof value !== "string" || !value.length || value.length > 100 || value === mapping.memberId)) throw new Error("Invalid member ID follow state");
+      clean[slot].formerMemberIds = [...former];
+    }
+    if (mapping.held !== undefined) {
+      // The member is not on the active roster and their typed ID now belongs to someone else: scans of this slot are refused.
+      if (mapping.held !== heldForReassignedId || clean[slot].rosterId === undefined) throw new Error("Invalid slot mapping hold");
+      clean[slot].held = heldForReassignedId;
     }
     if (mapping.enrollment !== undefined) {
       const enrollment = mapping.enrollment;
@@ -38,6 +53,21 @@ function normalize(mappings) {
     }
   }
   return clean;
+}
+
+// The active roster as a kiosk poll delivers it, as rosterId -> typed member ID. Anything malformed or ambiguous (a
+// repeated rosterId or member ID, a value that is not a clean string) gives undefined, and the caller changes nothing.
+// The credential mapping store (credential-store.mjs) reads the roster the same way.
+export function rosterIdentities(roster) {
+  if (!Array.isArray(roster) || roster.length > 10_000) return undefined;
+  const byRosterId = new Map(), memberIds = new Set();
+  for (const member of roster) {
+    const rosterId = member?.rosterId, memberId = member?.memberId;
+    if (typeof rosterId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(rosterId) || typeof memberId !== "string" || !memberId.length || memberId.length > 100
+      || memberId !== memberId.trim() || /[\u0000-\u001f\u007f]/.test(memberId) || byRosterId.has(rosterId) || memberIds.has(memberId)) return undefined;
+    byRosterId.set(rosterId, memberId); memberIds.add(memberId);
+  }
+  return byRosterId;
 }
 
 export function createMappingStore(path) {
@@ -68,7 +98,19 @@ export function createMappingStore(path) {
     // knowing that no member is linked: the reader cleanup releases nothing extra unless this is true.
     present: async () => { try { normalize(JSON.parse(await readFile(path, "utf8"))); return true; } catch { return false; } },
     read: () => exclusive(read),
-    memberForSlot: (slot) => exclusive(async () => (await read())[String(slot)]?.memberId),
+    // The member a scan of this slot is for. A held mapping names nobody: the scan is refused as an unlinked fingerprint.
+    memberForSlot: (slot) => exclusive(async () => { const mapping = (await read())[String(slot)]; return mapping?.held === undefined ? mapping?.memberId : undefined; }),
+    /**
+     * Who a scan of this slot is for: { memberId, rosterId? }, { held: true } for a held mapping (its scans are refused,
+     * and the screen says why), or undefined for an unmapped slot. A scan sends the rosterId with the typed ID, so the
+     * Worker records it for the enrolled member even when their old ID has been given to someone else since the last poll.
+     */
+    identityForSlot: (slot) => exclusive(async () => {
+      const mapping = (await read())[String(slot)];
+      if (!mapping) return undefined;
+      if (mapping.held !== undefined) return { held: true };
+      return { memberId: mapping.memberId, ...(mapping.rosterId ? { rosterId: mapping.rosterId } : {}) };
+    }),
     replace: (mappings) => exclusive(() => persist(mappings)),
     replaceFromMaintenance: (input, { beforeRemove = async () => {} } = {}) => exclusive(async () => {
       const proposed = normalize(input), current = await read(), next = {};
@@ -85,6 +127,77 @@ export function createMappingStore(path) {
           ? previous : { memberId: mapping.memberId, finger: mapping.finger };
       }
       return persist(next);
+    }),
+    /**
+     * Follows a member whose typed member ID changed. A mapping is matched by its rosterId only, never by the typed ID:
+     * when the roster snapshot ({ rosterId, memberId } of every active member) has another member ID for that rosterId,
+     * the mapping takes it, with its review provenance. Everything else about the mapping stays. Mappings without a
+     * rosterId are left alone. The whole snapshot is applied in one write, so two members who swapped IDs never share
+     * one on disk. Returns the changes, [{ slot, rosterId, from, to }].
+     *
+     * The ID a mapping had is remembered in its formerMemberIds until the fingerprint journals have followed
+     * (pendingJournalFollows, confirmJournalFollows). A stop between the two writes, or a journal that failed, is then
+     * finished by a later poll even when the ID has changed again or changed back meanwhile.
+     *
+     * A mapping whose rosterId is not in the snapshot belongs to a member who is not active. It is never re-keyed. If
+     * its typed ID is now another member's, a scan of that finger would count for them, so the mapping is held:
+     * memberForSlot answers undefined and the kiosk refuses the scan as a fingerprint that is not linked to an active
+     * member. Once held, the mapping stays held for as long as its own rosterId is missing from the roster: when the
+     * new holder gives the ID up again it becomes their former ID, which the server still resolves to them. The hold
+     * ends only when the mapping's member is active again, and the mapping takes their current ID in the same write.
+     * onHeld gets [{ slot, rosterId, held }] for the mappings whose hold changed.
+     */
+    rekeyByRoster: (roster, { onHeld } = {}) => exclusive(async () => {
+      const members = rosterIdentities(roster);
+      if (!members) return [];
+      const holders = new Set(members.values());
+      const current = await read(), next = {}, changes = [], holds = [];
+      for (const [slot, mapping] of Object.entries(current)) {
+        next[slot] = mapping;
+        if (mapping.rosterId === undefined) continue;
+        const { held: wasHeld, ...unheld } = mapping, to = members.get(mapping.rosterId);
+        const held = to === undefined && (wasHeld !== undefined || holders.has(mapping.memberId));
+        if (held !== (wasHeld !== undefined)) { next[slot] = held ? { ...unheld, held: heldForReassignedId } : unheld; holds.push({ slot: Number(slot), rosterId: mapping.rosterId, held }); }
+        if (to === undefined || to === mapping.memberId) continue;
+        const former = [...new Set([...(mapping.formerMemberIds ?? []), mapping.memberId])].filter(value => value !== to);
+        // The journals have not followed several earlier changes. Wait for them instead of forgetting an ID they may hold.
+        if (former.length > maximumFormerMemberIds) continue;
+        const { formerMemberIds: _followed, ...rest } = unheld;
+        next[slot] = { ...rest, memberId: to, ...(former.length ? { formerMemberIds: former } : {}), ...(mapping.review ? { review: { ...mapping.review, approvedMemberId: to } } : {}) };
+        changes.push({ slot: Number(slot), rosterId: mapping.rosterId, from: mapping.memberId, to });
+      }
+      if (changes.length || holds.length) await persist(next);
+      if (holds.length) onHeld?.(holds);
+      return changes;
+    }),
+    /**
+     * The mappings whose journals still have to follow a member ID change: [{ slot, rosterId, to, from: [ids],
+     * vaultId?, fingerprintId? }]. `to` is the mapping's member ID now and `from` every ID it had since the journals
+     * last agreed with it. vaultId and fingerprintId name the cloud storage copy of this very enrollment, when there is one.
+     */
+    pendingJournalFollows: () => exclusive(async () => Object.entries(await read()).filter(([, mapping]) => mapping.formerMemberIds)
+      .map(([slot, mapping]) => ({ slot: Number(slot), rosterId: mapping.rosterId, to: mapping.memberId, from: [...mapping.formerMemberIds], ...(mapping.cloud ? { vaultId: mapping.cloud.vaultId, fingerprintId: mapping.cloud.fingerprintId } : {}) }))),
+    /** The journals followed these (from pendingJournalFollows). A mapping that changed again meanwhile keeps its list. */
+    confirmJournalFollows: (follows) => exclusive(async () => {
+      const current = await read(), next = { ...current }; let confirmed = 0;
+      for (const follow of Array.isArray(follows) ? follows : []) {
+        const mapping = current[String(follow?.slot)];
+        if (!mapping?.formerMemberIds || mapping.memberId !== follow.to || JSON.stringify(mapping.formerMemberIds) !== JSON.stringify(follow.from)) continue;
+        const { formerMemberIds: _followed, ...rest } = mapping; next[String(follow.slot)] = rest; confirmed += 1;
+      }
+      if (confirmed) await persist(next);
+      return confirmed;
+    }),
+    /**
+     * Removes the mapping of this slot only while it still links the expected member: { memberId, rosterId }, rosterId
+     * null for a mapping without one. Returns false, changing nothing, when the slot is unmapped or linked to anyone else.
+     */
+    removeIfLinked: (slot, expected) => exclusive(async () => {
+      const current = await read(), mapping = current[String(slot)];
+      if (!mapping || mapping.memberId !== expected?.memberId || (mapping.rosterId ?? null) !== (expected?.rosterId ?? null)) return false;
+      const { [String(slot)]: _removed, ...rest } = current;
+      await persist(rest);
+      return true;
     }),
     confirmCloudUpload: (slot, expected, cloud) => exclusive(async () => {
       const current = await read(), mapping = current[String(slot)];

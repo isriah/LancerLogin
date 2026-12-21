@@ -1,5 +1,5 @@
 {
-  "description": "Browser spec groups for the complete release gate. core: Core behaviour, run plugin-free. plugin: needs the Outreach or Carpool plugin and skips entirely without it, run composed only. integration: Core behaviour that changes when plugins exist, run plugin-free with core and again composed. seconds: approximate time for the file on a CI runner with one worker, used to balance the gate parts. See scripts/browser-groups.mjs; tests/browser-groups.test.mjs keeps this complete.",
+  "description": "Browser spec groups for the complete release gate. core: Core behaviour, run plugin-free. plugin: needs the Outreach or Carpool plugin and skips entirely without it, run composed only; overlay: the module whose plugin carries the file in its core-tests/, overlaid only when composed. integration: Core behaviour that changes when plugins exist, run plugin-free with core and again composed. seconds: approximate time for the file on a CI runner with one worker, used to balance the gate parts. See scripts/browser-groups.mjs; tests/browser-groups.test.mjs keeps this complete.",
   "specs": {
     "attendance-by-label.spec.ts": {
       "group": "core",
@@ -289,46 +289,55 @@
     "outreach-activity-detail.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 14
     },
     "outreach-check-in.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 12
     },
     "outreach-event-form.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 10
     },
     "outreach-feedback.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 34
     },
     "outreach-public-privacy.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 6
     },
     "outreach-public-time-order.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 9
     },
     "outreach-settings-integration.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 8
     },
     "outreach-walkthrough.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 12
     },
     "outreach-workflow.spec.ts": {
       "group": "plugin",
       "area": "Outreach plugin",
+      "overlay": "hour-tracking",
       "seconds": 21
     },
     "page-walkthroughs.spec.ts": {

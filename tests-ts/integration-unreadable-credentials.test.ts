@@ -7,7 +7,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../apps/api/src/index.ts";
-import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
+import { createSessionCodec, createSignedStateCodec } from "../apps/api/src/runtime-security.ts";
 import { encryptIntegration } from "../apps/api/src/integration-crypto.ts";
 import type { D1Database } from "../apps/api/src/d1-usage.ts";
 import { TestD1Database } from "./fixtures/d1-database.ts";
@@ -29,8 +29,8 @@ const otherKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 const origin = "https://dashboard.example.test";
 const environment = (db: D1Database, integrationKey: string | undefined = key) => ({ APP_MODE: "configured", ALLOWED_ORIGIN: origin, SESSION_KEY: key, INTEGRATION_KEY: integrationKey, DB: db }) as Env;
 const admin = async () => `lancerlogin_session=${await createSessionCodec(key).issue({ userId: "admin", role: "admin" })}`;
-async function call(env: Env, path: string, options: { method?: string; body?: unknown } = {}) {
-  const headers: Record<string, string> = { origin, cookie: await admin() };
+async function call(env: Env, path: string, options: { method?: string; body?: unknown; signedOut?: boolean } = {}) {
+  const headers: Record<string, string> = options.signedOut ? {} : { origin, cookie: await admin() };
   if (options.body !== undefined) headers["content-type"] = "application/json";
   return worker.fetch(new Request(`https://api.example.test${path}`, { method: options.method ?? (options.body === undefined ? "GET" : "POST"), headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) }), env);
 }
@@ -62,6 +62,8 @@ function watchLogs(context: TestContext) {
   return { logged, clean: () => { for (const line of logged) for (const leak of leaks) assert.equal(line.includes(leak), false, `a log line leaks ${leak}`); } };
 }
 const unreadableMessage = (title: string) => `The saved ${title} credentials can't be read. Enter them again under Settings > Integrations.`;
+const googleSignInUnavailable = "Google sign-in isn't available right now. Ask an Admin for help.";
+const discordUnavailable = "LancerLogin can't answer Discord requests right now.";
 async function refusal(result: Response) { return { status: result.status, ...(await result.json() as { error?: string; code?: string; errorId?: string }) }; }
 
 /** Ways the stored Discord credentials stop being readable. Each returns the environment to use afterwards. */
@@ -84,10 +86,12 @@ for (const [name, apply] of Object.entries(damage)) {
     const card = (await status(env, db)).discord!;
     assert.deepEqual({ saved: card.saved, enabled: card.enabled, configured: card.configured, state: card.state, unreadable: card.unreadable, commandStatus: card.commandStatus }, { saved: true, enabled: true, configured: false, state: "unreadable", unreadable: true, commandStatus: "unavailable" });
     // Every route that needs the credentials refuses in plain words, with a stable code, and logs nothing as unexpected.
-    for (const [path, options] of [["/admin/integrations/discord/verify/start", { method: "POST" }], ["/admin/integrations/discord/commands/reconcile", { method: "POST" }], ["/admin/integrations/discord/roles", {}], ["/discord/interactions", { body: { type: 1 } }]] as const) {
+    for (const [path, options] of [["/admin/integrations/discord/verify/start", { method: "POST" }], ["/admin/integrations/discord/commands/reconcile", { method: "POST" }], ["/admin/integrations/discord/roles", {}]] as const) {
       const refused = await refusal(await call(env, path, options));
       assert.deepEqual(refused, { status: 503, error: unreadableMessage("Discord"), code: "integration_unreadable" }, path);
     }
+    // Discord's interactions endpoint is public: it says nothing about why, signed in or not (N16 c).
+    for (const signedOut of [true, false]) assert.deepEqual(await refusal(await call(env, "/discord/interactions", { body: { type: 1 }, signedOut })), { status: 503, error: discordUnavailable });
     assert.deepEqual(await (await call(env, "/admin/integrations/discord/commands/check", { method: "POST" })).json(), { commandStatus: "unavailable" });
     assert.deepEqual(logs.logged.filter((line) => line.includes("api_error")), [], "an unreadable credential is not an unexpected error");
     // An Admin recovers from the dashboard: saving the credentials again replaces the unreadable value.
@@ -109,7 +113,9 @@ test("credentials saved under another key read as unreadable on every card, and 
   const cards = await status(env, db);
   for (const provider of ["google", "resend", "discord", "google_calendar"]) assert.deepEqual({ saved: cards[provider]!.saved, configured: cards[provider]!.configured, state: cards[provider]!.state, unreadable: cards[provider]!.unreadable }, { saved: true, configured: false, state: "unreadable", unreadable: true }, provider);
   const expected = (title: string) => ({ status: 503, error: unreadableMessage(title), code: "integration_unreadable" });
-  assert.deepEqual(await refusal(await call(env, "/auth/google/start")), expected("Google OAuth"));
+  // Signing in is public, so it says nothing about the installation's setup; an Admin's verification still does (N16 c).
+  assert.deepEqual(await refusal(await call(env, "/auth/google/start", { signedOut: true })), { status: 503, error: googleSignInUnavailable });
+  assert.deepEqual(await refusal(await call(env, "/auth/google/start?verify=1")), expected("Google OAuth"));
   assert.deepEqual(await refusal(await call(env, "/admin/integrations/resend/verify/start", { body: { email: "test.admin.a@example.test" } })), expected("Resend"));
   for (const [path, options] of [["/admin/integrations/google-calendar/calendars", {}], ["/admin/integrations/google-calendar/authorize", {}], ["/admin/integrations/google-calendar/retry", { method: "POST" }], ["/admin/integrations/google-calendar/sync-all", { method: "POST" }]] as const) assert.deepEqual(await refusal(await call(env, path, options)), expected("Google Calendar"), path);
   assert.deepEqual(logs.logged.filter((line) => line.includes("api_error")), []);
@@ -142,5 +148,103 @@ test("a scheduled pass with unreadable Discord credentials throws nothing, sends
   await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: 0 } as never, env as never);
   assert.deepEqual(requests.filter((url) => url.includes("discord.com")), [], "nothing is sent to Discord without readable credentials");
   assert.equal((await status(env, db)).discord!.state, "unreadable");
+  logs.clean();
+});
+
+// N16 (a): Operators' pages read /integrations/capabilities, not the Admin status. A provider whose saved credentials
+// cannot be read must not show as configured there either, flagged the way the Integrations status flags it.
+test("capabilities report a provider whose saved credentials can't be read as not configured, and flag it", async (context) => {
+  const db = new Database(); context.after(() => db.close());
+  await save(db, "google"); await save(db, "resend", otherKey); await save(db, "discord", otherKey); await saveCalendar(db, otherKey);
+  const env = environment(db); const logs = watchLogs(context);
+  const result = await call(env, "/integrations/capabilities"); const text = await result.text();
+  assert.equal(result.status, 200, text);
+  for (const leak of leaks) assert.equal(text.includes(leak), false, `capabilities leak ${leak}`);
+  const { integrations } = JSON.parse(text) as { integrations: Record<string, Record<string, unknown>> };
+  assert.deepEqual(integrations, {
+    google: { enabled: true, configured: true },
+    resend: { enabled: true, configured: false, unreadable: true },
+    discord: { enabled: true, configured: false, unreadable: true },
+    google_calendar: { enabled: true, configured: false, unreadable: true },
+  });
+  // Saving them again (and verifying) makes them usable, with no flag left behind.
+  db.sqlite.exec("DELETE FROM encrypted_integrations WHERE provider IN ('resend', 'discord'); DELETE FROM google_calendar_authorizations");
+  await save(db, "resend"); await save(db, "discord"); await saveCalendar(db);
+  const recovered = (await (await call(env, "/integrations/capabilities")).json() as { integrations: Record<string, Record<string, unknown>> }).integrations;
+  for (const provider of ["google", "resend", "discord", "google_calendar"]) assert.deepEqual(recovered[provider], { enabled: true, configured: true }, provider);
+  logs.clean();
+});
+
+// N16 (b): the Discord queue stores why it could not deliver when its credentials can't be read; Google Calendar's
+// stored "temporarily unavailable", so its card could not say what was wrong or how to fix it.
+test("Google Calendar's queue stores that its credentials can't be read, and the card shows it", async (context) => {
+  const db = new Database(); context.after(() => db.close()); await saveCalendar(db, otherKey);
+  db.sqlite.exec(`INSERT INTO meetings(id,installation_id,title,starts_at,ends_at,created_by,created_at) VALUES('test-meeting-a','primary','Test meeting A','2026-12-30T18:00:00.000Z','2026-12-30T20:00:00.000Z','admin','2026-10-18');
+    INSERT INTO google_calendar_operations(installation_id,meeting_id,event_id,action,starts_at,ends_at,status,attempts,next_attempt_at,updated_at) VALUES('primary','test-meeting-a','lltestevent','upsert','2026-12-30T18:00:00.000Z','2026-12-30T20:00:00.000Z','pending',0,'1970-01-01T00:00:00.000Z','2026-10-18')`);
+  const env = environment(db); const logs = watchLogs(context);
+  const originalFetch = globalThis.fetch; context.after(() => { globalThis.fetch = originalFetch; });
+  const requests: string[] = []; globalThis.fetch = async (input) => { requests.push(String(input instanceof Request ? input.url : input)); return Response.json({}); };
+  await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: 0 } as never, env as never);
+  assert.deepEqual(requests.filter((url) => url.includes("google")), [], "nothing is sent to Google without readable credentials");
+  const operation = db.value<{ status: string; lastError: string; nextAttemptAt: string | null }>("SELECT status, last_error AS lastError, next_attempt_at AS nextAttemptAt FROM google_calendar_operations WHERE event_id = 'lltestevent'")!;
+  assert.deepEqual([operation.status, operation.lastError], ["failed", unreadableMessage("Google Calendar")]);
+  assert.ok(operation.nextAttemptAt && Date.parse(operation.nextAttemptAt) > Date.now(), "it is retried later, with the queue's backoff");
+  const card = (await status(env, db)).google_calendar!;
+  assert.deepEqual([card.state, card.failedOperations, card.lastError], ["unreadable", 1, unreadableMessage("Google Calendar")]);
+  logs.clean();
+});
+
+// N16 (c): /auth/google/start (plain sign-in) and /discord/interactions answer anyone. Every refusal that comes from the
+// installation's setup is the same generic text there, so a stranger learns nothing about how it is configured.
+test("public routes give a generic answer for any setup problem, with no code and no detail", async (context) => {
+  const db = new Database(); context.after(() => db.close()); const logs = watchLogs(context);
+  const cases: Array<[string, Env, string]> = [];
+  cases.push(["no integration key", environment(db, ""), "missing"]);
+  cases.push(["a key of the wrong size", environment(db, "too-short"), "wrong size"]);
+  await save(db, "google", otherKey); await save(db, "discord", otherKey);
+  cases.push(["unreadable credentials", environment(db), "unreadable"]);
+  for (const [name, env] of cases) {
+    const google = await call(env, "/auth/google/start", { signedOut: true }); const googleText = await google.clone().text();
+    assert.deepEqual(await refusal(google), { status: 503, error: googleSignInUnavailable }, `Google: ${name}`);
+    const discord = await call(env, "/discord/interactions", { body: { type: 1 }, signedOut: true }); const discordText = await discord.clone().text();
+    assert.deepEqual(await refusal(discord), { status: 503, error: discordUnavailable }, `Discord: ${name}`);
+    for (const text of [googleText, discordText]) for (const detail of ["INTEGRATION_KEY", "encryption", "can't be read", "Settings", "integration_unreadable", "configured"]) assert.equal(text.includes(detail), false, `${name} reveals "${detail}"`);
+  }
+  // An Admin verifying Google is signed in, and keeps the specific reason.
+  assert.deepEqual(await refusal(await call(environment(db), "/auth/google/start?verify=1")), { status: 503, error: unreadableMessage("Google OAuth"), code: "integration_unreadable" });
+  logs.clean();
+});
+
+// Review of PR 440: capabilities use the Integrations card's own predicate, so an emptied stored value reads as
+// unreadable there too, and with no usable integration key nothing is configured (but nothing asks to save again).
+test("capabilities agree with the Integrations card for an emptied value, and say nothing is configured without a usable key", async (context) => {
+  const db = new Database(); context.after(() => db.close());
+  await save(db, "discord"); await save(db, "resend");
+  db.sqlite.exec("UPDATE encrypted_integrations SET ciphertext = '' WHERE provider = 'discord'");
+  const logs = watchLogs(context);
+  const capabilities = async (env: Env) => (await (await call(env, "/integrations/capabilities")).json() as { integrations: Record<string, Record<string, unknown>> }).integrations;
+  const emptied = await capabilities(environment(db));
+  assert.deepEqual([emptied.discord, emptied.resend], [{ enabled: true, configured: false, unreadable: true }, { enabled: true, configured: true }]);
+  assert.equal((await status(environment(db), db)).discord!.state, "unreadable", "the card says the same");
+  for (const [name, integrationKey] of [["no integration key", ""], ["a key of the wrong size", "too-short"]] as const) {
+    const without = await capabilities(environment(db, integrationKey));
+    assert.deepEqual([without.discord, without.resend], [{ enabled: true, configured: false }, { enabled: true, configured: false }], name);
+  }
+  logs.clean();
+});
+
+// Review of PR 440: the sign-in callback answers anyone too; an Admin's re-sign-in for modules keeps the reason; and
+// the generic answer does not get in the way of Discord's own signature check when the credentials can be read.
+test("the Google callback is generic, re-signing in for modules keeps the reason, and a bad Discord signature is still 401", async (context) => {
+  const db = new Database(); context.after(() => db.close()); await save(db, "google", otherKey); await save(db, "discord");
+  const env = environment(db); const logs = watchLogs(context);
+  const originalFetch = globalThis.fetch; context.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (input) => { throw new Error(`Unexpected request: ${String(input instanceof Request ? input.url : input)}`); };
+  const state = await createSignedStateCodec(key, "google_sign_in").issue();
+  const callback = await worker.fetch(new Request(`https://api.example.test/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, { headers: { cookie: `lancerlogin_oauth_state=${state}` } }), env);
+  assert.deepEqual(await refusal(callback), { status: 503, error: googleSignInUnavailable });
+  assert.deepEqual(await refusal(await call(env, "/auth/google/start?reauth=modules")), { status: 503, error: unreadableMessage("Google OAuth"), code: "integration_unreadable" });
+  const unsigned = await worker.fetch(new Request("https://api.example.test/discord/interactions", { method: "POST", headers: { "content-type": "application/json", "x-signature-ed25519": "00".repeat(64), "x-signature-timestamp": String(Math.floor(Date.now() / 1000)) }, body: JSON.stringify({ type: 1 }) }), env);
+  assert.equal(unsigned.status, 401);
   logs.clean();
 });

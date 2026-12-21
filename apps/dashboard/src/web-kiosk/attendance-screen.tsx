@@ -13,7 +13,7 @@ import {
   rosterChanged, rosterRefreshMs, type Flow, type FlowAction, type KioskMember, type PinStart,
 } from "./kiosk-flow.ts";
 import { stateKeys, type KioskStore, type QueuedScan, type StoredPairing } from "./kiosk-store.ts";
-import { createScanSync, type RefusedScan, type ScanSync } from "./kiosk-sync.ts";
+import { createScanSync, scanIsLive, type RefusedScan, type ScanSync } from "./kiosk-sync.ts";
 import {
   afterOfflineMatch, afterPinFailureReport, choosePinStep, freezePinFailureReport, memberPinState, pinIdleTimeoutMs, pinLockFor, pinLockoutFor, pinOutcomeFor, pinRequestPollMs,
   recordOfflineFailure, requirePinFor, rosterHasPinData, usablePinFailures, verifyMemberPin, withoutPinData, type PinFailureLedger, type PinOutcome,
@@ -91,8 +91,8 @@ export function AttendanceScreen({ api, store, pairing, releaseVersion, onPairin
       list: async () => { const list = await store.read<RefusedScan[]>(stateKeys.rejected); return Array.isArray(list) ? list : []; },
       save: (scans) => store.write(stateKeys.rejected, scans),
     },
-    send: async ({ queuedAt: _queuedAt, ...scan }: QueuedScan) => {
-      const outcome = await api.deliver({ ...scan, rescanSupported: true });
+    send: async ({ queuedAt, ...scan }: QueuedScan) => {
+      const outcome = await api.deliver({ ...scan, rescanSupported: true, ...(scanIsLive(queuedAt, Date.now()) ? { moduleChecks: true as const } : {}) });
       if (outcome.kind === "unreachable") setOnline(false);
       else if (outcome.kind !== "credential" && !(outcome.kind === "retry" && outcome.status >= 500)) setOnline(true);
       return outcome;
@@ -371,7 +371,7 @@ export function AttendanceScreen({ api, store, pairing, releaseVersion, onPairin
     }
     if (waiting === 0) {
       const { queuedAt: _queuedAt, ...fields } = scan;
-      const outcome = await api.deliver({ ...fields, rescanSupported: true, pin });
+      const outcome = await api.deliver({ ...fields, rescanSupported: true, pin, moduleChecks: true });
       if (outcome.kind === "credential") { handlers.current.onCredentialRejected(); return; }
       if (outcome.kind === "unreachable" || outcome.kind === "retry" && outcome.status >= 500) setOnline(false);
       else setOnline(true);
@@ -426,7 +426,7 @@ export function AttendanceScreen({ api, store, pairing, releaseVersion, onPairin
     dispatch({ type: "code_submit" });
     // Scans already waiting go first, so the server sees them in the order they were taken.
     if (await sync.pending().catch(() => 0) > 0) await Promise.race([sync.sync({ force: true }).catch(() => undefined), wait(scanAnswerWaitMs)]);
-    const outcome = await api.deliver({ eventId: crypto.randomUUID(), discordCode: code, occurredAt: clockRef.current.occurredAt(), pairingId: pairingRef.current.pairingId, rescanSupported: true });
+    const outcome = await api.deliver({ eventId: crypto.randomUUID(), discordCode: code, occurredAt: clockRef.current.occurredAt(), pairingId: pairingRef.current.pairingId, rescanSupported: true, moduleChecks: true });
     if (outcome.kind === "credential") { handlers.current.onCredentialRejected(); return; }
     const refusal = codeOutcomeFor(outcome);
     setOnline(refusal?.kind !== "unreachable");

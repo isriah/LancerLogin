@@ -65,7 +65,7 @@ Compatible kiosks combine background reads through `/kiosk/poll`: commands every
 ## Security controls
 
 - Pairing codes are single-use, time-limited, hashed at rest, and bound to one installation.
-- Dashboard-to-Pi maintenance accepts six short-lived enumerated commands only (`reload_display`, `restart_service`, `reboot`, `reset_network_pin`, `install_latest`, `erase_unlinked_fingerprints`); it provides no remote shell or arbitrary arguments.
+- Dashboard-to-Pi maintenance accepts seven short-lived enumerated commands only (`reload_display`, `restart_service`, `reboot`, `reset_network_pin`, `install_latest`, `erase_unlinked_fingerprints`, `remove_fingerprint_link`); it provides no remote shell or arbitrary arguments. `remove_fingerprint_link` carries one validated link (slot, member ID, roster identity) that the kiosk itself reported as held.
 - Network and authentication maintenance controls are loopback-only, protected by a locally salted and rate-limited PIN, and backed by narrow Polkit permissions.
 - An Admin can start a five-minute fingerprint enrollment session for one online kiosk from the dashboard. The kiosk confirms the member locally and uses a free reader slot for two scans. This session grants enrollment only, not general maintenance access. Every delivery checks current pairing, creator and member authority; sessions are operational state excluded from portable backups.
 - Worker session tokens use Secure, HTTP-only, SameSite=Strict cookies through the same-origin Pages proxy; OAuth ID tokens are verified server-side.

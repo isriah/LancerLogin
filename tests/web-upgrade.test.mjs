@@ -22,7 +22,12 @@ test("live adapter keeps Worker configuration out of the actual Pages CLI invoca
     const executable = join(source, "node_modules/wrangler/bin");
     await mkdir(executable, { recursive: true });
     // Exercise the live adapter's real child process, recording only synthetic argv.
-    await writeFile(join(executable, "wrangler.js"), "require('node:fs').appendFileSync('calls.jsonl', JSON.stringify(process.argv.slice(2)) + '\\n');");
+    // It also records the Worker variables its --config file holds at that moment, when it has one.
+    await writeFile(join(executable, "wrangler.js"), "const fs = require('node:fs'); const args = process.argv.slice(2); fs.appendFileSync('calls.jsonl', JSON.stringify(args) + '\\n'); const at = args.indexOf('--config'); if (at >= 0) fs.appendFileSync('vars.jsonl', JSON.stringify(JSON.parse(fs.readFileSync(args[at + 1], 'utf8')).vars ?? {}) + '\\n');");
+    // N53 review 4: the composed plugins this checkout was built with, as composition writes them.
+    const composed = { carpool: { source: "https://github.com/example/private-plugin.git", commit: "c".repeat(40), selected: true, floor: "d".repeat(40) } };
+    await mkdir(join(source, "apps/api/src/generated"), { recursive: true });
+    await writeFile(join(source, "apps/api/src/generated/external-module-data.ts"), `export const externalModuleMigrations = [];\n\nexport const externalModuleSources: Readonly<Record<string, { readonly source: string }>> = ${JSON.stringify(composed, null, 2)};\n`);
     const isolatedEnv = { CI: "true", PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
       TEMP: source, TMP: source, HOME: source, USERPROFILE: source, XDG_CONFIG_HOME: source,
       WRANGLER_HOME: source, WRANGLER_SEND_METRICS: "false", WRANGLER_WRITE_LOGS: "false",
@@ -58,6 +63,11 @@ test("live adapter keeps Worker configuration out of the actual Pages CLI invoca
       assert.match(warnings[0], /Cloudflare Pages: Edit\..*added by the next release update, or by Apply changes for a pending module change\./);
     } finally { globalThis.fetch = originalFetch; console.warn = originalWarn; }
     const [workerArgs, pagesArgs] = (await readFile(join(source, "calls.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    // The Worker was deployed with every composed plugin's commit recorded, verified, in its variables.
+    const { pluginCommitVariables } = await import("../scripts/official-module-releases.mjs");
+    const deployedVars = JSON.parse((await readFile(join(source, "vars.jsonl"), "utf8")).trim().split("\n")[0]);
+    assert.deepEqual(Object.fromEntries(Object.entries(deployedVars).filter(([name]) => name.startsWith("PLUGIN_COMMITS_"))), pluginCommitVariables(composed, { verified: true }));
+    assert.match(deployedVars.PLUGIN_COMMITS_1, /"verified":true/);
     assert.deepEqual(workerArgs, ["deploy", "--message", `Web update ${context.requestId}`, "--config", join(source, ".provision/wrangler.json")]);
     assert.deepEqual(pagesArgs, ["pages", "deploy", "apps/dashboard/dist", "--project-name=example-dashboard", "--branch=main", `--commit-hash=${context.sha}`, "--commit-dirty=false"]);
     // The locked real CLI must pass argument validation and stop at missing credentials.
@@ -418,8 +428,8 @@ test("updates compose the release's official modules with or without the control
   const source = await readFile("scripts/run-web-upgrade.mjs", "utf8");
   assert.match(source, /composedModules = await preflightModules\(/);
   assert.match(source, /compose: async \(\) => composeUpdateModules\(\{ selectionPath: existsSync\(selection\) \? selection : undefined, environment,\n\s+officialModulesPath: await officialListForRequest\(\{ pinsJson: request\.official_pins_json, source, directory: dirname\(configPath\), installed: installedPlugins \}\),\n\s+followedModulesPath: await followedListForRequest\(\{ pinsJson: request\.official_pins_json, selectionPath: selection, source, directory: dirname\(configPath\), installed: installedPlugins \}\) \}\),/);
-  // The commits the installation runs come from the /health read that already checks its release.
-  assert.match(source, /installedPlugins = \(await import\("\.\/official-module-releases\.mjs"\)\)\.installedCommits\(health\);/);
+  // The commits the installation runs come from the Worker's settings, or the /health read that already checks its release.
+  assert.match(source, /installedPlugins = installedPluginCommits\(settings, health, \{ sameRelease, \.\.\.\(await import\("\.\/official-module-releases\.mjs"\)\) \}\);/);
   // The official list with the plugin releases the request recorded reaches composition; without one, the release's own list is used.
   calls.length = 0;
   await composeUpdateModules({ selectionPath: undefined, environment, compose, officialModulesPath: "official-modules.resolved.json" });
@@ -468,24 +478,60 @@ test("an update composes a followed selection entry's recorded release only afte
   assert.equal(await followedListForRequest({ pinsJson: null, selectionPath, source, directory, get }), undefined);
   assert.equal(calls.length, 0);
   // A recorded release that is not the module's published release stops the update, before claim.
-  await assert.rejects(followedListForRequest({ pinsJson: JSON.stringify([{ id: "carpool", source: repository, commit: "c".repeat(40), tag: "v1.1.0" }]), selectionPath, source, directory, get, log: () => {} }), { message: "official_plugin_pin_invalid" });
-  await assert.rejects(followedListForRequest({ pinsJson: "{", selectionPath, source, directory, get }), { message: "official_plugin_pins_invalid" });
+  await assert.rejects(followedListForRequest({ pinsJson: JSON.stringify([{ id: "carpool", source: repository, commit: "c".repeat(40), tag: "v1.1.0" }]), selectionPath, source, directory, get, log: () => {} }), { message: "plugin_release_pin_invalid" });
+  await assert.rejects(followedListForRequest({ pinsJson: "{", selectionPath, source, directory, get }), { message: "plugin_release_pins_invalid" });
 
-  // With the commits the installation runs (its /health): a request that recorded nothing, because its lookup threw,
-  // still composes the installed release rather than the commit the entry starts from, and GitHub being gone
-  // composes it too instead of stopping the update.
+  // With the commits the installation runs: a request that recorded nothing, because its lookup threw, still composes
+  // the installed release (once it passes the release checks) rather than the commit the entry starts from. GitHub
+  // being gone stops the update before claim: the installed release cannot be checked, and the floor is older.
   const { officialListForRequest } = await import("../scripts/run-web-upgrade.mjs");
   await mkdir(join(source, "scripts")); await writeFile(join(source, "scripts/official-modules.json"), JSON.stringify({ format: 1, status: "active", modules: [{ id: "carpool", source: repository, commit: start }] }));
   const gone = async () => { throw Object.assign(new Error("provider_request_failed"), { status: 404 }); };
   const installedNow = { carpool: { commit: newer, sourceHash: createHash("sha256").update(repository).digest("hex"), floor: start } };
-  for (const [json, reader] of [[null, get], [null, gone], [pinsJson, gone], [JSON.stringify([{ id: "carpool", source: repository, commit: newer, tag: "" }]), gone]]) {
-    const kept = await followedListForRequest({ pinsJson: json, selectionPath, source, directory, get: reader, log: () => {}, installed: installedNow });
-    assert.deepEqual(JSON.parse(await readFile(kept, "utf8")), [{ id: "carpool", source: repository, commit: newer }]);
-    const list = await officialListForRequest({ pinsJson: json, source, directory, get: reader, log: () => {}, installed: installedNow });
-    assert.equal(JSON.parse(await readFile(list, "utf8")).modules[0].commit, newer);
+  const kept = await followedListForRequest({ pinsJson: null, selectionPath, source, directory, get, log: () => {}, installed: installedNow });
+  assert.deepEqual(JSON.parse(await readFile(kept, "utf8")), [{ id: "carpool", source: repository, commit: newer }]);
+  const list = await officialListForRequest({ pinsJson: null, source, directory, get, log: () => {}, installed: installedNow });
+  assert.equal(JSON.parse(await readFile(list, "utf8")).modules[0].commit, newer);
+  for (const json of [null, pinsJson, JSON.stringify([{ id: "carpool", source: repository, commit: newer, tag: "" }])]) {
+    await assert.rejects(followedListForRequest({ pinsJson: json, selectionPath, source, directory, get: gone, log: () => {}, installed: installedNow }), { message: "provider_request_failed" });
+    await assert.rejects(officialListForRequest({ pinsJson: json, source, directory, get: gone, log: () => {}, installed: installedNow }), { message: "provider_request_failed" });
   }
   // Without them, a request that recorded nothing composes the release's own list, as before.
   assert.equal(await officialListForRequest({ pinsJson: null, source, directory, get: gone }), undefined);
+});
+
+// N53 (d) and (f): where the controller reads the commits the installation runs.
+test("the controller reads installed plugin commits from the Worker's settings first, and marks a /health that may be stale", async () => {
+  const { installedPluginCommits } = await import("../scripts/run-web-upgrade.mjs");
+  const releases = await import("../scripts/official-module-releases.mjs");
+  const hash = (value) => createHash("sha256").update(value).digest("hex");
+  const official = { commit: "a".repeat(40), sourceHash: hash("https://github.com/isriah/lancerlogin-outreach.git") };
+  const privatePlugin = { commit: "b".repeat(40), sourceHash: hash("https://github.com/example/private-plugin.git"), floor: "c".repeat(40) };
+  const variable = (name, text) => ({ name, type: "plain_text", text });
+  const recorded = [variable("PLUGIN_COMMITS_1", JSON.stringify({ "hour-tracking": official, "private-plugin": privatePlugin })), variable("DEPLOYMENT_MARKER", "marker-2")];
+  // A Worker deployed by this release whose variables match its build: /health lists only the official plugin and says
+  // so; every plugin is read from the settings.
+  const health = { ok: true, releaseVersion: "2.1.0", pluginCommits: { "hour-tracking": official }, pluginCommitsRecorded: true, deployment: "marker-1" };
+  for (const sameRelease of [false, true]) assert.deepEqual(installedPluginCommits({ bindings: recorded }, health, { sameRelease, ...releases }), { "hour-tracking": official, "private-plugin": privatePlugin }, "never stale: the settings belong to the live deployment");
+  // It says so but the settings do not have them: the update stops before claim rather than lose the private plugin.
+  assert.throws(() => installedPluginCommits({ bindings: [] }, health, { ...releases }), { message: "plugin_commits_unreadable" });
+  // N53 review 1: a Worker without matching variables (provision-template.yml deployed it, or they were left from
+  // another build) says pluginCommitsRecorded: false and lists every plugin; /health is read, never the variables.
+  const listsAll = { ...health, pluginCommits: { "hour-tracking": official, "private-plugin": privatePlugin }, pluginCommitsRecorded: false, deployment: "marker-2" };
+  const leftOver = [variable("PLUGIN_COMMITS_1", JSON.stringify({ "hour-tracking": official })), variable("DEPLOYMENT_MARKER", "marker-2")];
+  assert.deepEqual(installedPluginCommits({ bindings: leftOver }, listsAll, { sameRelease: true, ...releases }), listsAll.pluginCommits);
+  // A Worker deployed before them lists every plugin on /health. It is current when it names the deployment the settings record.
+  const before = { ok: true, releaseVersion: "2.1.0", pluginCommits: { "hour-tracking": official, "private-plugin": privatePlugin }, deployment: "marker-1" };
+  const marker = (text) => ({ bindings: [variable("DEPLOYMENT_MARKER", text)] });
+  assert.deepEqual(installedPluginCommits(marker("marker-1"), before, { sameRelease: true, ...releases }), before.pluginCommits);
+  // Another deployment answered /health: stale, in a module update and a release update alike.
+  const stale = { "hour-tracking": { ...official, stale: true }, "private-plugin": { ...privatePlugin, stale: true } };
+  for (const sameRelease of [false, true]) assert.deepEqual(installedPluginCommits(marker("marker-2"), before, { sameRelease, ...releases }), stale);
+  // No marker to compare (a Worker deployed by the installation workflow): a module update cannot rule a stale /health
+  // out, since the release did not change; a release update can, by the release check.
+  assert.deepEqual(installedPluginCommits({ bindings: [] }, { ...before, deployment: null }, { sameRelease: true, ...releases }), stale);
+  assert.deepEqual(installedPluginCommits({ bindings: [] }, { ...before, deployment: null }, { sameRelease: false, ...releases }), before.pluginCommits);
+  assert.equal(installedPluginCommits({ bindings: [] }, { ok: true }, { sameRelease: true, ...releases }), undefined, "nothing known");
 });
 
 test("update preflight composition enforces the controller's plugin source allowlist before claim", async (t) => {

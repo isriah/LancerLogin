@@ -52,15 +52,17 @@ export function RosterImportPanel({ members, onImported, open, onClose, embedded
     if (nextErrors.length) { focusAfterRender("roster-import-errors"); return; }
     // Each row shows what the import will store: Email and Discord user ID missing or blank in the file keep their current values.
     // Member IDs ignore case: a row matching a saved member only in case updates that member under its saved ID, as the Worker does.
+    // A file written before an Admin changed a member's ID still lists the old one: the row updates that member, as the Worker does with formerIds "match".
+    const formerHolder = (typed: string) => members.find((item) => item.formerIds?.some((id) => id.toLowerCase() === typed.trim().toLowerCase()));
     const resolved = new Set<string>();
-    const rows: PreviewRow[] = values.map((member) => { const match = existing.get(member.memberId) ?? findMemberById(members.filter((item) => item.active), member.memberId) ?? findMemberById(members, member.memberId); resolved.add(match?.memberId ?? member.memberId); return rosterImportPreviewRow(match, match ? { ...member, memberId: match.memberId } : member); });
+    const rows: PreviewRow[] = values.map((member) => { const match = existing.get(member.memberId) ?? findMemberById(members.filter((item) => item.active), member.memberId) ?? findMemberById(members, member.memberId) ?? formerHolder(member.memberId); resolved.add(match?.memberId ?? member.memberId); return rosterImportPreviewRow(match, match ? { ...member, memberId: match.memberId } : member); });
     // Replace mode deactivates every active member whose saved ID no row resolved to, exactly as the Worker compares them.
     if (mode === "replace") for (const member of members.filter((item) => item.active && !resolved.has(item.memberId))) rows.push({ memberId: member.memberId, firstName: member.firstName, lastName: member.lastName, email: member.email, discordUserId: member.discordUserId, status: "Deactivate", accountLinked: Boolean(member.hasDashboardAccess) });
     setIncoming(values); setPreview(rows); window.requestAnimationFrame(() => dialog.current?.focus());
   }
   async function confirm() {
     setBusy(true);
-    try { const result = await api<{ warnings?: string[] }>("/admin/members", { method: "POST", body: JSON.stringify({ members: incoming, mode }) }); await onImported(); setWarnings(result.warnings ?? []); setPreview(undefined); if (modal) onClose?.(); }
+    try { const result = await api<{ warnings?: string[] }>("/admin/members", { method: "POST", body: JSON.stringify({ members: incoming, mode, formerIds: "match" }) }); await onImported(); setWarnings(result.warnings ?? []); setPreview(undefined); if (modal) onClose?.(); }
     catch (error) { setErrors([(error as Error).message]); setPreview(undefined); focusAfterRender("roster-import-errors"); }
     finally { setBusy(false); }
   }

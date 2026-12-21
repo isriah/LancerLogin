@@ -114,13 +114,13 @@ jobs:
           read -ra docs_tests <<< "$DOCS_TESTS"
           echo "Documentation-only change: running ${docs_tests[*]}"
           node --test "${docs_tests[@]}"
-      # An official plugin that carries core-tests/ replaces Core's copies of its Core-side tests for this run
-      # (scripts/plugin-core-tests.mjs); a plugin without that folder changes nothing.
-      - name: Overlay the official plugins' Core-side tests
+      # An official plugin, or Carpool from tests/fixtures/carpool.modules.json, that carries core-tests/ replaces Core's
+      # copies of its Core-side tests for this run (scripts/plugin-core-tests.mjs); a plugin without that folder changes nothing.
+      - name: Overlay the official plugins' and Carpool's Core-side tests
         if: steps.verification-scope.outputs.docs != 'true'
         env:
           LANCERLOGIN_PLUGIN_TOKEN: ${{ secrets.LANCERLOGIN_PLUGIN_TOKEN }}
-        run: node scripts/plugin-core-tests.mjs overlay
+        run: node scripts/plugin-core-tests.mjs overlay --compose-selection tests/fixtures/carpool.modules.json
       - name: Verify root-owned kiosk artifacts as an unprivileged service account
         if: steps.verification-scope.outputs.full == 'true'
         run: sudo "$(command -v node)" --test tests/kiosk-artifacts.test.mjs

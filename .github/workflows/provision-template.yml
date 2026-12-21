@@ -701,7 +701,7 @@ jobs:
           VITE_API_BASE_URL: /api
         run: npm --workspace @lancerlogin/dashboard run build
       - name: Build API before migration or deployment
-        run: npx wrangler deploy --dry-run --outdir .provision/api-build --config .provision/wrangler.json
+        run: npx wrangler deploy --dry-run --outdir "$GITHUB_WORKSPACE/.provision/api-build" --config .provision/wrangler.json
       # Cloud resources are created only after every build passed, so a failed build leaves nothing behind.
       - name: Create Pages project
         if: steps.resources.outputs.pages == 'missing'

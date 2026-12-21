@@ -130,7 +130,7 @@ for (const context of dashboardConformanceReferences.viewports.flatMap((viewport
     await expect(page.locator(".attendance-state.active")).toContainText("Active · not checked out");
     await expect(page.locator(".attendance-state.present")).toContainText("present");
     await expect(page.locator(".attendance-state.absent")).toContainText("absent");
-    const discordAction = page.getByRole("button", { name: "Send Discord absence notice" });
+    const discordAction = page.getByRole("button", { name: /^Send Discord (check-in reminder|absence notice)$/ });
     const actionAppearance = await discordAction.evaluate((element) => {
       const app = element.closest(".app")!;
       const probe = document.createElement("button");
@@ -183,7 +183,7 @@ test("meeting detail distinguishes timing gates, unavailable configuration, empt
   await expect(page.locator(".meeting-lifecycle")).toHaveText("Upcoming");
   await page.locator(".meeting-more-actions > summary").click();
   await expect(page.getByRole("button", { name: "Sync configured calendars" })).toBeEnabled();
-  const disabledDiscordAction = page.getByRole("button", { name: "Send Discord absence notice" });
+  const disabledDiscordAction = page.getByRole("button", { name: "Send Discord check-in reminder" });
   await expect(disabledDiscordAction).toBeDisabled();
   const disabledAppearance = await disabledDiscordAction.evaluate((element) => {
     const style = getComputedStyle(element);

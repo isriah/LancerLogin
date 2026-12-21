@@ -1,4 +1,4 @@
-// Module registry, assignments and table ownership that need no plugin, run without composing one. The Outreach-dependent cases are in outreach/module-platform.ts (outreach-module-platform.test.ts).
+// Module registry, assignments and table ownership that need no plugin, run without composing one. The Outreach-dependent cases are the Outreach plugin's own, in its core-tests/tests-ts/outreach/module-platform.ts, overlaid when it is composed (scripts/plugin-core-tests.mjs).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { bundledModuleRegistry } from "../packages/shared/src/module-platform.ts";

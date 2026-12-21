@@ -1,7 +1,9 @@
 import { createSessionCodec, createSignedStateCodec } from "../runtime-security.ts";
 import { HttpError } from "../http-error.ts";
-import { type AuthMode, type Env, type Role, cookie, requireDatabase, requireRole, writeAudit } from "./core.ts";
+import { type AuthMode, type Env, type Role, cookie, publicSetupRefusal, requireDatabase, requireRole, writeAudit } from "./core.ts";
 import { googleCredentials, googleRedirectUri, integrationErrorRedirect, markIntegrationVerified } from "./integration-support.ts";
+
+const googleSignInUnavailable = "Google sign-in isn't available right now. Ask an Admin for help.";
 
 export async function googleStart(request: Request, env: Env): Promise<Response> {
   if (!env.SESSION_KEY) throw new HttpError(503, "Authentication is not configured");
@@ -11,7 +13,8 @@ export async function googleStart(request: Request, env: Env): Promise<Response>
   if (verification) await requireRole(request, env, ["admin"]);
   const installation = await requireDatabase(env).prepare("SELECT auth_mode AS authMode FROM installations WHERE id = 'primary'").first<{ authMode: AuthMode }>();
   if (!installation || !["google", "both"].includes(installation.authMode)) throw new HttpError(404, "Google sign-in is not enabled");
-  const credentials = await googleCredentials(env); const redirectUri = googleRedirectUri(env);
+  // Plain sign-in answers anyone, so a setup problem gets the generic text; an Admin verifying or re-signing in keeps the reason.
+  const read = googleCredentials(env); const credentials = await (verification || reauthenticating ? read : read.catch(publicSetupRefusal(googleSignInUnavailable))); const redirectUri = googleRedirectUri(env);
   const state = await createSignedStateCodec(env.SESSION_KEY, "google_sign_in").issue();
   const target = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   target.search = new URLSearchParams({ client_id: credentials.clientId, redirect_uri: redirectUri, response_type: "code", scope: "openid email profile", state, prompt: "select_account" }).toString();
@@ -35,7 +38,7 @@ async function completeGoogleSignIn(request: Request, env: Env, verification: bo
   const url = new URL(request.url); if (verification && url.searchParams.get("error")) throw new HttpError(400, "Google sign-in was cancelled or denied. Try verifying Google again.");
   const code = url.searchParams.get("code"); const state = url.searchParams.get("state"); const savedState = cookie(request, "lancerlogin_oauth_state");
   if (!code || !state || state !== savedState || !await createSignedStateCodec(env.SESSION_KEY, "google_sign_in").verify(state)) throw new HttpError(400, "Google sign-in state is invalid or expired");
-  const credentials = await googleCredentials(env); const redirectUri = googleRedirectUri(env);
+  const read = googleCredentials(env); const credentials = await (verification ? read : read.catch(publicSetupRefusal(googleSignInUnavailable))); const redirectUri = googleRedirectUri(env);
   const tokenResponse = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ code, client_id: credentials.clientId, client_secret: credentials.clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" }) });
   const tokens = await tokenResponse.json() as { id_token?: string }; if (!tokenResponse.ok || !tokens.id_token) throw new HttpError(401, "Google did not accept the sign-in response");
   const validationResponse = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokens.id_token)}`, { headers: { accept: "application/json" } });

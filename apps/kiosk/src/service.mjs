@@ -4,14 +4,14 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createInstallationActivities, createUnpairingStore } from "./unpairing-store.mjs";
 import { createCloudRecheck, workerReachable } from "./cloud-recheck.mjs";
-import { completeKioskCommand, createDeliveryBackoff, kioskApiRequest, KioskApiError, fetchKioskCommand, fetchKioskConfiguration, fetchKioskEnrollment, fetchKioskRoster, pairInstallation, sendAttendance, sendHeartbeat, sendKioskEnrollmentProgress, sendLocalEnrollment, sendScanReviews } from "./cloud-client.mjs";
+import { completeKioskCommand, createDeliveryBackoff, kioskApiRequest, KioskApiError, fetchKioskCommand, fetchKioskConfiguration, fetchKioskEnrollment, fetchKioskRoster, pairInstallation, scanReviewRecordsFor, scanRosterIdFeature, sendAttendance, sendHeartbeat, sendKioskEnrollmentProgress, sendLocalEnrollment, sendScanReviews } from "./cloud-client.mjs";
 import { createEnrollmentReports } from "./enrollment-reports.mjs";
 import { createDashboardEnrollment } from "./dashboard-enrollment.mjs";
 import { dashboardEnrollmentApp } from "./dashboard-enrollment-ui.mjs";
 import { createKioskPollClient, createKioskPollScheduler } from "./kiosk-poll.mjs";
 import { createFileQueue } from "./file-queue.mjs";
 import { createAttendanceClock } from "./attendance-clock.mjs";
-import { createScanReviewSync } from "./scan-review-sync.mjs";
+import { createScanReviewGate, createScanReviewSync } from "./scan-review-sync.mjs";
 import { createMappingStore } from "./mapping-store.mjs";
 import { enrollFingerprint } from "./fingerprint-enrollment.mjs";
 import { EnrollmentError, verifyEnrollmentMember } from "./verified-enrollment.mjs";
@@ -25,7 +25,8 @@ import { createCredentialStore } from "./credential-store.mjs";
 import { createIdentityInput } from "./identity-input.mjs";
 import { identityReadyState, identityUnknownState, memberModeLabel, normalizeDiscordCode, normalizeIdentityMethod } from "./identity-methods.mjs";
 import { resolveIdentityObservation } from "./identity-resolver.mjs";
-import { createRosterCache, visibleMember } from "./roster-cache.mjs";
+import { createRosterCache, createRosterRefresh, visibleMember } from "./roster-cache.mjs";
+import { rekeyFingerprintJournals } from "./fingerprint-journal.mjs";
 import { createPinFailureStore, normalizeMemberSettings, pinLockedUntil, reportPinFailures, validPin, verifyCachedPin } from "./member-pins.mjs";
 import { findMemberById, searchMembers } from "../../../packages/shared/src/member-lookup.mjs";
 import { createFingerprintRosterReader } from "./fingerprint-roster.mjs";
@@ -34,12 +35,13 @@ import { createReaderHealth, r503MaximumCapacity } from "./r503.mjs";
 import { createR503TemplateTransfer } from "./r503-template-transfer.mjs";
 import { createFingerprintVaultClient } from "./fingerprint-vault-client.mjs";
 import { createFingerprintVault } from "./fingerprint-vault.mjs";
-import { eraseUnlinkedTemplates } from "./reader-cleanup.mjs";
+import { eraseUnlinkedTemplates, removeHeldLink } from "./reader-cleanup.mjs";
+import { fingerprintLinkReviewFeature, heldLinks, linkReviewReason, linkReviewRoster, removalTarget } from "./fingerprint-link-review.mjs";
 import { createFingerprintResetClient } from "./fingerprint-reset-client.mjs";
 import { createFingerprintReset } from "./fingerprint-reset.mjs";
 import { kioskState, kioskStates } from "./kiosk-states.mjs";
 import { attendanceNoticeFrom, closesOnTap, kioskDisplayForQueuedScan, kioskDisplayForRefusal, refusalOverrides } from "./kiosk-presentation.mjs";
-import { createIdentityScanner } from "./scanner.mjs";
+import { createIdentityScanner, fingerprintObservation } from "./scanner.mjs";
 import { createLiveScans } from "./live-scans.mjs";
 import { createNetworkPinStore } from "./network-pin.mjs";
 import { createHostAllowlist, createSetupCode, isLoopbackAddress } from "./local-access.mjs";
@@ -70,6 +72,8 @@ const networkPinPath = process.env.LANCERLOGIN_NETWORK_PIN ?? "/var/lib/lancerlo
 const authenticationPath = process.env.LANCERLOGIN_AUTHENTICATION ?? "/var/lib/lancerlogin/authentication.json";
 const fingerprintMatchPath = join(dirname(authenticationPath), "fingerprint-match.json");
 const credentialPath = process.env.LANCERLOGIN_CREDENTIAL_MAPPINGS ?? "/var/lib/lancerlogin/credential-mappings.json";
+// Whether this pairing's Worker keeps refused scans' roster IDs (scan-review-sync.mjs createScanReviewGate). Beside the pairing.
+const scanReviewGatePath = join(dirname(configPath), "scan-review-features.json");
 const rosterPath = process.env.LANCERLOGIN_ROSTER_CACHE ?? "/var/lib/lancerlogin/roster-cache.json";
 // Wrong member PIN tries made offline, until they are reported. Beside the roster cache, owner-only.
 const pinFailuresPath = process.env.LANCERLOGIN_PIN_FAILURES ?? join(dirname(rosterPath), "pin-failures.json");
@@ -90,7 +94,7 @@ const serviceStartedAt = Date.now();
 const releaseVersion = localReleaseVersion(process.env.LANCERLOGIN_VERSION);
 const installationActivities = createInstallationActivities();
 const unpairingStore = createUnpairingStore(dirname(configPath), { pinPath: networkPinPath, statePaths: [
-  configPath, brandingPath, authenticationPath, credentialPath, rosterPath, pinFailuresPath,
+  configPath, brandingPath, authenticationPath, credentialPath, rosterPath, pinFailuresPath, scanReviewGatePath,
   process.env.LANCERLOGIN_QUEUE ?? "/var/lib/lancerlogin/attendance-queue.json", enrollmentReportsPath,
   process.env.LANCERLOGIN_MAPPINGS ?? "/var/lib/lancerlogin/slot-mappings.json",
   ...["SYNC", "VAULT", "RESET", "REVIEW"].map(kind => process.env[`LANCERLOGIN_FINGERPRINT_${kind}`] ?? join(dirname(configPath), `fingerprint-${kind.toLowerCase()}`)),
@@ -269,14 +273,80 @@ async function vaultController() {
   return fingerprintVault;
 }
 function pollFingerprintSync() { return pollCloud({ forceFingerprints: true }); }
+// A member's typed member ID can change; the rosterId a fingerprint was enrolled under cannot. With the roster a poll
+// delivered, mappings whose member has a new ID take it, then the cloud storage journals for those slots follow.
+// Reader templates are not touched. A journal that could not follow is tried again on every later poll.
+let memberIdFollowFailure;
+// The active roster the last poll delivered, as the fingerprint link review reads it (fingerprint-link-review.mjs), with
+// the pairing it came for: { binding, roster }. Until the first poll since the service started, or after the pairing
+// changed, the heartbeat leaves the field out (the Worker keeps the last list) rather than guess.
+let fingerprintLinkRoster;
+const pairingBinding = config => `${config?.kioskId}:${config?.pairingId}`;
+// The roster the maintenance page explains held links with (ledger N34 f): the last poll's, or before the first poll
+// since start-up the cached roster when it carries roster identities. Undefined gives no reasons rather than guesses.
+async function maintenanceLinkRoster() {
+  const config = await loadPairing();
+  if (fingerprintLinkRoster && fingerprintLinkRoster.binding === pairingBinding(config)) return fingerprintLinkRoster.roster;
+  const cached = await rosterCache.read().catch(() => []);
+  return cached.length && cached.every(member => typeof member.rosterId === "string") ? linkReviewRoster(cached) : undefined;
+}
+async function followMemberIdChanges(readRoster) {
+  try {
+    const roster = await readRoster(), config = await loadPairing();
+    const linkRoster = linkReviewRoster(roster?.members);
+    if (linkRoster) fingerprintLinkRoster = { binding: pairingBinding(config), roster: linkRoster };
+    await useSensor(async () => {
+      const changes = await mappings.rekeyByRoster(roster?.members, { onHeld: holds => { for (const hold of holds) console.log(hold.held
+        ? `Fingerprint slot ${hold.slot} is held: roster member ${hold.rosterId} is not on the roster under the same record, and its member ID is on another active record`
+        : `Fingerprint slot ${hold.slot} is no longer held`); } });
+      for (const change of changes) console.log(`Fingerprint slot ${change.slot} now follows the changed member ID of roster member ${change.rosterId}`);
+      // The journals follow after the mappings. Until they have, the mappings remember the IDs they had, so this also
+      // finishes a follow that an earlier poll could not.
+      const follows = await mappings.pendingJournalFollows();
+      if (!follows.length || !config?.kioskId || !config.pairingId) return;
+      await rekeyFingerprintJournals(join(fingerprintVaultPath, `${config.kioskId}-${config.pairingId}`), config, follows);
+      await mappings.confirmJournalFollows(follows);
+    });
+    memberIdFollowFailure = undefined;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message !== memberIdFollowFailure) console.warn(`Fingerprint mappings could not follow member ID changes: ${message}`);
+    memberIdFollowFailure = message;
+  }
+}
+// RFID, NFC and QR mappings follow the same roster (ledger N34 b): a mapping takes its member's new ID, one whose member
+// left while their ID went to someone else is held, and mappings from before rosterIds were kept get theirs. Not tied to
+// the fingerprint reset or the reader, so it runs first, whatever the authentication method.
+let credentialFollowFailure;
+async function followCredentialIdChanges(readRoster) {
+  try {
+    const roster = await readRoster(), config = await loadPairing();
+    // The maintenance page explains held credential links with the same roster.
+    const linkRoster = linkReviewRoster(roster?.members);
+    if (linkRoster) fingerprintLinkRoster = { binding: pairingBinding(config), roster: linkRoster };
+    const { changes, holds, filled } = await credentials.rekeyByRoster(roster?.members);
+    for (const hold of holds) console.log(hold.held ? `Credential mapping ${hold.id} is held: roster member ${hold.rosterId} is not on the roster under the same record, and its member ID is on another active record` : `Credential mapping ${hold.id} is no longer held`);
+    for (const change of changes) console.log(`Credential mapping ${change.id} now follows the changed member ID of roster member ${change.rosterId}`);
+    if (filled) console.log(`${filled} credential ${filled === 1 ? "mapping now keeps its" : "mappings now keep their"} roster member`);
+    credentialFollowFailure = undefined;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message !== credentialFollowFailure) console.warn(`Credential mappings could not follow member ID changes: ${message}`);
+    credentialFollowFailure = message;
+  }
+}
 async function pollFingerprintSyncNow(metadata) {
   if (!fingerprintPolling) fingerprintPolling = (async () => {
+    if (metadata?.roster) await followCredentialIdChanges(metadata.roster);
     // Reset commands are checked on every paired reconnect, independently of
     // both opt-in settings and the currently selected authentication method.
     let reset;
     try { reset = await (await resetController()).tick(metadata?.reset); delete fingerprintFailures.reset; } catch (error) { recordFingerprintFailure("reset", error, "local_state_review"); return; }
     await synchronizeResetEpoch(reset.resetEpoch);
-    if (reset.blocked || authenticationMethod !== "fingerprint" || !sensor) return;
+    if (reset.blocked) return;
+    // Before cloud storage looks at the mappings, and whether or not it is on: a member whose ID changed keeps their fingerprints.
+    if (metadata?.roster) await followMemberIdChanges(metadata.roster);
+    if (authenticationMethod !== "fingerprint" || !sensor) return;
     try { await (await vaultController()).tick(metadata ? { ...metadata.vault, roster: metadata.roster } : undefined); delete fingerprintFailures.vault; } catch (error) { recordFingerprintFailure("vault", error, "local_state_review"); }
   })().finally(() => { fingerprintRoster?.reader.endRound(); fingerprintPolling = undefined; });
   return fingerprintPolling;
@@ -295,16 +365,25 @@ function purgeExpiredArchives() {
   void unpairingStore.purgeArchives().catch(() => undefined);
 }
 let heartbeatRunning, lastOpenScanReviews, readerCounts;
-const scanReviewSync = createScanReviewSync({ queue, send: (config, records) => sendScanReviews(config, records, { fetchImpl: boundedCloudFetch }) });
+// The pairing whose Worker accepts held fingerprint links in the heartbeat: it says so in its reply's `features`. A
+// Worker before 2.1.0 refuses unknown attention details, so the links are sent only after a reply named them, and a new
+// pairing asks again.
+let fingerprintLinkReviewAccepted;
+// Review records wait for this pairing's first heartbeat reply since start-up, and carry a refused scan's rosterId only
+// while the Worker's reply names scanRosterIdFeature (kept on disk per pairing).
+const scanReviewGate = createScanReviewGate(scanReviewGatePath, { feature: scanRosterIdFeature });
+const scanReviewSync = createScanReviewSync({ queue, send: async (config, records) => sendScanReviews(config, scanReviewRecordsFor(records, await scanReviewGate.rosterIdAccepted(pairingBinding(config))), { fetchImpl: boundedCloudFetch }) });
 const enrollmentReports = createEnrollmentReports({ path: enrollmentReportsPath, send: (config, report) => sendLocalEnrollment(config, report, { fetchImpl: boundedCloudFetch }) });
+let heartbeatAgain = false;
 function heartbeat() {
-  if (!heartbeatRunning) heartbeatRunning = installationActivities.run(heartbeatNow).catch(() => undefined).finally(() => { heartbeatRunning = undefined; });
+  if (!heartbeatRunning) heartbeatRunning = installationActivities.run(heartbeatNow).catch(() => undefined).finally(() => { heartbeatRunning = undefined; if (heartbeatAgain) { heartbeatAgain = false; void heartbeat(); } });
   return heartbeatRunning;
 }
 const boundedCloudFetch = (url, options) => fetch(url, { ...options, redirect: "error", signal: AbortSignal.timeout(8000) });
 // The roster as this kiosk may keep it: emails only in Member search, PIN hashes only with Require PIN.
 const rosterKeeps = () => ({ email: authenticationMethod === "member_id" && memberSettings.memberLookup === "search", pins: authenticationMethod === "member_id" && memberSettings.requirePin });
-async function refreshRoster(config) { const roster = await fetchKioskRoster(config, { fetchImpl: boundedCloudFetch }); await rosterCache.replace(roster.members ?? [], rosterKeeps()); rosterCachedAt = Date.now(); return roster; }
+const fetchAndCacheRoster = createRosterRefresh({ fetchRoster: config => fetchKioskRoster(config, { fetchImpl: boundedCloudFetch }), rosterCache, pinFailures, keeps: rosterKeeps });
+async function refreshRoster(config) { const roster = await fetchAndCacheRoster(config); rosterCachedAt = Date.now(); return roster; }
 async function applyRemoteConfiguration(config, remote) {
   const previousMethod = authenticationMethod, previousLookup = memberSettings.memberLookup, previousRequirePin = memberSettings.requirePin;
   if (remote.settings) { await saveBranding(remote.settings); await saveAuthenticationMethod(remote.settings); await saveFingerprintMatch(remote.settings.fingerprintMinimumScore ?? 0, remote.settings.fingerprintReenrollScore); }
@@ -344,7 +423,9 @@ async function heartbeatNow() {
     await enrollmentReports.flush(config).catch(() => undefined);
     // Older APIs and a review-only outage must not prevent attendance delivery.
     let reviewSyncFailed = false;
-    await scanReviewSync.tick(config).catch(() => { reviewSyncFailed = true; });
+    // Not before this pairing's Worker has answered a heartbeat: then the review records follow the reply, below.
+    const reviewReady = await scanReviewGate.ready(pairingBinding(config)).catch(() => false);
+    if (reviewReady) await scanReviewSync.tick(config).catch(() => { reviewSyncFailed = true; });
     // Wrong PIN tries made offline count towards the lockout once they reach the server.
     if (memberSettings.requirePin) await sendPinFailures(config).catch(() => undefined);
     if (sync.acknowledgements.some(item => item.accepted || item.duplicate)) state.lastSyncAt = new Date().toISOString();
@@ -354,10 +435,28 @@ async function heartbeatNow() {
     else readerCounts = undefined;
     const attendance = await queue.diagnostics();
     const storage = await storageDiagnostics();
+    // Fingerprint links held for review, for the Kiosks page. Sent whenever the Worker accepts them, as [] when nothing is
+    // held or the kiosk is not using its reader, so the list can clear. Left out while the roster or the mappings cannot
+    // be read, which leaves the Worker's last list as it was.
+    const binding = pairingBinding(config), accepted = fingerprintLinkReviewAccepted === binding;
+    const fingerprintLinkReview = !accepted ? undefined : authenticationMethod !== "fingerprint" || !sensor ? []
+      : heldLinks(await mappings.read().catch(() => undefined), fingerprintLinkRoster?.binding === binding ? fingerprintLinkRoster.roster : undefined);
     const reviewSyncFailing = reviewSyncFailed || scanReviewSync.hasFailures(), clockConfirmed = attendanceClock.isVerified();
     state.errorCategory = reviewSyncFailing ? "cloud_sync" : !clockConfirmed || attendance.needsReview || attendance.clockPending ? "offline_queue" : attendance.pending ? "cloud_sync" : undefined;
     const reply = await sendHeartbeat(config, { fetchImpl: boundedCloudFetch, readerOnline: state.readerOnline, authenticationMethod, releaseVersion, updatePolicyVersion: await kioskUpdatePolicyVersion(), uptimeSeconds: Math.floor(process.uptime()), networkType: networkDiagnostics.type, networkSignal: networkDiagnostics.signal, lastWifiScanAt: state.lastWifiScanAt ?? null, pendingEvents: attendance.pending, lastSyncAt: state.lastSyncAt, errorCategory: state.errorCategory ?? null,
-      attention: { scansNeedReview: attendance.needsReview, clockConfirmed, clockPendingScans: attendance.clockPending, reviewSyncFailing, weakMatches, ...(readerCounts ? { readerTemplates: readerCounts.stored, linkedTemplates: readerCounts.linked } : {}) }, storage }); state.cloudOnline = true;
+      attention: { scansNeedReview: attendance.needsReview, clockConfirmed, clockPendingScans: attendance.clockPending, reviewSyncFailing, weakMatches, ...(readerCounts ? { readerTemplates: readerCounts.stored, linkedTemplates: readerCounts.linked } : {}), ...(fingerprintLinkReview ? { fingerprintLinkReview } : {}) }, storage }).catch(error => {
+        // A Worker rolled back to before 2.1.0 refuses the field: stop sending it until a reply names it again.
+        if (fingerprintLinkReview && error?.message === "Invalid kiosk attention details") fingerprintLinkReviewAccepted = undefined;
+        throw error;
+      }); state.cloudOnline = true;
+    fingerprintLinkReviewAccepted = Array.isArray(reply?.features) && reply.features.includes(fingerprintLinkReviewFeature) ? binding : undefined;
+    await scanReviewGate.reply(binding, reply?.features).catch(error => console.warn(`Scan review settings could not be saved: ${error instanceof Error ? error.message : error}`));
+    // The first reply for this pairing: the review records go now, and a failure is reported by a heartbeat sent at once.
+    if (!reviewReady) {
+      let failed = false;
+      await scanReviewSync.tick(config).catch(() => { failed = true; });
+      if (failed || scanReviewSync.hasFailures()) heartbeatAgain = true;
+    }
     // Fewer open reviews in the cloud than unreviewed scans here means an Admin reviewed some in the dashboard.
     // Poll them on the next heartbeat; react once per change so a persistent mismatch cannot resend every minute.
     const openScanReviews = Number.isSafeInteger(reply?.openScanReviews) ? reply.openScanReviews : undefined;
@@ -393,6 +492,8 @@ async function runKioskCommand(command, config) {
   if (command.type === "restart_service") return { message: "Service restart requested", afterComplete: () => setTimeout(() => process.exit(1), 250).unref() };
   if (command.type === "reboot") return { message: "Device reboot requested", afterComplete: () => setTimeout(() => kioskPlatform.reboot(), 250).unref() };
   if (command.type === "erase_unlinked_fingerprints") return { message: await eraseUnlinkedFingerprints() };
+  // The next heartbeat reports the link gone, so it is sent at once instead of within the minute.
+  if (command.type === "remove_fingerprint_link") return { message: await removeFingerprintLink(command.arguments), refreshHealth: true };
   if (command.type === "install_latest") {
     await kioskPlatform.prepareUpdate(command);
     return { message: "Verified kiosk update started", afterComplete: () => setTimeout(() => kioskPlatform.startUpdate({ onFailure: (message) => completeKioskCommand(config, command.id, { success: false, message }) }), 250).unref() };
@@ -403,8 +504,41 @@ async function runKioskCommand(command, config) {
 // standard R503). So do the templates a fingerprint reset unlinked; once that reset has completed they are erased too.
 // Enrollment, cloud import and reset recovery are held off while unlinked templates are erased.
 async function eraseUnlinkedFingerprints() {
+  return readerMaintenance("erasing unlinked fingerprints", async config => {
+    const resetCompleted = await (await resetController()).resetCompleted();
+    const result = await useSensor(() => eraseUnlinkedTemplates({ sensor, mappings, journalRoots: [fingerprintVaultPath, fingerprintSyncPath], vaultRoot: fingerprintVaultPath, binding: config, resetCompleted }));
+    readerCounts = { stored: result.stored, linked: result.linked };
+    return `Erased ${result.erased} unlinked ${result.erased === 1 ? "fingerprint" : "fingerprints"}. The reader now stores ${result.stored} of ${result.capacity}, ${result.linked} linked to members.`;
+  });
+}
+// Remove link on the Kiosks page (ledger N30): erases one held link's fingerprint from the reader and drops its mapping,
+// only while the slot is still held for the member the Admin saw (reader-cleanup.mjs removeHeldLink).
+async function removeFingerprintLink(value) {
+  const target = removalTarget(value);
+  if (!target) throw new Error("The command did not name a fingerprint link. Update the installation and try again.");
+  return readerMaintenance("removing a fingerprint link", async config => {
+    // Judged against the roster as it is now, never a copy from an earlier poll.
+    let current, freshRoster;
+    fingerprintRoster?.reader.endRound();
+    try { const read = await fetchFingerprintRoster(config); current = read?.freshUntil > Date.now() ? linkReviewRoster(read.members) : undefined; freshRoster = read; }
+    catch { current = undefined; }
+    finally { fingerprintRoster?.reader.endRound(); }
+    if (!current) throw new Error("The kiosk could not read the current roster, so nothing was erased. Try again when it is online.");
+    fingerprintLinkRoster = { binding: pairingBinding(config), roster: current };
+    // The mappings follow that roster first (a reactivated member's hold ends, a changed ID is taken), as a poll would.
+    await followMemberIdChanges(async () => freshRoster);
+    const vault = await vaultController();
+    const result = await useSensor(() => removeHeldLink({ sensor, mappings, target, isHeld: mapping => Boolean(linkReviewReason(mapping, current)),
+      suppress: (slot, mapping) => vault.suppressLocal(slot, mapping), vaultRoot: fingerprintVaultPath, binding: config }));
+    if (!result.removed) return `Slot ${target.slot} was already unlinked. Nothing was erased.`;
+    console.log(`Fingerprint slot ${target.slot} link removed from the dashboard; its template was ${result.erased ? "erased" : "already gone"}`);
+    return `Removed the link in slot ${target.slot}${result.erased ? " and erased its fingerprint from the reader" : ""}. The member can re-enroll.`;
+  });
+}
+// Reader maintenance from a dashboard command. Enrollment, cloud import and reset recovery are held off meanwhile.
+async function readerMaintenance(activity, operation) {
   if (!sensor || authenticationMethod !== "fingerprint") throw new Error("This kiosk is not using its fingerprint reader.");
-  if (enrollmentInProgress || unpairingBusy || pairingRecovery) throw new Error("Finish enrollment or pairing changes before erasing unlinked fingerprints.");
+  if (enrollmentInProgress || unpairingBusy || pairingRecovery) throw new Error(`Finish enrollment or pairing changes before ${activity}.`);
   const config = await loadPairing(); if (!config?.pairingId) throw new Error("Pair this kiosk first.");
   enrollmentInProgress = true;
   try {
@@ -412,10 +546,7 @@ async function eraseUnlinkedFingerprints() {
     let release; fingerprintPolling = new Promise(resolve => { release = resolve; });
     try {
       await assertFingerprintMutationAllowed();
-      const resetCompleted = await (await resetController()).resetCompleted();
-      const result = await useSensor(() => eraseUnlinkedTemplates({ sensor, mappings, journalRoots: [fingerprintVaultPath, fingerprintSyncPath], vaultRoot: fingerprintVaultPath, binding: config, resetCompleted }));
-      readerCounts = { stored: result.stored, linked: result.linked };
-      return `Erased ${result.erased} unlinked ${result.erased === 1 ? "fingerprint" : "fingerprints"}. The reader now stores ${result.stored} of ${result.capacity}, ${result.linked} linked to members.`;
+      return await operation(config);
     } finally { fingerprintPolling = undefined; release(); }
   } finally { enrollmentInProgress = false; await refreshCapturePermission(); }
 }
@@ -424,7 +555,7 @@ async function pollCommandsNow(suppliedCommand, expectedConfig) {
   try {
     const config = await loadPairing(); if (!config || expectedConfig && ["apiUrl", "kioskId", "pairingId", "kioskToken"].some(key => expectedConfig[key] !== config[key])) return;
     const command = suppliedCommand === undefined ? (await fetchKioskCommand(config, { fetchImpl: boundedCloudFetch })).command : suppliedCommand; if (!command) return;
-    try { const result = await runKioskCommand(command, config); await completeKioskCommand(config, command.id, { success: true, message: result.message }, { fetchImpl: boundedCloudFetch }); if (result.afterComplete) { commandActionPending = true; result.afterComplete(); } }
+    try { const result = await runKioskCommand(command, config); await completeKioskCommand(config, command.id, { success: true, message: result.message }, { fetchImpl: boundedCloudFetch }); if (result.afterComplete) { commandActionPending = true; result.afterComplete(); } if (result.refreshHealth) void (heartbeatRunning ?? Promise.resolve()).then(() => heartbeat()); }
     catch (error) { await completeKioskCommand(config, command.id, { success: false, message: error instanceof Error ? error.message : "Command failed" }, { fetchImpl: boundedCloudFetch }); }
   } catch { /* The heartbeat reports cloud connectivity separately. */ }
   finally { commandPolling = false; }
@@ -585,9 +716,7 @@ async function captureIdentity() {
   if (observation.status !== "match") return { status: "idle" };
   // A weak match can be someone else's finger; a rescan is cheaper than checking the wrong member in or out.
   if (fingerprintMinimumScore > 0 && !(observation.score >= fingerprintMinimumScore)) { weakMatches++; return { status: "unknown", message: "Try again", detail: "Place your finger flat on the reader and hold it still." }; }
-  const memberId = await mappings.memberForSlot(observation.slot);
-  if (!memberId) return { status: "unknown", detail: "This fingerprint is not linked to an active roster member" };
-  return { status: "identified", memberId, identityKey: `fingerprint:${observation.slot}`, ...(Number.isInteger(observation.score) ? { matchScore: observation.score } : {}) };
+  return fingerprintObservation(await mappings.identityForSlot(observation.slot), observation.slot, Number.isInteger(observation.score) ? { matchScore: observation.score } : {});
 }
 const scanner = createIdentityScanner({ captureIdentity, debounceMs: kioskPlatform.timing.scanDebounceMs, captureTime: () => attendanceClock.capture(), now: () => performance.now(), captureAllowed: () => !shuttingDown && attendanceClock.isVerified() && !operatorPresence.status().captureSuspended && !fingerRemovalRequired, setFeedback, queue, loadPairing, flushAttendance, weakReading, onDisplay: showDisplay, onInput: (online) => { readerObserved = true; state.readerOnline = online; if (online && display.id === "reader_offline") { display = readyDisplay(); void setFeedback(display.id).catch(() => undefined); } }, onCloud: online => markCloud(online) });
 const operatorPresence = createOperatorPresence({ restored: await presenceRestart.take(presenceBinding(await loadPairing().catch(() => undefined))), onSuspend: () => { attendanceInputGeneration++; identityInput.clear(); requireFingerRemoval(); void scanner.suspend("operator"); } });
@@ -912,12 +1041,12 @@ async function handleRequest(request, response) {
     try { await requireNetworkSession(); } catch { response.statusCode = 403; response.end(JSON.stringify({ error: "Unlock local settings first" })); return; }
     response.statusCode = 410; response.end(JSON.stringify({ error: "Peer sharing has been retired. Use cloud sync diagnostics." })); return;
   }
-  if (pathname === "/mappings" && request.method === "GET") { try { await requireNetworkSession(); response.end(JSON.stringify({ mappings: await mappings.read() })); } catch (error) { response.statusCode = 403; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Mappings unavailable" })); } return; }
+  if (pathname === "/mappings" && request.method === "GET") { try { await requireNetworkSession(); const current = await mappings.read(), roster = await maintenanceLinkRoster(); response.end(JSON.stringify({ mappings: current, holds: Object.fromEntries(Object.entries(current).map(([slot, mapping]) => [slot, linkReviewReason(mapping, roster)]).filter(([, reason]) => reason)) })); } catch (error) { response.statusCode = 403; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Mappings unavailable" })); } return; }
   if (pathname === "/mappings" && request.method === "PUT") { try { await requireNetworkSession(); const input = await body(request); const vault = (await loadPairing())?.pairingId ? await vaultController() : undefined; response.end(JSON.stringify({ mappings: await useSensor(async () => { await assertFingerprintMutationAllowed(); return mappings.replaceFromMaintenance(input.mappings ?? {}, { beforeRemove: (slot, mapping) => vault?.suppressLocal(slot, mapping) }); }) })); } catch (error) { response.statusCode = 400; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Invalid mappings" })); } return; }
   if (/^\/mappings\/\d{1,4}$/.test(pathname) && Number(pathname.split("/")[2]) < r503MaximumCapacity && request.method === "DELETE") { try { await requireNetworkSession(); const slot = pathname.split("/")[2]; const vault = (await loadPairing())?.pairingId ? await vaultController() : undefined; const updated = await useSensor(async () => { await assertFingerprintMutationAllowed(); const current = await mappings.read(); if (current[slot] && vault) await vault.suppressLocal(Number(slot), current[slot]); delete current[slot]; return mappings.replace(current); }); response.end(JSON.stringify({ mappings: updated, sensorTemplateRetained: true })); } catch (error) { response.statusCode = 400; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Could not remove mapping" })); } return; }
   if (pathname === "/sensor/test" && request.method === "POST") { try { await requireNetworkSession(); if (enrollmentInProgress) { response.statusCode = 409; response.end(JSON.stringify({ error: "Enrollment is using the reader. Wait for it to finish." })); return; } response.end(JSON.stringify(await testSensor())); } catch (error) { response.statusCode = 403; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Reader test unavailable" })); } return; }
-  if (pathname === "/credential-mappings" && request.method === "GET") { try { await requireNetworkSession(); response.end(JSON.stringify({ mappings: await credentials.list() })); } catch (error) { response.statusCode = 403; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Credential mappings unavailable" })); } return; }
-  if (pathname === "/credential-mappings" && request.method === "POST") { try { await requireNetworkSession(); const input = await body(request); if (!await rosterCache.has(input.memberId)) throw new Error("Choose an active roster member"); const mapping = await credentials.add({ method: authenticationMethod, credential: input.credential, memberId: input.memberId, label: input.label, replaceExisting: input.replaceExisting === true }); response.statusCode = 201; response.end(JSON.stringify({ mapping })); } catch (error) { response.statusCode = 400; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Credential mapping could not be saved" })); } return; }
+  if (pathname === "/credential-mappings" && request.method === "GET") { try { await requireNetworkSession(); const roster = await maintenanceLinkRoster(); response.end(JSON.stringify({ mappings: (await credentials.list()).map(mapping => { const reason = linkReviewReason(mapping, roster); return reason ? { ...mapping, reason } : mapping; }) })); } catch (error) { response.statusCode = 403; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Credential mappings unavailable" })); } return; }
+  if (pathname === "/credential-mappings" && request.method === "POST") { try { await requireNetworkSession(); const input = await body(request); const member = await rosterCache.find(input.memberId); if (!member) throw new Error("Choose an active roster member"); const mapping = await credentials.add({ method: authenticationMethod, credential: input.credential, memberId: member.memberId, ...(member.rosterId ? { rosterId: member.rosterId } : {}), label: input.label, replaceExisting: input.replaceExisting === true }); response.statusCode = 201; response.end(JSON.stringify({ mapping })); } catch (error) { response.statusCode = 400; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Credential mapping could not be saved" })); } return; }
   if (/^\/credential-mappings\/[^/]+$/.test(pathname) && request.method === "DELETE") { try { await requireNetworkSession(); const mappingId = decodeURIComponent(pathname.split("/")[2]); const removed = await credentials.remove(mappingId); response.statusCode = removed ? 200 : 404; response.end(JSON.stringify({ removed })); } catch (error) { response.statusCode = 400; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Credential mapping could not be removed" })); } return; }
   if (pathname === "/network/session" && request.method === "GET") { try { const [access, connection] = await Promise.all([networkPin.status(), network.status()]); response.end(JSON.stringify({ ...access, network: connection })); } catch (error) { response.statusCode = 503; response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Network status unavailable" })); } return; }
   if (pathname === "/network/session" && request.method === "DELETE") { networkPin.close(); response.end(JSON.stringify({ closed: true })); return; }

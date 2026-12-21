@@ -6,15 +6,19 @@ import { requireModuleService } from "../module-platform.ts";
 import { captureModuleServiceDatabase } from "../module-database-scope.ts";
 import { type Env, allInOrder, authorizedRead, parseJson, requireDatabase, requireRole, response } from "./core.ts";
 import { requireDeliveryRunning } from "./delivery.ts";
-import { sendDiscordAttendanceNotification } from "./discord-notifications.ts";
+import { sendDiscordAttendanceNotification, sendDiscordCheckInReminder } from "./discord-notifications.ts";
+import { attendanceClosesAt } from "../attendance-lifecycle.ts";
 import { requireIntegrationConfigured } from "./integration-support.ts";
 import { policyReport, policySummaryText } from "./policy-data.ts";
 
 export async function discordMissing(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const input = await parseJson<{ meetingId?: string }>(request);
   if (!input.meetingId) throw new HttpError(400, "Meeting is required");
-  const meeting = await db.prepare("SELECT id, title, starts_at AS startsAt FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(input.meetingId).first<{ id: string; title: string; startsAt: string }>(); if (!meeting) throw new HttpError(404, "Meeting not found"); if (Date.now() < Date.parse(meeting.startsAt)) throw new HttpError(409, "Attendance has not started for this meeting");
+  const meeting = await db.prepare("SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, (SELECT late_scan_minutes FROM organization_settings WHERE installation_id = 'primary') AS lateScanMinutes FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(input.meetingId).first<{ id: string; title: string; startsAt: string; endsAt?: string; lateScanMinutes?: number | null }>(); if (!meeting) throw new HttpError(404, "Meeting not found"); if (Date.now() < Date.parse(meeting.startsAt)) throw new HttpError(409, "Attendance has not started for this meeting");
   await requireDeliveryRunning(env);
+  // While attendance is still open this is a check-in reminder, which leaves the notice at the close to post as usual (N35).
+  const open = Boolean(meeting.endsAt) && Number.isFinite(Date.parse(meeting.endsAt!)) && Date.now() < Date.parse(attendanceClosesAt(meeting.endsAt!, meeting.lateScanMinutes ?? undefined));
+  if (open) return response(await sendDiscordCheckInReminder(env, meeting, principal), 202);
   return response(await sendDiscordAttendanceNotification(env, meeting, { force: true, actor: principal }), 202);
 }
 export async function discordContests(request: Request, env: Env): Promise<Response> {

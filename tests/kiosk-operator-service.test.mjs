@@ -16,7 +16,7 @@ async function until(check) { for (let n = 0; n < 100; n++) { if (await check())
 // (which releases a finger-removal gate), or runs of its 250 ms capture-permission and finger-removal timer.
 async function fingerLifted(runtime) { const { noFingerReads } = await runtime.reader({ present: false }); await until(async () => (await runtime.reader()).noFingerReads > noFingerReads); }
 async function captureTicks(runtime, count = 2) { const { captureTicks: start } = await runtime.reader(); await until(async () => (await runtime.reader()).captureTicks >= start + count); }
-async function fixture(t, { method = "fingerprint", modern = false, holdConfiguration = false, holdCommand = false, enrollment = false, confirmClock = true, reviewUnavailable = false, minimumScore, reenrollScore, refuseAttendance = false, commandType, enrollmentReports = "modern" } = {}) {
+async function fixture(t, { method = "fingerprint", modern = false, holdConfiguration = false, holdCommand = false, enrollment = false, confirmClock = true, reviewUnavailable = false, minimumScore, reenrollScore, refuseAttendance = false, commandType, commandArguments, enrollmentReports = "modern", heartbeatFeatures, mappings } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kiosk-operator-service-")); await chmod(root, 0o700);
   let rosterMode = "valid", heartbeats = 0, configurationStarted = false, commandStarted = false, releaseConfiguration, releaseCommand;
   const attendance = [], attendanceRefusals = [];
@@ -30,7 +30,7 @@ async function fixture(t, { method = "fingerprint", modern = false, holdConfigur
     let data = {};
     if (request.url?.startsWith("/kiosk/poll?")) {
       if (!modern) { response.statusCode = 404; data = { error: "Not found" }; }
-      else data = { protocol: 1, command: holdCommand ? { id: "synthetic-command", type: "reload_display" } : commandType && commandQueued && !commandResults.length ? { id: "synthetic-command", type: commandType } : null, ...(enrollment ? { enrollment: enrollmentSession } : {}),
+      else data = { protocol: 1, command: holdCommand ? { id: "synthetic-command", type: "reload_display" } : commandType && commandQueued && !commandResults.length ? { id: "synthetic-command", type: commandType, ...(commandArguments ? { arguments: commandArguments } : {}) } : null, ...(enrollment ? { enrollment: enrollmentSession } : {}),
         configuration: { kiosk: { id: "synthetic-kiosk", name: "Dashboard configured name" }, settings: { authenticationMethod: method } },
         fingerprints: { reset: { status: "ok", commands: [] }, roster: { status: "ok", revision: 1, notModified: false, members: [{ memberId: "synthetic-member", rosterId: "synthetic-roster" }] }, peer: { status: "ok", enabled: false, syncId: null, deliveries: [] }, vault: { status: "ok", enabled: false, vaultId: null, catalogRevision: null } } };
     }
@@ -61,6 +61,8 @@ async function fixture(t, { method = "fingerprint", modern = false, holdConfigur
       heartbeats++;
       const chunks = []; for await (const chunk of request) chunks.push(chunk);
       heartbeatReports.push(JSON.parse(Buffer.concat(chunks).toString()));
+      // A Worker from 2.1.0 names the optional details it accepts; an older one replies without `features`.
+      data = { ok: true, ...(heartbeatFeatures ? { features: heartbeatFeatures } : {}) };
     }
     else if (request.url === "/kiosk/roster") {
       if (rosterMode === "offline") { response.statusCode = 503; data = { error: "Synthetic private error" }; }
@@ -88,7 +90,7 @@ async function fixture(t, { method = "fingerprint", modern = false, holdConfigur
   const env = { ...process.env, NODE_ENV: "development", LANCERLOGIN_KIOSK_PORT: "0", LANCERLOGIN_KIOSK_HOST: "127.0.0.1", LANCERLOGIN_SENSOR_PATH: "synthetic" };
   for (const [key,name] of Object.entries({ CONFIG:"pairing.json",NETWORK_PIN:"network-pin.json",QUEUE:"attendance-queue.json",MAPPINGS:"slot-mappings.json",BRANDING:"branding.json",AUTHENTICATION:"authentication.json",CREDENTIAL_MAPPINGS:"credential-mappings.json",ROSTER_CACHE:"roster-cache.json",FINGERPRINT_SYNC:"fingerprint-sync",FINGERPRINT_VAULT:"fingerprint-vault",FINGERPRINT_RESET:"fingerprint-reset",FINGERPRINT_REVIEW:"fingerprint-review" })) env[`LANCERLOGIN_${key}`] = join(root,name);
   await writeFile(env.LANCERLOGIN_CONFIG, JSON.stringify({ apiUrl:`http://127.0.0.1:${cloud.address().port}`,kioskId:"synthetic-kiosk",pairingId:"synthetic-pairing",kioskToken:"synthetic-token",kioskName:"Old name" }), { mode:0o600 });
-  await writeFile(env.LANCERLOGIN_MAPPINGS, JSON.stringify({0:{memberId:"synthetic-member",rosterId:"synthetic-roster",finger:"legacy"}}), {mode:0o600});
+  await writeFile(env.LANCERLOGIN_MAPPINGS, JSON.stringify({0:{memberId:"synthetic-member",rosterId:"synthetic-roster",finger:"legacy"},...mappings}), {mode:0o600});
   await createNetworkPinStore(env.LANCERLOGIN_NETWORK_PIN).set("123456");
   async function start({ initializeClock = confirmClock } = {}) {
     const child = fork(new URL("./fixtures/kiosk-operator-runtime-child.mjs",import.meta.url), [], { env, execArgv:["--experimental-test-module-mocks"], stdio:["ignore","pipe","pipe","ipc"] }); children.push(child);
@@ -188,10 +190,13 @@ test("an older review API leaves attendance delivery active and reports review s
   await writeFile(join(f.root, "attendance-queue.json.outcomes.json"), JSON.stringify({ version: 1, accepted: 0, duplicate: 0, rejected: [record], pendingAck: null, historyComplete: true }), { mode: 0o600 });
   await writeFile(join(f.root, "attendance-queue.json"), JSON.stringify([{ eventId: "synthetic-pending", memberId: "synthetic-member", pairingId: "synthetic-pairing", occurredAt: "2026-01-01T08:00:00.000Z", clock: { version: 1, verified: true } }]), { mode: 0o600 });
   const runtime = await f.start();
-  await until(() => f.heartbeatReports.length > 0);
+  // Review records go once the Worker has answered this pairing's first heartbeat; a failure then is reported by a
+  // heartbeat sent at once.
+  await until(() => f.heartbeatReports.some(report => report.attention?.reviewSyncFailing));
+  const failing = f.heartbeatReports.find(report => report.attention?.reviewSyncFailing);
   assert.equal(f.attendance.length, 1);
-  assert.equal(f.heartbeatReports[0].errorCategory, "cloud_sync");
-  assert.deepEqual({ ...f.heartbeatReports[0].attention, clockConfirmed: undefined }, { scansNeedReview: 1, clockConfirmed: undefined, clockPendingScans: 0, reviewSyncFailing: true, weakMatches: 0, readerTemplates: 1, linkedTemplates: 1 });
+  assert.equal(failing.errorCategory, "cloud_sync");
+  assert.deepEqual({ ...failing.attention, clockConfirmed: undefined }, { scansNeedReview: 1, clockConfirmed: undefined, clockPendingScans: 0, reviewSyncFailing: true, weakMatches: 0, readerTemplates: 1, linkedTemplates: 1 });
   // The real service always reports its installed update policy; this host has no root update helper.
   assert.equal(f.heartbeatReports[0].updatePolicyVersion, 1);
   const health = await (await runtime.request("/health")).json();
@@ -405,6 +410,74 @@ test("a real kiosk erases only unlinked reader fingerprints on the dashboard com
   await until(() => f.heartbeatReports.length > 0);
   assert.equal(f.heartbeatReports[0].attention.linkedTemplates, 1);
   assert.ok(Number.isInteger(f.heartbeatReports[0].attention.readerTemplates));
+});
+
+// Fingerprint links held for review (N30). Slot 5: Test Student C left the roster. Slot 6: Test Student A left and their
+// former ID is now synthetic-member's, so the mapping is held. Slot 0 links synthetic-member, who is active.
+const heldMappings = { 5: { memberId: "test-student-c", rosterId: "roster-c", finger: "unspecified" }, 6: { memberId: "synthetic-member", rosterId: "roster-a", finger: "unspecified", held: "member_id_reassigned" } };
+const heldSlot5 = { slot: 5, memberId: "test-student-c", rosterId: "roster-c", reason: "not_on_roster" };
+
+test("Remove link erases a held slot, and the heartbeat lists held links only once the Worker said it accepts them", { timeout: 20000 }, async t => {
+  const f = await fixture(t, { modern: true, heartbeatFeatures: ["fingerprintLinkReview"], mappings: heldMappings, commandType: "remove_fingerprint_link", commandArguments: { slot: 6, memberId: "synthetic-member", rosterId: "roster-a" } });
+  const runtime = await f.start();
+  await runtime.reader({ occupy: [5, 6] });
+  await until(() => f.heartbeatReports.length > 0);
+  assert.equal("fingerprintLinkReview" in f.heartbeatReports[0].attention, false, "the first heartbeat waits for the Worker to name the field");
+  f.queueCommand();
+  for (let n = 0; n < 400 && !f.commandResults.length; n++) await wait(30);
+  assert.equal(f.commandResults.length, 1);
+  assert.equal(f.commandResults[0].success, true, f.commandResults[0].message);
+  assert.equal(f.commandResults[0].message, "Removed the link in slot 6 and erased its fingerprint from the reader. The member can re-enroll.");
+  assert.deepEqual((await runtime.reader()).occupied, [0, 5], "only the held slot is erased");
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(join(f.root, "slot-mappings.json"), "utf8"))).sort(), ["0", "5"]);
+  // The command sends a heartbeat at once, which no longer lists the removed link.
+  await until(() => f.heartbeatReports.some(report => report.attention.fingerprintLinkReview?.length === 1));
+  assert.deepEqual(f.heartbeatReports.at(-1).attention.fingerprintLinkReview, [heldSlot5]);
+  await runtime.stop();
+});
+
+test("Remove link refuses a slot linked to another member meanwhile, and an older Worker never receives held links", { timeout: 20000 }, async t => {
+  const f = await fixture(t, { modern: true, mappings: heldMappings, commandType: "remove_fingerprint_link", commandArguments: { slot: 6, memberId: "synthetic-member", rosterId: "roster-other" } });
+  const runtime = await f.start();
+  await runtime.reader({ occupy: [5, 6] });
+  f.queueCommand();
+  for (let n = 0; n < 400 && !f.commandResults.length; n++) await wait(30);
+  assert.equal(f.commandResults[0].success, false);
+  assert.equal(f.commandResults[0].message, "Slot 6 is now linked to another member, so nothing was erased.");
+  assert.deepEqual((await runtime.reader()).occupied, [0, 5, 6]);
+  assert.equal(JSON.parse(await readFile(join(f.root, "slot-mappings.json"), "utf8"))["6"].held, "member_id_reassigned");
+  await until(() => f.heartbeatReports.length > 0);
+  assert.ok(f.heartbeatReports.every(report => !("fingerprintLinkReview" in report.attention)), "a Worker that names no features never receives the field");
+  await runtime.stop();
+});
+
+test("Remove link follows the fresh roster first: a member active again since the last poll keeps their fingerprint", { timeout: 20000 }, async t => {
+  // Slot 7 is held under an old ID, but its roster member (synthetic-roster) is active now as synthetic-member.
+  const f = await fixture(t, { modern: true, mappings: { 7: { memberId: "old-synthetic-id", rosterId: "synthetic-roster", finger: "unspecified", held: "member_id_reassigned" } }, commandType: "remove_fingerprint_link", commandArguments: { slot: 7, memberId: "old-synthetic-id", rosterId: "synthetic-roster" } });
+  const runtime = await f.start();
+  await runtime.reader({ occupy: [7] });
+  f.queueCommand();
+  for (let n = 0; n < 400 && !f.commandResults.length; n++) await wait(30);
+  assert.equal(f.commandResults[0].success, false);
+  assert.match(f.commandResults[0].message, /^Slot 7 is (now linked to another member|no longer held for review), so nothing was erased\.$/);
+  assert.deepEqual((await runtime.reader()).occupied, [0, 7]);
+  const mapping = JSON.parse(await readFile(join(f.root, "slot-mappings.json"), "utf8"))["7"];
+  assert.equal(mapping.memberId, "synthetic-member"); assert.equal(mapping.held, undefined);
+  await runtime.stop();
+});
+
+test("Remove link reads the roster fresh and erases nothing when it cannot", { timeout: 20000 }, async t => {
+  const f = await fixture(t, { modern: true, heartbeatFeatures: ["fingerprintLinkReview"], mappings: heldMappings, commandType: "remove_fingerprint_link", commandArguments: { slot: 5, memberId: "test-student-c", rosterId: "roster-c" } });
+  const runtime = await f.start();
+  await runtime.reader({ occupy: [5, 6] });
+  await until(() => f.heartbeatReports.length > 0);
+  f.roster("offline"); f.queueCommand();
+  for (let n = 0; n < 400 && !f.commandResults.length; n++) await wait(30);
+  assert.equal(f.commandResults[0].success, false);
+  assert.equal(f.commandResults[0].message, "The kiosk could not read the current roster, so nothing was erased. Try again when it is online.");
+  assert.deepEqual((await runtime.reader()).occupied, [0, 5, 6]);
+  assert.ok(JSON.parse(await readFile(join(f.root, "slot-mappings.json"), "utf8"))["5"]);
+  await runtime.stop();
 });
 
 test("a maintenance-screen enrollment is reported to the Worker with only the member, time and pairing", { timeout: 20000 }, async t => {

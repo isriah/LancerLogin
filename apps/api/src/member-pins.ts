@@ -81,7 +81,7 @@ const pinColumns = "m.id AS rosterId, m.external_id AS memberId, m.first_name AS
 /** A roster member by roster id or member ID (the roster id wins), with their PIN row if any. */
 async function memberPin(db: D1Database, memberId: unknown, activeOnly: boolean): Promise<PinRow> {
   if (!identifier(memberId)) throw new HttpError(400, "Choose a roster member.", undefined, "invalid_member");
-  const row = await db.prepare(`SELECT ${pinColumns} FROM members m LEFT JOIN member_pins p ON p.installation_id = m.installation_id AND p.member_id = m.id WHERE m.installation_id = 'primary' AND (m.id = ? OR m.external_id = ?)${activeOnly ? " AND m.active = 1" : ""} ORDER BY m.id = ? DESC LIMIT 1`).bind(memberId, memberId, memberId).first<PinRow>();
+  const row = await db.prepare(`SELECT ${pinColumns} FROM members m LEFT JOIN member_pins p ON p.installation_id = m.installation_id AND p.member_id = m.id WHERE m.installation_id = 'primary' AND (m.id = ?1 OR m.external_id = ?1 OR m.id = (SELECT f.member_id FROM member_former_ids f WHERE f.installation_id = 'primary' AND f.external_id = ?1))${activeOnly ? " AND m.active = 1" : ""} ORDER BY m.id = ?1 DESC, m.external_id = ?1 DESC LIMIT 1`).bind(memberId).first<PinRow>();
   if (!row) throw new HttpError(404, activeOnly ? "This member is not an active roster member." : "Roster member not found.", undefined, "member_not_found");
   return row;
 }
@@ -145,7 +145,7 @@ const REPORT_ID_DAYS = 30;
  * PIN, or last made before the member's current PIN was set (against an older PIN) are left out.
  */
 const reportedTriesSql = (parameter: number) => `SELECT p.member_id AS memberId, SUM(r.tries) AS tries
-  FROM (SELECT (SELECT m.id FROM members m WHERE m.installation_id = 'primary' AND (m.id = json_extract(j.value, '$[0]') OR m.external_id = json_extract(j.value, '$[0]')) ORDER BY m.id = json_extract(j.value, '$[0]') DESC LIMIT 1) AS rosterId,
+  FROM (SELECT (SELECT m.id FROM members m WHERE m.installation_id = 'primary' AND (m.id = json_extract(j.value, '$[0]') OR m.external_id = json_extract(j.value, '$[0]') OR m.id = (SELECT f.member_id FROM member_former_ids f WHERE f.installation_id = 'primary' AND f.external_id = json_extract(j.value, '$[0]'))) ORDER BY m.id = json_extract(j.value, '$[0]') DESC, m.external_id = json_extract(j.value, '$[0]') DESC LIMIT 1) AS rosterId,
       json_extract(j.value, '$[1]') AS tries, json_extract(j.value, '$[2]') AS lastAt FROM json_each(?${parameter}) j) r
   CROSS JOIN member_pins p ON p.installation_id = 'primary' AND p.member_id = r.rosterId AND p.set_at <= r.lastAt
   GROUP BY p.member_id`;
@@ -259,7 +259,7 @@ export async function checkScanPin(db: D1Database, kiosk: PinKiosk, input: { mem
   // The claim. The member is found as memberPin finds them: active, by roster id or member ID, the roster id winning.
   const claimed = await db.prepare(`UPDATE member_pins SET throttle_until = ${throttleUntilSql(4)}, throttle_failures = MIN(throttle_failures + 1, ?3),
       failed_attempts = ${lockoutClaimSql.nextCount}, locked_until = ${lockoutClaimSql.lockUntil}, updated_at = ?1
-    WHERE installation_id = 'primary' AND member_id = (SELECT m.id FROM members m WHERE m.installation_id = 'primary' AND (m.id = ?2 OR m.external_id = ?2) AND m.active = 1 ORDER BY m.id = ?2 DESC LIMIT 1) AND ${takesOnlineTry(1)}
+    WHERE installation_id = 'primary' AND member_id = (SELECT m.id FROM members m WHERE m.installation_id = 'primary' AND (m.id = ?2 OR m.external_id = ?2 OR m.id = (SELECT f.member_id FROM member_former_ids f WHERE f.installation_id = 'primary' AND f.external_id = ?2)) AND m.active = 1 ORDER BY m.id = ?2 DESC, m.external_id = ?2 DESC LIMIT 1) AND ${takesOnlineTry(1)}
     RETURNING member_id AS rosterId, pin_hash AS pinHash, pin_salt AS pinSalt, pin_iterations AS pinIterations, throttle_until AS throttleUntil, failed_attempts AS failedAttempts, locked_until AS lockedUntil,
       ${lockoutClaimSql.enabled} AS lockoutEnabled, ${lockoutClaimSql.attempts} AS lockoutAttempts, ${lockoutClaimSql.minutes} AS lockoutMinutes`)
     .bind(now, input.memberId, MAX_FAILED_ATTEMPTS, ...waits).first<{ rosterId: string; pinHash: string; pinSalt: string; pinIterations: number; throttleUntil: string | null; failedAttempts: number; lockedUntil: string | null; lockoutEnabled: number; lockoutAttempts: number; lockoutMinutes: number }>();

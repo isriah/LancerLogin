@@ -242,3 +242,61 @@ test("Update repository files adds the launcher and deletes the earlier files, e
   assert.deepEqual((await proposeRepositoryFiles(open.call, fail, repo, "2.1.0", retire)).removed, retired);
   assert.ok(!open.calls.some((call) => call.init?.method));
 });
+
+test("the launcher's transition pull request is refused while lancerlogin.yml is in the repository but disabled, so merging it cannot leave no update workflow", async () => {
+  const release = releaseSet();
+  const installed = { ...release, [launcher]: "older launcher\n" };
+  const launcherState = (state: string): Record<string, Route> => ({ [`/repos/${repo}/actions/workflows/lancerlogin.yml`]: () => Response.json({ state, path: launcher }) });
+  for (const state of ["disabled_manually", "disabled_inactivity"]) {
+    const mock = github({ release, installed, routes: writeRoutes(launcherState(state)) });
+    await assert.rejects(proposeRepositoryFiles(mock.call, fail, repo, "2.1.0", retire), (error: WebUpdateError) => error.code === "repository_files_launcher_disabled" && error.status === 409 && /Enable it on the repository's Actions page first/.test(error.message) && !/please/i.test(error.message), state);
+    assert.ok(!mock.calls.some((call) => call.init?.method), "nothing is written");
+    // An open pull request is not handed back either: merging it would leave no update workflow just the same.
+    const open = github({ release, installed, routes: writeRoutes({ ...launcherState(state), [`/repos/${repo}/pulls`]: () => Response.json([{ number: 5 }]) }) });
+    await assert.rejects(proposeRepositoryFiles(open.call, fail, repo, "2.1.0", retire), { code: "repository_files_launcher_disabled" });
+  }
+  // Active, deleted (GitHub still lists a deleted workflow) or not in the repository yet: the pull request is opened.
+  for (const routes of [launcherState("active"), launcherState("deleted"), {}]) assert.equal((await proposeRepositoryFiles(github({ release, installed, routes: writeRoutes(routes) }).call, fail, repo, "2.1.0", retire)).created, true);
+  // GitHub not answering the workflow check is not read as "no launcher".
+  const down = github({ release, installed, routes: writeRoutes({ [`/repos/${repo}/actions/workflows/lancerlogin.yml`]: () => new Response(null, { status: 500 }) }) });
+  await assert.rejects(proposeRepositoryFiles(down.call, fail, repo, "2.1.0", retire), { code: "provider_unavailable" });
+  assert.ok(!down.calls.some((call) => call.init?.method));
+  // A pull request that keeps the earlier workflows does not depend on the launcher.
+  assert.equal((await proposeRepositoryFiles(github({ ...outdatedFiles(), routes: writeRoutes(launcherState("disabled_manually")) }).call, fail, repo, "2.0.1")).created, true);
+});
+
+test("a proposal guard learns whether upgrade-web.yml is left in the repository once the pull request is merged, before anything is written", async () => {
+  const seen: boolean[] = [];
+  const record = (proposal: { leavesEarlierWorkflow: boolean }) => { seen.push(proposal.leavesEarlierWorkflow); };
+  // Syncing a repository that has upgrade-web.yml keeps it; the launcher's transition removes it.
+  await proposeRepositoryFiles(github({ ...outdatedFiles(), routes: writeRoutes() }).call, fail, repo, "2.0.1", {}, record);
+  const release = releaseSet();
+  await proposeRepositoryFiles(github({ release, installed: { ...release, [launcher]: "older launcher\n" }, routes: writeRoutes() }).call, fail, repo, "2.1.0", retire, record);
+  // Syncing a repository without upgrade-web.yml adds it when the release has it, and otherwise leaves none.
+  const earlier = ".github/workflows/upgrade-web.yml";
+  const { [earlier]: _gone, ...without } = outdatedFiles().installed;
+  await proposeRepositoryFiles(github({ release: outdatedFiles().release, installed: without, routes: writeRoutes() }).call, fail, repo, "2.0.1", {}, record);
+  const { [earlier]: _released, ...releaseWithout } = outdatedFiles().release;
+  await proposeRepositoryFiles(github({ release: releaseWithout, installed: without, routes: writeRoutes() }).call, fail, repo, "2.0.1", {}, record);
+  // Asked once on main as read, and again on the exact commit the branch is built on.
+  assert.deepEqual(seen, [true, true, false, false, true, true, false, false]);
+  // A guard that refuses stops the proposal before any write.
+  const refused = github({ ...outdatedFiles(), routes: writeRoutes() });
+  await assert.rejects(proposeRepositoryFiles(refused.call, fail, repo, "2.0.1", {}, () => fail(409, "token_contents_with_earlier_workflow", "refused")), { code: "token_contents_with_earlier_workflow" });
+  assert.ok(!refused.calls.some((call) => call.init?.method));
+});
+
+test("the guard is asked again on the commit the branch is built on, so upgrade-web.yml pushed in between cannot slip through", async () => {
+  const earlier = ".github/workflows/upgrade-web.yml";
+  const { [earlier]: _released, ...release } = outdatedFiles().release;
+  const { [earlier]: _installed, ...installed } = outdatedFiles().installed;
+  // main had no upgrade-web.yml when it was listed; the commit the branch is built on has one.
+  const raced = github({ release, installed, pinned: { ...installed, [earlier]: "pushed in between\n" }, routes: writeRoutes() });
+  const guard = ({ leavesEarlierWorkflow }: { leavesEarlierWorkflow: boolean }) => { if (leavesEarlierWorkflow) fail(409, "token_contents_with_earlier_workflow", "refused"); };
+  await assert.rejects(proposeRepositoryFiles(raced.call, fail, repo, "2.0.1", {}, guard), { code: "token_contents_with_earlier_workflow" });
+  assert.ok(!raced.calls.some((call) => call.init?.method), "nothing is written");
+  // A syncing proposal is pinned like a retiring one: a fixed file that changed in between stops it.
+  const moved = github({ ...outdatedFiles(), pinned: { ...outdatedFiles().installed, "scripts/run-web-upgrade.mjs": "changed after the review\n" }, routes: writeRoutes() });
+  await assert.rejects(proposeRepositoryFiles(moved.call, fail, repo, "2.0.1"), { code: "provider_unavailable" });
+  assert.ok(!moved.calls.some((call) => call.init?.method));
+});

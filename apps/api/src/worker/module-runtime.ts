@@ -17,7 +17,7 @@ import { discordMessageBody, type DiscordMessageContent } from "../module-discor
 import { attendanceApiModule } from "../attendance-api-module.ts";
 import { externalModuleManifests } from "../../../../packages/shared/src/generated/external-manifests.ts";
 import { extractedModules } from "../extracted-modules.ts";
-import { DiscordResponseError, EmailProviderError, type Env, GoogleCalendarProviderError, type Principal, moduleScopedEnvironment, parseJson, principalFor, requireDatabase, requireProviderAuthority, requireRole, response } from "./core.ts";
+import { DiscordResponseError, EmailProviderError, type Env, GoogleCalendarProviderError, type Principal, moduleScopedEnvironment, parseJson, previewResponse, principalFor, requireDatabase, requireProviderAuthority, requireRole, response } from "./core.ts";
 import { deliveryPausedUntil, requireDeliveryRunning } from "./delivery.ts";
 import { discordCalendarIsReady, processDiscordCalendarOperations } from "./discord-calendar.ts";
 import { discordConfiguration, discordRequest } from "./discord-core.ts";
@@ -170,6 +170,7 @@ export function moduleRouteContext(moduleId: string, request: Request, env: Env,
     json: <T,>(maxBytes?: number) => parseJson<T>(request, maxBytes),
     body: async <T,>(maxBytes?: number) => request.method === "GET" ? undefined : parseJson<T>(request, maxBytes),
     respond: (body, status) => response(body, status),
+    respondReadOnly: (body, status) => previewResponse(body, status),
     requireDashboardOrigin(message) { if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, message); },
     dashboardOrigin: env.ALLOWED_ORIGIN || undefined,
   };

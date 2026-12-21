@@ -412,25 +412,86 @@ const byExternalId = <T extends { readonly externalId: string }>(items: readonly
   return map;
 };
 
+/** A row as the match reads it. `memberId` is the member the row was last decided to be (notion_people.member_id). */
+type HeldRow = { readonly pageId: string; readonly externalId: string; readonly memberId?: string | null; readonly accountCount?: number };
+/** A member the active roster does not list who may still own a row: `externalId` is their current member ID. */
+export type HeldMember = { readonly memberId: string; readonly externalId: string; readonly active: boolean };
 /**
- * Which member each row belongs to and whether it is a match. Matched: the row's member ID is an active member's, no
- * other row carries it, Active is ticked and Notion account holds exactly one person. Two rows with one ID are both
- * ambiguous.
+ * Members a row can belong to besides the active roster (N34), read by `heldSelect`. `inactive`: inactive members some
+ * row is bound to, by internal ID. `formerIds`: for rows bound to nobody, the member each row's text names as a former
+ * member ID (Core's member_former_ids), keyed by that ID in lower case.
  */
-export function matchRows(rows: readonly Pick<StoredRow, "pageId" | "externalId" | "active" | "accountCount">[], roster: readonly Member[]) {
-  const rowsById = byExternalId(rows);
-  const members = new Map(roster.filter((member) => member.externalId.trim()).map((member) => [member.externalId.trim(), member]));
+export type HeldMembers = { readonly inactive?: ReadonlyMap<string, HeldMember>; readonly formerIds?: ReadonlyMap<string, HeldMember> };
+/**
+ * The member each row belongs to (N34). A row that already has a member who is still active stays that member's
+ * whatever its member ID text says: the member's ID was changed in LancerLogin, and the row, its Notion account and its
+ * labels go with the member. A row whose member is inactive stays theirs too (`dormant`), so it is theirs again when they
+ * return, whatever their ID is by then, and never passes to whoever holds its old ID. Only a row with no member is matched
+ * by its text. So a row is never handed from one member to another because the first one's old ID was given to the
+ * second. A member ID typed over in Notion is different: storing the row as read clears its member (upsertRow), and the
+ * text then decides. A row with no member ID belongs to nobody.
+ *
+ * Repair of rows an older sync orphaned (it cleared the member when the ID changed): a row with no member whose text
+ * nobody active holds, and which is a former member ID of one member, is that member's again, when no other such row
+ * names them and they have no row of their own, or none with a Notion account while this one has one. A member's working
+ * row is never put at stake; when both rows are theirs, a person chooses, as with any member with two rows.
+ */
+function rowMembers<T extends HeldRow>(rows: readonly T[], roster: readonly Member[], held: HeldMembers = {}) {
+  const named = roster.filter((member) => member.externalId.trim());
+  const byId = new Map(named.map((member) => [member.id, member]));
+  const byText = new Map(named.map((member) => [member.externalId.trim(), member]));
+  const memberOf = new Map<string, Member>();
+  const rowsOf = new Map<string, T[]>();
+  const dormant = new Map<string, HeldMember>();
+  const orphans: [T, HeldMember][] = [];
+  const add = (row: T, member: Member) => { memberOf.set(row.pageId, member); rowsOf.set(member.id, [...rowsOf.get(member.id) ?? [], row]); };
+  for (const row of rows) {
+    const key = row.externalId.trim();
+    if (!key) continue;
+    const bound = row.memberId ? byId.get(row.memberId) : undefined;
+    if (bound) { add(row, bound); continue; }
+    const away = row.memberId ? held.inactive?.get(row.memberId) : undefined;
+    if (away) { dormant.set(row.pageId, away); continue; }
+    const member = byText.get(key);
+    if (member) { add(row, member); continue; }
+    const former = held.formerIds?.get(key.toLowerCase());
+    if (former) orphans.push([row, former]);
+  }
+  const claims = new Map<string, number>();
+  for (const [, former] of orphans) claims.set(former.memberId, (claims.get(former.memberId) ?? 0) + 1);
+  for (const [row, former] of orphans) {
+    if (claims.get(former.memberId) !== 1) continue;
+    if (!former.active) { if (![...dormant.values()].some((other) => other.memberId === former.memberId)) dormant.set(row.pageId, former); continue; }
+    const member = byId.get(former.memberId);
+    const others = member ? rowsOf.get(member.id) ?? [] : [];
+    if (member && (!others.length || row.accountCount === 1 && others.every((other) => other.accountCount === 0))) add(row, member);
+  }
+  return { memberOf, rowsOf, dormant };
+}
+
+/**
+ * Which member each row belongs to and whether it is a match. A row belongs to the active member it already had, else
+ * to the active member whose member ID it carries (rowMembers). Matched: that member has no other row, Active is ticked
+ * and Notion account holds exactly one person. Two rows of one member are both ambiguous, and so are two rows with one
+ * member ID that is nobody's. A row of an inactive member keeps that member (so it is theirs when they return) and is no
+ * match; the projection reports no member for it, as it joins active members only.
+ */
+export function matchRows(rows: readonly (Pick<StoredRow, "pageId" | "externalId" | "active" | "accountCount"> & { readonly memberId?: string | null })[], roster: readonly Member[], held: HeldMembers = {}) {
+  const { memberOf, rowsOf, dormant } = rowMembers(rows, roster, held);
+  const strays = byExternalId(rows.filter((row) => !memberOf.has(row.pageId) && !dormant.has(row.pageId)));
   return rows.map((row) => {
     const key = row.externalId.trim();
-    const member = key ? members.get(key) : undefined;
-    const state = !key ? "unmatched" : (rowsById.get(key)?.length ?? 0) > 1 ? "ambiguous" : member && row.active === 1 && row.accountCount === 1 ? "matched" : "unmatched";
-    return { pageId: row.pageId, memberId: member?.id ?? null, matchState: state };
+    const member = memberOf.get(row.pageId);
+    const away = dormant.get(row.pageId);
+    const shared = member ? rowsOf.get(member.id)!.length > 1 : !away && (strays.get(key)?.length ?? 0) > 1;
+    const state = !key ? "unmatched" : shared ? "ambiguous" : member && row.active === 1 && row.accountCount === 1 ? "matched" : "unmatched";
+    return { pageId: row.pageId, memberId: member?.id ?? away?.memberId ?? null, matchState: state };
   });
 }
 
 export type PeopleAction =
   | { readonly kind: "create"; readonly memberId: string; readonly externalId: string; readonly name: string; readonly labels?: readonly string[] }
-  | { readonly kind: "update"; readonly pageId: string; readonly name?: string; readonly active?: true; readonly labels?: readonly string[] }
+  | { readonly kind: "update"; readonly pageId: string; readonly memberId?: string; readonly name?: string; readonly active?: true; readonly labels?: readonly string[] }
   | { readonly kind: "untick"; readonly pageId: string; readonly labels?: readonly string[] };
 
 /** Active members whose member ID is too long to keep. They get no People row; the summary counts them. */
@@ -439,12 +500,17 @@ export const overlongMembers = (roster: readonly Member[]) => roster.filter((mem
 /**
  * Every write that would make People follow the active roster, in a stable order. Rows with no member ID are left
  * alone, members with an over-long ID are skipped, and with `untick: false` (a roster that may be cut short) no row is
- * unticked. With `labels: true` (the labels column is matched) a member's row is also written when its labels as last
+ * unticked. A member's row is theirs as rowMembers decides: a row whose member changed ID in LancerLogin is updated in
+ * place with the new ID (`memberId`), never replaced by a new row, and those updates come first, so an old ID given to
+ * another member is off the first member's row before the other member's row is created. With `labels: true` (the labels column is matched) a member's row is also written when its labels as last
  * read differ from the member's labels, and a new row carries them; otherwise labels are never written. A row that is
- * unticked has its labels cleared in the same write.
+ * unticked has its labels cleared in the same write. A row of an inactive member (`held`) is unticked whatever its text,
+ * and when it is that member's only row it is also rewritten to their current ID, so it never shows an old ID that
+ * someone else may hold now and is theirs, unchanged, when they return.
  */
-export function planPeopleWrites(rows: readonly (Pick<StoredRow, "pageId" | "externalId" | "name" | "active"> & { readonly labels?: string | null })[], roster: readonly Member[], options: { readonly untick?: boolean; readonly labels?: boolean } = {}): PeopleAction[] {
-  const rowsById = byExternalId(rows);
+export function planPeopleWrites(rows: readonly (Pick<StoredRow, "pageId" | "externalId" | "name" | "active"> & { readonly memberId?: string | null; readonly accountCount?: number; readonly labels?: string | null })[], roster: readonly Member[], options: { readonly untick?: boolean; readonly labels?: boolean; readonly held?: HeldMembers } = {}): PeopleAction[] {
+  const { memberOf, rowsOf, dormant } = rowMembers(rows, roster, options.held);
+  const renumbered: PeopleAction[] = [];
   const actions: PeopleAction[] = [];
   const seen = new Set<string>();
   for (const member of roster) {
@@ -452,22 +518,32 @@ export function planPeopleWrites(rows: readonly (Pick<StoredRow, "pageId" | "ext
     if (!key || seen.has(key)) continue;
     seen.add(key);
     if (key.length > maximumMemberIdLength) { seen.add(key.slice(0, maximumMemberIdLength)); continue; }
-    const found = rowsById.get(key) ?? [];
+    const found = rowsOf.get(member.id) ?? [];
     const name = fullName(member);
     const labels = options.labels ? notionLabels(member.labels ?? []) : undefined;
     if (!found.length) { actions.push({ kind: "create", memberId: member.id, externalId: key, name, ...(labels ? { labels } : {}) }); continue; }
-    // Two rows with one member ID need a person to choose; the sync changes neither.
+    // Two rows of one member need a person to choose; the sync changes neither.
     if (found.length > 1) continue;
     const row = found[0]!;
+    // The member's ID changed in LancerLogin since the row was written (capitals count): the row shows the new one.
+    const renumber = row.externalId.trim() !== key;
     const rename = row.name !== name;
     const relabel = labels !== undefined && row.labels !== JSON.stringify(labels);
-    if (rename || row.active !== 1 || relabel) actions.push({ kind: "update", pageId: row.pageId, ...(rename ? { name } : {}), ...(row.active !== 1 ? { active: true as const } : {}), ...(relabel ? { labels } : {}) });
+    if (renumber || rename || row.active !== 1 || relabel) (renumber ? renumbered : actions).push({ kind: "update", pageId: row.pageId, ...(renumber ? { memberId: key } : {}), ...(rename ? { name } : {}), ...(row.active !== 1 ? { active: true as const } : {}), ...(relabel ? { labels } : {}) });
+  }
+  const awayRows = new Map<string, number>();
+  for (const away of dormant.values()) awayRows.set(away.memberId, (awayRows.get(away.memberId) ?? 0) + 1);
+  for (const row of rows) {
+    const away = dormant.get(row.pageId); const key = away?.externalId.trim();
+    if (away && key && key.length <= maximumMemberIdLength && awayRows.get(away.memberId) === 1 && row.externalId.trim() !== key) renumbered.push({ kind: "update", pageId: row.pageId, memberId: key });
   }
   if (options.untick !== false) for (const row of rows) {
     const key = row.externalId.trim();
-    if (key && row.active === 1 && !seen.has(key)) actions.push({ kind: "untick", pageId: row.pageId, ...(options.labels ? { labels: [] } : {}) });
+    // A row that is an active member's is never unticked, also when its text is still the member's old ID; an inactive
+    // member's row always is, also when an active member holds its text now.
+    if (key && row.active === 1 && !memberOf.has(row.pageId) && (dormant.has(row.pageId) || !seen.has(key))) actions.push({ kind: "untick", pageId: row.pageId, ...(options.labels ? { labels: [] } : {}) });
   }
-  return actions;
+  return [...renumbered, ...actions];
 }
 
 /** Add one task page's people to the names found so far. A name seen with two different accounts is marked "*". */
@@ -582,6 +658,24 @@ const rowsSelect = (db: D1Database, generation?: number) => db.prepare(`SELECT p
 const rosterSelect = (db: D1Database) => db.prepare("SELECT id,external_id AS externalId,first_name AS firstName,last_name AS lastName FROM members WHERE installation_id=? AND active=1 ORDER BY last_name,first_name,id LIMIT ?").bind(installationId, rosterLimit);
 const resultRows = <T>(result: D1Result | undefined): T[] => (result?.results ?? []) as T[];
 /**
+ * Members a row can still belong to although the active roster does not list them (N34), for `HeldMembers`: inactive
+ * members some row is bound to, and the members whose former member ID is the text of a row bound to nobody (rows an
+ * older sync orphaned). One query, bounded by the copy of People; no Notion request.
+ */
+const heldSelect = (db: D1Database) => db.prepare(`SELECT 'inactive' AS kind,m.id AS memberId,m.external_id AS externalId,m.active,NULL AS formerId FROM members m
+  WHERE m.installation_id=? AND m.active=0 AND m.id IN (SELECT p.member_id FROM notion_people p WHERE p.installation_id=? AND p.member_id IS NOT NULL)
+  UNION ALL SELECT 'former',m.id,m.external_id,m.active,f.external_id FROM member_former_ids f JOIN members m ON m.installation_id=f.installation_id AND m.id=f.member_id
+  WHERE f.installation_id=? AND f.external_id IN (SELECT trim(p.external_id) FROM notion_people p WHERE p.installation_id=? AND trim(p.external_id)<>''
+    AND (p.member_id IS NULL OR NOT EXISTS(SELECT 1 FROM members x WHERE x.installation_id=p.installation_id AND x.id=p.member_id))) LIMIT ?`).bind(installationId, installationId, installationId, installationId, rosterLimit * 4);
+const heldMembers = (result: D1Result | undefined): HeldMembers => {
+  const inactive = new Map<string, HeldMember>(); const formerIds = new Map<string, HeldMember>();
+  for (const row of resultRows<{ kind: string; memberId: string; externalId: string | null; active: number; formerId: string | null }>(result)) {
+    const member = { memberId: row.memberId, externalId: String(row.externalId ?? ""), active: Number(row.active) === 1 };
+    if (row.kind === "inactive") inactive.set(row.memberId, member); else if (row.formerId) formerIds.set(row.formerId.trim().toLowerCase(), member);
+  }
+  return { inactive, formerIds };
+};
+/**
  * The labels active members hold on the installation-local date `localDate`, archived labels left out: Core's label fold
  * (core-roster-projection.ts) done in SQL, where the latest change of each member and label decides. Only labels held
  * come back, so the Worker does no fold of its own.
@@ -621,12 +715,14 @@ const leaseHeld = "EXISTS(SELECT 1 FROM notion_people_sync s WHERE s.installatio
 /** True in SQL when the row just read differs from the stored one in a field its match rests on. */
 const matchFieldsChanged = "notion_people.external_id IS NOT excluded.external_id OR notion_people.active IS NOT excluded.active OR notion_people.account_count IS NOT excluded.account_count OR notion_people.notion_user_id IS NOT excluded.notion_user_id";
 /**
- * Store one row as just read. A row whose member ID, Active or Notion account changed stops being a match and loses its
- * member in the same statement, until the end of the read decides again: nobody reading the copy meanwhile sees a match
- * put together from two reads.
+ * Store one row as just read. A row whose member ID, Active or Notion account changed stops being a match in the same
+ * statement, until the end of the read decides again: nobody reading the copy meanwhile sees a match put together from
+ * two reads. Only a member ID typed over in Notion also clears the row's member, so the text decides whose it is; a row
+ * whose Active or Notion account was edited stays its member's (N34), also when that member's ID changed in LancerLogin
+ * since the row was last written.
  */
 const upsertRow = (db: D1Database, row: PeopleRow, generation: number, now: number, token: string) => db.prepare(`INSERT INTO notion_people(installation_id,page_id,external_id,name,active,account_count,notion_user_id,suggested_user_id,match_state,scan_generation,seen_ms,labels_json)
-  SELECT ?,?,?,?,?,?,?,?,'unmatched',?,?,? WHERE ${leaseHeld} ON CONFLICT(installation_id,page_id) DO UPDATE SET member_id=CASE WHEN ${matchFieldsChanged} THEN NULL ELSE notion_people.member_id END,
+  SELECT ?,?,?,?,?,?,?,?,'unmatched',?,?,? WHERE ${leaseHeld} ON CONFLICT(installation_id,page_id) DO UPDATE SET member_id=CASE WHEN notion_people.external_id IS NOT excluded.external_id THEN NULL ELSE notion_people.member_id END,
   match_state=CASE WHEN ${matchFieldsChanged} THEN 'unmatched' ELSE notion_people.match_state END,external_id=excluded.external_id,name=excluded.name,active=excluded.active,
   account_count=excluded.account_count,notion_user_id=excluded.notion_user_id,suggested_user_id=excluded.suggested_user_id,scan_generation=excluded.scan_generation,seen_ms=excluded.seen_ms,labels_json=excluded.labels_json`)
   .bind(installationId, row.pageId, row.externalId.slice(0, maximumMemberIdLength), row.name.slice(0, 400), row.active ? 1 : 0, row.accounts.length, row.accounts.length === 1 ? row.accounts[0] : null,
@@ -809,16 +905,17 @@ async function step(context: StepContext, current: Sync): Promise<boolean> {
     if (page.next) { await db.batch([...upserts, set({ cursor: page.next, pages: sync.pages + 1 })]); return true; }
     // Every row is read: drop what an earlier run left, then decide which member each row belongs to and whether it is a match.
     const labels = dryRun ? await labelsStatement() : undefined;
-    const read = await db.batch([...upserts, db.prepare("DELETE FROM notion_people WHERE installation_id=? AND scan_generation<?").bind(installationId, sync.generation), rowsSelect(db, sync.generation), rosterSelect(db), ...labels ? [labels] : []]);
-    const at = labels ? -3 : -2;
-    const stored = resultRows<StoredRow>(read.at(at)); const roster = labels ? withLabels(resultRows<Member>(read.at(-2)), read.at(-1)) : resultRows<Member>(read.at(-1));
+    const read = await db.batch([...upserts, db.prepare("DELETE FROM notion_people WHERE installation_id=? AND scan_generation<?").bind(installationId, sync.generation), rowsSelect(db, sync.generation), rosterSelect(db), heldSelect(db), ...labels ? [labels] : []]);
+    const at = upserts.length + 1;
+    const stored = resultRows<StoredRow>(read[at]); const roster = labels ? withLabels(resultRows<Member>(read[at + 1]), read[at + 3]) : resultRows<Member>(read[at + 1]);
+    const held = heldMembers(read[at + 2]);
     const before = new Map(stored.map((row) => [row.pageId, row]));
     // Only rows whose member or state changed are written, so a daily run of an unchanged database writes none.
-    const matches = matchRows(stored, roster).filter((match) => { const row = before.get(match.pageId); return !row || row.memberId !== match.memberId || row.matchState !== match.matchState; });
+    const matches = matchRows(stored, roster, held).filter((match) => { const row = before.get(match.pageId); return !row || row.memberId !== match.memberId || row.matchState !== match.matchState; });
     const skipped = overlongMembers(roster).length;
     const truncated = roster.length >= rosterLimit;
     const codes = [...skipped ? ["member_id_too_long"] : [], ...truncated ? ["roster_truncated"] : []];
-    summary = { ...summary, skipped, codes, ...(dryRun ? { planned: countKinds(planPeopleWrites(stored, roster, { untick: !truncated, labels: labelled })) } : {}) };
+    summary = { ...summary, skipped, codes, ...(dryRun ? { planned: countKinds(planPeopleWrites(stored, roster, { untick: !truncated, labels: labelled, held })) } : {}) };
     await db.batch([
       ...matches.map((match) => db.prepare("UPDATE notion_people SET member_id=?,match_state=? WHERE installation_id=? AND page_id=? AND scan_generation=?").bind(match.memberId, match.matchState, installationId, match.pageId, sync.generation)),
       set({ phase: "write", cursor: null, pages: 0, summary }),
@@ -830,11 +927,12 @@ async function step(context: StepContext, current: Sync): Promise<boolean> {
     if (dryRun) return afterWrites(context, summary);
     // One batch, so the labels cost no request of their own.
     const labels = await labelsStatement();
-    const read = await db.batch([rowsSelect(db, sync.generation), rosterSelect(db), ...labels ? [labels] : []]);
-    const stored = resultRows<StoredRow>(read[0]); const roster = labels ? withLabels(resultRows<Member>(read[1]), read[2]) : resultRows<Member>(read[1]);
+    const read = await db.batch([rowsSelect(db, sync.generation), rosterSelect(db), heldSelect(db), ...labels ? [labels] : []]);
+    const stored = resultRows<StoredRow>(read[0]); const roster = labels ? withLabels(resultRows<Member>(read[1]), read[3]) : resultRows<Member>(read[1]);
+    const held = heldMembers(read[2]);
     // A full page of members may be cut short: unticking then could mark real members inactive.
     const keyOf = (item: PeopleAction) => item.kind === "create" ? `create:${item.memberId}` : `${item.kind}:${item.pageId}`;
-    const action = summary.writes < maximumWritesPerRun ? planPeopleWrites(stored, roster, { untick: roster.length < rosterLimit, labels: labelled }).find((item) => !skippedKeys.includes(keyOf(item))) : undefined;
+    const action = summary.writes < maximumWritesPerRun ? planPeopleWrites(stored, roster, { untick: roster.length < rosterLimit, labels: labelled, held }).find((item) => !skippedKeys.includes(keyOf(item))) : undefined;
     if (!action) return afterWrites(context, summary);
     if (!await markWrite(context, action.kind)) return false;
     summary = { ...summary, writes: summary.writes + 1 };
@@ -848,12 +946,14 @@ async function step(context: StepContext, current: Sync): Promise<boolean> {
         set({ summary, pendingWrite: null }),
       ]);
     } else if (action.kind === "update") {
-      try { await client.updatePeopleRow(schema, action.pageId, { ...(action.name !== undefined ? { name: action.name } : {}), ...(action.active ? { active: true } : {}), ...(action.labels ? { labels: action.labels } : {}) }); } catch (error) { return skipRejected(error, keyOf(action)); }
+      try { await client.updatePeopleRow(schema, action.pageId, { ...(action.memberId !== undefined ? { memberId: action.memberId } : {}), ...(action.name !== undefined ? { name: action.name } : {}), ...(action.active ? { active: true } : {}), ...(action.labels ? { labels: action.labels } : {}) }); } catch (error) { return skipRejected(error, keyOf(action)); }
       summary.updated++;
       await db.batch([
-        db.prepare(`UPDATE notion_people SET name=COALESCE(?,name),active=CASE WHEN ? THEN 1 ELSE active END,labels_json=COALESCE(?,labels_json),
-          match_state=CASE WHEN match_state<>'ambiguous' AND account_count=1 AND member_id IS NOT NULL AND (? OR active=1) THEN 'matched' ELSE match_state END WHERE installation_id=? AND page_id=?`)
-          .bind(action.name?.slice(0, 400) ?? null, action.active ? 1 : 0, storedLabels(action.labels), action.active ? 1 : 0, installationId, action.pageId),
+        // The copy takes the new member ID with the write, so the next read finds the row unchanged and keeps its member.
+        db.prepare(`UPDATE notion_people SET external_id=COALESCE(?,external_id),name=COALESCE(?,name),active=CASE WHEN ? THEN 1 ELSE active END,labels_json=COALESCE(?,labels_json),
+          match_state=CASE WHEN match_state<>'ambiguous' AND account_count=1 AND (? OR active=1)
+            AND EXISTS(SELECT 1 FROM members m WHERE m.installation_id=notion_people.installation_id AND m.id=notion_people.member_id AND m.active=1) THEN 'matched' ELSE match_state END WHERE installation_id=? AND page_id=?`)
+          .bind(action.memberId ?? null, action.name?.slice(0, 400) ?? null, action.active ? 1 : 0, storedLabels(action.labels), action.active ? 1 : 0, installationId, action.pageId),
         set({ summary, pendingWrite: null }),
       ]);
     } else {

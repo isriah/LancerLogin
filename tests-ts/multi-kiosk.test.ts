@@ -100,7 +100,7 @@ class Database {
   sqlite = new DatabaseSync(":memory:");
   pairingRace?: { reads: number; ready: Promise<void>; release(): void };
   constructor(legacySchema = false) {
-    for (const name of readdirSync("apps/api/migrations").filter(name => name.endsWith(".sql") && (!legacySchema || (Number.parseInt(name, 10) <= 53 || name.startsWith("0073_") || name.startsWith("0081_") || name.startsWith("0090_") || name.startsWith("0091_") || name.startsWith("0100_")))).sort()) {
+    for (const name of readdirSync("apps/api/migrations").filter(name => name.endsWith(".sql") && (!legacySchema || (Number.parseInt(name, 10) <= 53 || name.startsWith("0073_") || name.startsWith("0081_") || name.startsWith("0090_") || name.startsWith("0091_") || name.startsWith("0100_") || name.startsWith("0119_")))).sort()) {
       this.sqlite.exec(readFileSync(join("apps/api/migrations", name), "utf8"));
     }
     this.sqlite.exec(`
@@ -191,8 +191,6 @@ async function fixture(context: TestContext, legacySchema = false) {
 test("retired peer endpoints fail closed while old clients receive disabled metadata", async context => {
   const { database, call, pair } = await fixture(context);
   const device = await pair("Synthetic entrance");
-  database.sqlite.prepare("INSERT INTO kiosk_fingerprint_sync(installation_id,sync_id,enabled) VALUES('primary',?,1)").run("a".repeat(64));
-  const snapshot = database.sqlite.prepare("SELECT * FROM kiosk_fingerprint_sync").all();
   assert.equal((await call("/admin/kiosks/fingerprint-sync")).status, 410);
   assert.equal((await call("/admin/kiosks/fingerprint-sync", { enabled: true }, undefined, "PATCH")).status, 410);
   assert.deepEqual(await (await call("/kiosk/fingerprint-sync", undefined, device.kioskToken)).json(), { enabled: false, syncId: null });
@@ -201,7 +199,6 @@ test("retired peer endpoints fail closed while old clients receive disabled meta
   }
   const poll = await (await call("/kiosk/poll?v=1&fingerprints=1", undefined, device.kioskToken)).json() as { fingerprints: { peer: unknown } };
   assert.deepEqual(poll.fingerprints.peer, { status: "ok", enabled: false, syncId: null, deliveries: [] });
-  assert.deepEqual(database.sqlite.prepare("SELECT * FROM kiosk_fingerprint_sync").all(), snapshot);
   assert.equal((await call("/kiosk/fingerprint-sync", undefined, "invalid-token")).status, 401);
 });
 
@@ -420,6 +417,153 @@ test("the reader cleanup command is queued only for kiosks that report reader co
   const polled = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: { type: string } };
   assert.equal(polled.command.type, "erase_unlinked_fingerprints");
   assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS n FROM kiosk_commands WHERE command_type='erase_unlinked_fingerprints'").get()?.n, 1);
+});
+
+// Fingerprint links held for review (N30). Test Student A (test-a) left and their former ID 1042 is now Test Student B's;
+// Test Student C (test-c) left the roster.
+const heldA = { slot: 14, memberId: "1042", rosterId: "test-a", reason: "id_reassigned" };
+const heldC = { slot: 31, memberId: "1077", rosterId: "test-c", reason: "not_on_roster" };
+const linkAttention = { scansNeedReview: 0, clockConfirmed: true, clockPendingScans: 0, reviewSyncFailing: false };
+function addLinkReviewMembers(database: { sqlite: DatabaseSync }) {
+  database.sqlite.exec(`INSERT INTO members(id,installation_id,external_id,first_name,last_name,active,created_at) VALUES
+    ('test-a','primary','1042-left','Test Student','A',0,'2026-01-01'),('test-b','primary','1042','Test Student','B',1,'2026-01-01'),('test-c','primary','1077','Test Student','C',0,'2026-01-01');`);
+}
+
+test("heartbeat fingerprint links are validated per entry, named by the Worker and kept until the kiosk reports again", async context => {
+  const { database, call, pair } = await fixture(context);
+  addLinkReviewMembers(database);
+  database.sqlite.exec("INSERT INTO member_former_ids(installation_id,external_id,member_id,changed_at) VALUES ('primary','0042-OLD','member','2026-01-01')");
+  const device = await pair("Test Kiosk A");
+  const heartbeat = (links?: unknown) => call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0", attention: { ...linkAttention, ...(links === undefined ? {} : { fingerprintLinkReview: links }) } }, device.kioskToken);
+  const listed = async () => (await (await call("/admin/kiosks")).json() as { kiosks: Array<{ fingerprintLinkReview: unknown }> }).kiosks[0]!.fingerprintLinkReview;
+  const reply = await heartbeat(); assert.equal(reply.status, 200);
+  assert.deepEqual((await reply.json() as { features?: string[] }).features, ["fingerprintLinkReview", "scanRosterId"], "the Worker says it accepts the field, and keeps refused scans' roster IDs");
+  assert.equal(await listed(), null, "a kiosk that reports nothing holds nothing");
+  const legacy = { slot: 40, memberId: "0007", rosterId: null, reason: "not_on_roster" };
+  assert.equal((await heartbeat([heldA, heldC, legacy])).status, 200);
+  assert.deepEqual(await listed(), [
+    { ...heldA, memberName: "Test Student A", ownerName: "Test Student B" },
+    { ...heldC, memberName: "Test Student C" },
+    legacy,
+  ]);
+  // A link without a roster identity whose member ID a scan still resolves (in another case, or a former ID) is working.
+  await heartbeat([legacy, { ...legacy, slot: 41, memberId: "syn-001" }, { ...legacy, slot: 42, memberId: "0042-old" }, { ...legacy, slot: 43, memberId: "member" }]);
+  assert.deepEqual(await listed(), [legacy], "only the legacy link nobody active answers to is listed");
+  // A bad entry is dropped and the rest kept: an optional field never refuses the heartbeat.
+  const bad = [[heldA], [{ ...heldA, reason: "synthetic" }], [{ ...heldA, rosterId: null, slot: 1 }], [{ ...heldA, slot: 1024 }], [{ ...heldA, slot: -1 }], [{ ...heldA, slot: 2, memberId: "" }],
+    [{ ...heldA, slot: 3, memberId: " 1042" }], [{ ...heldA, slot: 4, memberId: "x".repeat(101) }], [{ ...heldA, slot: 5, rosterId: "bad id" }], [{ ...heldA, slot: 6, memberName: "Test Student A" }], ["synthetic"], [null]].flat();
+  const reply2 = await heartbeat([heldC, ...bad]); assert.equal(reply2.status, 200, await reply2.clone().text());
+  assert.deepEqual((await listed() as Array<{ slot: number }>).map(item => item.slot), [31, 14], "a repeated slot keeps its first entry; invalid entries are dropped");
+  const many = Array.from({ length: 120 }, (_, slot) => ({ slot, memberId: `left-${slot}`, rosterId: `left-${slot}`, reason: "not_on_roster" }));
+  assert.equal((await heartbeat(many)).status, 200);
+  assert.equal((await listed() as unknown[]).length, 50, "at most 50 are kept");
+  assert.equal((await heartbeat(Array.from({ length: 201 }, () => heldA))).status, 400, "a list longer than any kiosk sends is refused");
+  await heartbeat([heldA]);
+  for (const absent of [undefined, "synthetic", { slot: 1 }]) {
+    assert.equal((await heartbeat(absent)).status, 200);
+    assert.equal((await listed() as unknown[]).length, 1, "no list (the first heartbeat after a restart, or an older kiosk) leaves the last one");
+  }
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0" }, device.kioskToken)).status, 200);
+  assert.equal((await listed() as unknown[]).length, 1, "the same release without the field keeps the list");
+  // A kiosk moved to another release (one before 2.1.0 never sends the field or knows Remove link) clears it, so the
+  // Worker never queues a command that kiosk's poll would refuse.
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.0.0" }, device.kioskToken)).status, 200);
+  assert.equal(await listed(), null);
+  assert.equal((await call(`/admin/kiosks/${device.kioskId}/commands`, { command: "remove_fingerprint_link", link: { slot: 14, memberId: "1042", rosterId: "test-a" } })).status, 409);
+  await heartbeat([heldA]);
+  assert.equal((await heartbeat([])).status, 200); assert.equal(await listed(), null, "an empty list clears the card");
+  database.sqlite.prepare("UPDATE kiosks SET fingerprint_link_review = '[{damaged'").run();
+  assert.equal(await listed(), null, "a damaged stored value shows nothing");
+});
+
+test("retiring a kiosk and deleting the roster clear its held fingerprint links", async context => {
+  const { database, call, pair } = await fixture(context);
+  addLinkReviewMembers(database);
+  const stored = (id: string) => database.sqlite.prepare("SELECT fingerprint_link_review AS links FROM kiosks WHERE id=?").get(id)?.links;
+  const first = await pair("Test Kiosk A"), second = await pair("Test Kiosk B");
+  for (const device of [first, second]) await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0", attention: { ...linkAttention, fingerprintLinkReview: [heldA] } }, device.kioskToken);
+  assert.equal((await call(`/admin/kiosks/${first.kioskId}`, { confirmation: "RETIRE KIOSK" }, undefined, "DELETE")).status, 200);
+  assert.equal(stored(first.kioskId), null);
+  assert.ok(stored(second.kioskId));
+  database.sqlite.exec("DELETE FROM attendance_events; DELETE FROM attendance_corrections;");
+  const deleted = await call("/admin/data", { scope: "roster", confirmation: "DELETE ROSTER" }, undefined, "DELETE"); assert.equal(deleted.status, 200, await deleted.clone().text());
+  assert.equal(stored(second.kioskId), null, "the IDs it named are gone with the roster");
+});
+
+test("Remove link queues one held link for an Admin, reaches the kiosk with its arguments and shows as pending until it is gone", async context => {
+  const { database, call, pair } = await fixture(context);
+  addLinkReviewMembers(database);
+  database.sqlite.exec("INSERT INTO users(id,installation_id,local_username,role,created_at) VALUES ('operator','primary','operator','operator','2026-01-01');");
+  const device = await pair("Test Kiosk A");
+  const heartbeat = (links: unknown[]) => call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0", attention: { ...linkAttention, fingerprintLinkReview: links } }, device.kioskToken);
+  const remove = (link: unknown, extra: Record<string, unknown> = {}) => call(`/admin/kiosks/${device.kioskId}/commands`, { command: "remove_fingerprint_link", link, ...extra });
+  const links = async () => (await (await call("/admin/kiosks")).json() as { kiosks: Array<{ fingerprintLinkReview: Array<{ slot: number; removal?: { state: string; message?: string | null } }> | null }> }).kiosks[0]!.fingerprintLinkReview;
+  const target = { slot: 14, memberId: "1042", rosterId: "test-a" };
+  assert.equal((await remove(target)).status, 409, "a link the kiosk never reported");
+  await heartbeat([heldA, heldC]);
+  for (const invalid of [undefined, { slot: 14 }, { ...target, slot: "14" }, { ...target, reason: "id_reassigned" }]) assert.equal((await remove(invalid)).status, 400, JSON.stringify(invalid));
+  assert.equal((await call(`/admin/kiosks/${device.kioskId}/commands`, { command: "reboot", link: target })).status, 400, "no other command takes a link");
+  const refusedOther = await remove({ ...target, rosterId: "test-b" }); assert.equal(refusedOther.status, 409, "the link must match what the kiosk reported, roster identity included");
+  // A legacy link (no roster identity) whose member ID a scan still resolves is never erased, even if a kiosk lists it.
+  database.sqlite.prepare("UPDATE kiosks SET fingerprint_link_review = ? WHERE id = ?").run(JSON.stringify([heldA, heldC, { slot: 41, memberId: "syn-001", rosterId: null, reason: "not_on_roster" }]), device.kioskId);
+  assert.equal((await remove({ slot: 41, memberId: "syn-001", rosterId: null })).status, 409);
+  const operatorCookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "operator", role: "operator" })}`;
+  const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: secret, DB: database } as unknown as Env;
+  const byOperator = await worker.fetch(new Request(`https://api.example.test/admin/kiosks/${device.kioskId}/commands`, { method: "POST", headers: { cookie: operatorCookie, origin: env.ALLOWED_ORIGIN, "content-type": "application/json" }, body: JSON.stringify({ command: "remove_fingerprint_link", link: target }) }), env);
+  assert.equal(byOperator.status, 403, "only an Admin may erase a fingerprint, as with Erase unlinked fingerprints");
+  const queued = await remove(target); assert.equal(queued.status, 202, await queued.clone().text());
+  assert.equal((await remove(target)).status, 409, "one waiting removal per link");
+  assert.deepEqual((await links())?.map(item => [item.slot, item.removal?.state]), [[14, "pending"], [31, undefined]]);
+  const audit = database.sqlite.prepare("SELECT metadata_json AS metadata FROM audit_log WHERE action='kiosk.command_queued'").all() as Array<{ metadata: string }>;
+  assert.equal(audit.length, 1); assert.deepEqual(JSON.parse(audit[0]!.metadata).link, target);
+  const polled = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: { id: string; type: string; arguments: unknown } };
+  assert.equal(polled.command.type, "remove_fingerprint_link"); assert.deepEqual(polled.command.arguments, target);
+  const legacy = await (await call("/kiosk/commands", undefined, device.kioskToken)).json() as { command: { arguments: unknown } };
+  assert.deepEqual(legacy.command.arguments, target, "kiosks that poll the older endpoint get the arguments too");
+  assert.equal((await call(`/kiosk/commands/${polled.command.id}/result`, { success: true, message: "Removed the link in slot 14." }, device.kioskToken)).status, 200);
+  assert.equal((await links())?.[0]?.removal?.state, "pending", "until the kiosk's next heartbeat no longer lists it");
+  context.mock.timers.tick(1000);
+  await heartbeat([heldC]);
+  assert.deepEqual((await links())?.map(item => [item.slot, item.removal]), [[31, undefined]]);
+  // A refusal shows on its row, and the Admin can try again.
+  const second = await remove({ slot: 31, memberId: "1077", rosterId: "test-c" }); assert.equal(second.status, 202);
+  const { command } = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: { id: string } };
+  await call(`/kiosk/commands/${command.id}/result`, { success: false, message: "Slot 31 is now linked to another member, so nothing was erased." }, device.kioskToken);
+  assert.deepEqual((await links())?.[0]?.removal, { state: "failed", message: "Slot 31 is now linked to another member, so nothing was erased." });
+  const other = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: unknown };
+  assert.equal(other.command, null);
+  await call(`/admin/kiosks/${device.kioskId}/commands`, { command: "reload_display" });
+  const reload = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: Record<string, unknown> };
+  assert.equal("arguments" in reload.command, false, "commands without arguments carry no field");
+});
+
+test("migration 0121 keeps kiosk command history and both indexes while allowing Remove link with its arguments only", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  const files = readdirSync("apps/api/migrations").filter(name => name.endsWith(".sql")).sort();
+  for (const name of files.filter(name => name < "0121")) sqlite.exec(readFileSync(join("apps/api/migrations", name), "utf8"));
+  sqlite.exec(`INSERT INTO installations(id,created_at,auth_mode) VALUES ('primary','2026-01-01','local');
+    INSERT INTO users(id,installation_id,local_username,role,created_at) VALUES ('admin','primary','admin','admin','2026-01-01');
+    INSERT INTO pairing_codes(id,installation_id,code_hash,expires_at,created_by,created_at,purpose) VALUES ('code','primary','code-hash','2026-01-02','admin','2026-01-01','hardware');
+    INSERT INTO kiosks(id,installation_id,pairing_code_id,name,token_hash,active,created_at,reader_templates,linked_templates) VALUES ('kiosk','primary','code','Test Kiosk A','hash',1,'2026-01-01',12,10);
+    INSERT INTO kiosk_commands(id,installation_id,kiosk_id,command_type,created_by,created_at,completed_at,success,result_message,requested_release_version,update_channel,requested_release_sha)
+      VALUES ('history','primary','kiosk','install_latest','admin','2026-10-01','2026-10-01',1,'Verified kiosk update started','v2.0.0-beta.13','beta','synthetic-sha'),
+      ('erase','primary','kiosk','erase_unlinked_fingerprints','admin','2026-10-02',NULL,NULL,NULL,NULL,'stable',NULL);`);
+  const remove = (id: string, args: string | null) => sqlite.prepare("INSERT INTO kiosk_commands(id,installation_id,kiosk_id,command_type,created_by,created_at,command_arguments) VALUES (?,'primary','kiosk','remove_fingerprint_link','admin','2026-12-20',?)").run(id, args);
+  assert.throws(() => sqlite.exec("INSERT INTO kiosk_commands(id,installation_id,kiosk_id,command_type,created_by,created_at) VALUES ('early','primary','kiosk','remove_fingerprint_link','admin','2026-12-20')"));
+  for (const name of files.filter(name => name >= "0121")) sqlite.exec(readFileSync(join("apps/api/migrations", name), "utf8"));
+  assert.deepEqual(sqlite.prepare("SELECT id,command_type,result_message,requested_release_version,update_channel,requested_release_sha,command_arguments FROM kiosk_commands ORDER BY id").all().map(row => ({ ...row })), [
+    { id: "erase", command_type: "erase_unlinked_fingerprints", result_message: null, requested_release_version: null, update_channel: "stable", requested_release_sha: null, command_arguments: null },
+    { id: "history", command_type: "install_latest", result_message: "Verified kiosk update started", requested_release_version: "v2.0.0-beta.13", update_channel: "beta", requested_release_sha: "synthetic-sha", command_arguments: null },
+  ]);
+  remove("remove", JSON.stringify({ slot: 14, memberId: "1042", rosterId: "test-a" }));
+  assert.throws(() => remove("no-arguments", null), "Remove link always names its link");
+  assert.throws(() => remove("not-json", "{slot"), "arguments are JSON");
+  assert.throws(() => remove("too-long", JSON.stringify({ memberId: "x".repeat(1100) })));
+  assert.throws(() => sqlite.exec(`INSERT INTO kiosk_commands(id,installation_id,kiosk_id,command_type,created_by,created_at,command_arguments) VALUES ('reboot','primary','kiosk','reboot','admin','2026-12-20','{"slot":1}')`), "no other command carries arguments");
+  for (const index of ["idx_kiosk_commands_pending", "idx_kiosk_commands_created"]) assert.ok(sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=? AND tbl_name='kiosk_commands'").get(index), index);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'kiosk_commands_before%'").get()?.n, 0);
+  assert.deepEqual({ ...sqlite.prepare("SELECT reader_templates,linked_templates,fingerprint_link_review FROM kiosks").get() }, { reader_templates: 12, linked_templates: 10, fingerprint_link_review: null });
+  sqlite.close();
 });
 
 test("migration 0085 keeps kiosk command history while allowing the reader cleanup command", () => {
@@ -1132,4 +1276,87 @@ test("the waiting PIN request counts are sent only with the Attendance workspace
   const without = await modules();
   assert.equal(without.modules.find((module) => module.id === "attendance")?.workspaceReady, false);
   assert.equal("pinRequests" in without, false);
+});
+
+// Ledger N34 (a): a kiosk scan of a fingerprint, badge or code names the roster member it was linked to. Test Student A
+// (member) changed ID SYN-001 -> SYN-101, and SYN-001 now belongs to Test Student B (test-b), before the kiosk polled.
+test("a kiosk scan with a roster ID counts for that member, never for the new holder of the typed ID", async context => {
+  const { database, call, pair } = await fixture(context);
+  database.sqlite.exec(`UPDATE members SET external_id='SYN-101' WHERE id='member';
+    INSERT INTO members(id,installation_id,external_id,first_name,last_name,active,created_at) VALUES ('test-b','primary','SYN-001','Test Student','B',1,'2026-01-01'), ('test-gone','primary','SYN-777','Test Student','Gone',0,'2026-01-01');`);
+  const device = await pair("Test Kiosk A");
+  let sequence = 0;
+  const scan = (body: Record<string, unknown>) => call("/kiosk/attendance", { eventId: `roster-scan-${++sequence}`, occurredAt: "2026-09-30T12:00:00Z", pairingId: device.pairingId, rescanSupported: true, ...body }, device.kioskToken);
+  const recordedFor = () => database.sqlite.prepare("SELECT member_id AS memberId FROM attendance_events ORDER BY occurred_at, rowid").all().map(row => row.memberId);
+
+  const named = await scan({ memberId: "SYN-001", rosterId: "member" });
+  assert.equal(named.status, 202, await named.clone().text());
+  assert.deepEqual((await named.json() as { member: { id: string; externalId: string } }).member, { id: "member", externalId: "SYN-101", displayName: "Synthetic Member" });
+  assert.deepEqual(recordedFor(), ["member"]);
+
+  // An older kiosk sends no roster ID: the typed ID resolves as it always has, to its current holder.
+  context.mock.timers.tick(5 * 60_000);
+  const legacy = await scan({ memberId: "SYN-001", occurredAt: "2026-09-30T12:05:00Z" });
+  assert.equal(legacy.status, 202, await legacy.clone().text());
+  assert.deepEqual(recordedFor(), ["member", "test-b"]);
+  const nulled = await scan({ memberId: "SYN-001", rosterId: null, occurredAt: "2026-09-30T12:06:00Z" });
+  assert.ok([200, 202].includes(nulled.status), "a null roster ID is no roster ID");
+  assert.equal((await nulled.json() as { member?: { id: string } }).member?.id ?? "test-b", "test-b");
+  const before = recordedFor().length;
+
+  // A roster member who is not active is refused as one, even though the typed ID belongs to an active member.
+  const inactive = await scan({ memberId: "SYN-777", rosterId: "test-gone" });
+  assert.equal(inactive.status, 404);
+  assert.equal((await inactive.json() as { code: string }).code, "roster_inactive");
+  const unknown = await scan({ memberId: "SYN-001", rosterId: "no-such-member" });
+  assert.equal(unknown.status, 404, "an unknown roster ID never falls back to the typed ID");
+  // A malformed roster ID, or one sent with a Discord code, is an invalid scan the kiosk settles for review.
+  for (const body of [{ memberId: "SYN-001", rosterId: "bad id!" }, { memberId: "SYN-001", rosterId: 7 }, { memberId: "SYN-001", rosterId: "x".repeat(129) }, { discordCode: "123456", rosterId: "member" }]) {
+    const refused = await scan(body);
+    assert.equal(refused.status, 400, JSON.stringify(body));
+    assert.equal((await refused.json() as { code: string }).code, "invalid_scan");
+  }
+  assert.equal(recordedFor().length, before, "nothing else was recorded");
+
+  // Manual attendance from the dashboard ignores a roster ID: the Admin names the member.
+  const manual = await call("/attendance", { eventId: "manual-roster-id", memberId: "SYN-001", rosterId: "member", meetingId: "meeting", occurredAt: "2026-09-30T12:10:00Z" });
+  assert.equal(manual.status, 202, await manual.clone().text());
+  assert.equal((await manual.json() as { member: { id: string } }).member.id, "test-b", "SYN-001 is Test Student B");
+});
+
+test("refused scans keep their roster ID for review, and the review names the member as they are now", async context => {
+  const { database, call, pair } = await fixture(context);
+  database.sqlite.exec(`UPDATE members SET external_id='SYN-101', active=0 WHERE id='member';
+    INSERT INTO members(id,installation_id,external_id,first_name,last_name,active,created_at) VALUES ('test-b','primary','SYN-001','Test Student','B',1,'2026-01-01');`);
+  const device = await pair("Test Kiosk A");
+  const heartbeat = await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0" }, device.kioskToken);
+  assert.ok((await heartbeat.json() as { features: string[] }).features.includes("scanRosterId"));
+  const record = { eventId: "refused-roster-scan", memberId: "SYN-001", occurredAt: "2026-09-30T12:00:00Z", pairingId: device.pairingId, reasonCode: "roster_inactive", httpStatus: 404, reviewStatus: "open" };
+  const upload = (records: unknown[]) => call("/kiosk/scan-reviews", { records }, device.kioskToken);
+  // Uploaded first without the roster ID (before the kiosk saw the feature), then with it: the same scan, and the stored
+  // copy gains the roster ID.
+  assert.equal((await upload([record])).status, 200);
+  const again = await upload([{ ...record, rosterId: "member" }]);
+  assert.equal(again.status, 200, await again.clone().text());
+  assert.equal((await upload([{ ...record, rosterId: "member", memberId: "SYN-002" }])).status, 409, "other evidence is still a conflict");
+  assert.equal((await upload([{ ...record, eventId: "bad-roster-id", rosterId: "bad id!" }])).status, 400);
+  const second = { ...record, eventId: "named-roster-scan", rosterId: "member" };
+  assert.equal((await upload([second])).status, 200);
+  assert.equal((await upload([second])).status, 200, "the same upload again");
+  // Sent again without the roster ID (a restarted kiosk, a Worker rolled back and forward): the same scan, and the stored
+  // copy keeps its roster ID. Anything else that differs is still a conflict.
+  assert.equal((await upload([(({ rosterId: _rosterId, ...rest }) => rest)(second)])).status, 200, "a record stored with a roster ID is the same as one without");
+  assert.equal((await upload([{ ...(({ rosterId: _rosterId, ...rest }) => rest)(second), reasonCode: "no_eligible_meeting" }])).status, 409);
+  assert.equal((await upload([{ ...second, rosterId: "test-b" }])).status, 409, "another roster ID is another scan");
+  const stored = () => Object.fromEntries(database.sqlite.prepare("SELECT event_id AS eventId, record_json AS record FROM kiosk_scan_reviews").all().map(row => [row.eventId, JSON.parse(String(row.record))]));
+  assert.equal(stored()["named-roster-scan"].rosterId, "member");
+  assert.equal(stored()["refused-roster-scan"].rosterId, "member", "the copy stored without the roster ID was upgraded");
+  assert.equal((await upload([record])).status, 200, "and the record without it still matches");
+
+  const listed = await (await call("/admin/kiosks/scan-reviews?status=open&offset=0")).json() as { records: { eventId: string; memberId: string; rosterId?: string; rosterMember?: unknown }[] };
+  const byEvent = Object.fromEntries(listed.records.map(item => [item.eventId, item]));
+  assert.equal(byEvent["refused-roster-scan"]!.rosterId, "member");
+  assert.deepEqual(byEvent["refused-roster-scan"]!.rosterMember, { memberId: "SYN-101", name: "Synthetic Member", active: false });
+  assert.equal(byEvent["named-roster-scan"]!.memberId, "SYN-001");
+  assert.deepEqual(byEvent["named-roster-scan"]!.rosterMember, { memberId: "SYN-101", name: "Synthetic Member", active: false }, "Test Student A as they are now, not Test Student B");
 });

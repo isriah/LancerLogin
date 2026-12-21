@@ -1,8 +1,6 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { adminApi, kiosk, kioskReady, linkScans, panelPost, refuseScanDeliveries, status } from "./virtual-kiosk";
+import { adminApi, executeLocalD1, kiosk, kioskReady, linkScans, panelPost, refuseScanDeliveries } from "./virtual-kiosk";
 
 // Discord code at the Pi kiosk, against the real kiosk service and local Worker: a wrong code is refused, a live code
 // records the scan for the member it belongs to, the same code does not work twice, and the backup method is offered
@@ -49,12 +47,10 @@ async function enterCode(page: Page, code: string) {
 /** Gives the member a code as /code would: one row holding the code's hash, good for 2 minutes. */
 async function issueCode(request: APIRequestContext, rosterId: string, code: string) {
   expect(rosterId).toMatch(/^[\w-]+$/);
-  const preview = join(dirname((await status(request)).adminFile), "preview");
   const hash = createHash("sha256").update(`lancerlogin-discord-kiosk-code:${code}`).digest("hex");
   const now = Date.now();
   const sql = `INSERT INTO discord_kiosk_codes (installation_id, member_id, code_hash, expires_at, used_at, created_at) VALUES ('primary', '${rosterId}', '${hash}', '${new Date(now + 120_000).toISOString()}', NULL, '${new Date(now).toISOString()}') ON CONFLICT(installation_id, member_id) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at, used_at = NULL, created_at = excluded.created_at`;
-  const result = spawnSync(process.execPath, [resolve("node_modules/wrangler/bin/wrangler.js"), "d1", "execute", "lancerlogin-plugin-dev", "--local", "--config", join(preview, "wrangler.json"), "--persist-to", join(preview, "state"), "--command", sql], { encoding: "utf8", env: { ...process.env, CI: "true" } });
-  expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+  await executeLocalD1(request, sql);
 }
 
 test.afterAll(async ({ request }) => {

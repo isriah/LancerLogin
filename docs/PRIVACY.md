@@ -28,7 +28,7 @@ A Discord check-in code (**On with a meeting code**, see [Discord check-in](INTE
 
 ### Retired peer fingerprint sharing
 
-Cloud storage is the only supported fingerprint synchronization path. Peer enablement, approval, registration and transfer endpoints are retired. Older clients receive disabled peer metadata; transfer requests are rejected. Upgrading does not enable cloud storage automatically or delete reader templates, local mappings, historical keys, encrypted outboxes or import journals. Preserve this protected historical state for recovery. Previously retained relay ciphertext and backups are not erased by this software change; any historical cleanup requires a separately reviewed procedure.
+Cloud storage is the only supported fingerprint synchronization path. Peer enablement, approval, registration and transfer endpoints are retired. Older clients receive disabled peer metadata; transfer requests are rejected. Upgrading does not enable cloud storage automatically or delete reader templates, local mappings, historical keys, encrypted outboxes or import journals. Preserve this protected historical state for recovery. Migration 0122 drops the retired relay tables, and with them any relay ciphertext and kiosk public keys still in D1. Raw D1 exports and Time Travel history made before that keep them; any historical cleanup of those requires a separately reviewed procedure.
 
 ## Optional fingerprint cloud storage
 

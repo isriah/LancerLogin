@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
 // Incremental review sync. Retained records rotate through bounded batches.
 // The cloud acknowledgement of each record is persisted by the queue (when it
 // supports recordCloudReviews), so a restart does not resend settled history:
@@ -57,4 +61,39 @@ export function createScanReviewSync({ queue, send, refreshMs = 60 * 60_000, now
   // a dashboard review happened, so poll cloud-open records on the next tick.
   refreshOpen() { for (const [eventId, status] of acknowledged) if (status === "open") acknowledgedAt.set(eventId, -Infinity); },
   hasFailures: () => failed.size > 0 };
+}
+
+/**
+ * When retained scan records may go to the Worker, and in what shape (ledger N34 a). They go only once a heartbeat reply
+ * has been seen for the current pairing (`ready`), and carry rosterId only while that reply's `features` names it
+ * (`rosterIdAccepted`). Both are kept on disk per pairing (kioskId:pairingId), so a restart neither forgets the answer nor
+ * uploads on a guess; a pairing never answered waits for its first reply.
+ */
+export function createScanReviewGate(path, { feature }) {
+  let replied, accepted, loaded;
+  async function load() {
+    if (loaded) return; loaded = true;
+    try {
+      const saved = JSON.parse(await readFile(path, "utf8"));
+      if (typeof saved?.replied === "string") { replied = saved.replied; if (saved.rosterIdAccepted === saved.replied) accepted = saved.replied; }
+    } catch { /* No reply yet. */ }
+  }
+  async function save() {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try { await writeFile(temporary, `${JSON.stringify({ replied, ...(accepted ? { rosterIdAccepted: accepted } : {}) })}\n`, { mode: 0o600, flag: "wx" }); await rename(temporary, path); }
+    catch (error) { await unlink(temporary).catch(() => undefined); throw error; }
+  }
+  return {
+    async ready(binding) { await load(); return replied === binding; },
+    async rosterIdAccepted(binding) { await load(); return accepted === binding; },
+    /** A heartbeat reply for this pairing, with its `features`. */
+    async reply(binding, features) {
+      await load();
+      const next = Array.isArray(features) && features.includes(feature) ? binding : undefined;
+      if (replied === binding && next === accepted) return;
+      replied = binding; accepted = next;
+      await save();
+    },
+  };
 }

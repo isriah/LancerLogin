@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { buildTestClosures, closureChain, executedFiles } from "../scripts/check-quick.mjs";
-import { discoverModuleManifests, requiredPluginVariables, runModuleTests } from "../scripts/run-module-tests.mjs";
+import { discoverModuleManifests, gatePluginSelection, requiredPluginVariables, runModuleTests } from "../scripts/run-module-tests.mjs";
 
 function workspace(manifest, { createTest = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "lancerlogin-module-tests-"));
@@ -37,9 +37,14 @@ test("module test manifests reject unknown modules", () => {
   assert.throws(() => runModuleTests({ root, mode: "fast", moduleId: "missing", execute: false }), /Unknown module missing.*example \(Example\)/i);
 });
 
+// The Outreach and Carpool plugins carry module-tests/<id>.json in their core-tests/; the gate overlays it before reading manifests.
+const outreachManifest = { ...manifest, module: "hour-tracking", label: "Outreach Participation plugin", pluginSelection: "tests/fixtures/official.modules.json" };
+const carpoolManifest = { ...manifest, module: "carpool", label: "Carpool plugin", pluginSelection: "tests/fixtures/carpool.modules.json" };
+
 test("the Outreach plugin's manifest answers to outreach, and unknown IDs name each manifest's label", () => {
-  assert.equal(runModuleTests({ mode: "fast", moduleId: "outreach", execute: false }), 0);
-  assert.throws(() => runModuleTests({ mode: "fast", moduleId: "outreach-plugin", execute: false }), /hour-tracking \(Outreach Participation plugin; also outreach\)/);
+  const root = workspace({ ...outreachManifest, pluginSelection: undefined });
+  assert.equal(runModuleTests({ root, mode: "fast", moduleId: "outreach", execute: false }), 0);
+  assert.throws(() => runModuleTests({ root, mode: "fast", moduleId: "outreach-plugin", execute: false }), /hour-tracking \(Outreach Participation plugin; also outreach\)/);
 });
 
 // A plugin that can't be fetched must fail the module gate, not turn its tests into skips.
@@ -49,8 +54,25 @@ test("module runs require every plugin their selection composes", () => {
   // which every manifest composes by default, so a test added later that composes Outreach fails rather than skips.
   assert.deepEqual(requiredPluginVariables(manifests.get("attendance")), { LANCERLOGIN_REQUIRE_OUTREACH_PLUGIN: "1" });
   assert.deepEqual(requiredPluginVariables(manifest, workspace(manifest)), {});
-  assert.deepEqual(requiredPluginVariables(manifests.get("hour-tracking")), { LANCERLOGIN_REQUIRE_OUTREACH_PLUGIN: "1" });
-  assert.deepEqual(requiredPluginVariables(manifests.get("carpool")), { LANCERLOGIN_REQUIRE_CARPOOL_PLUGIN: "1", LANCERLOGIN_REQUIRE_OUTREACH_PLUGIN: "1" });
+  assert.deepEqual(requiredPluginVariables(manifests.get("hour-tracking") ?? outreachManifest), { LANCERLOGIN_REQUIRE_OUTREACH_PLUGIN: "1" });
+  assert.deepEqual(requiredPluginVariables(manifests.get("carpool") ?? carpoolManifest), { LANCERLOGIN_REQUIRE_CARPOOL_PLUGIN: "1", LANCERLOGIN_REQUIRE_OUTREACH_PLUGIN: "1" });
+});
+
+// Without its manifest in Core, a plugin's gate finds the selection that pins it, so the overlay fetches that plugin.
+test("a gate without a manifest in Core composes the fixture selection that pins the plugin", () => {
+  const root = workspace(manifest);
+  mkdirSync(join(root, "tests", "fixtures"), { recursive: true });
+  const pin = (id) => ({ format: 1, modules: [{ id, source: `https://github.com/example/${id}.git`, commit: "0".repeat(40) }] });
+  writeFileSync(join(root, "tests", "fixtures", "a-combined.modules.json"), JSON.stringify(pin("carpool")));
+  writeFileSync(join(root, "tests", "fixtures", "carpool.modules.json"), JSON.stringify(pin("carpool")));
+  writeFileSync(join(root, "tests", "fixtures", "other.modules.json"), JSON.stringify(pin("other")));
+  assert.equal(gatePluginSelection("carpool", root), "tests/fixtures/carpool.modules.json");
+  assert.equal(gatePluginSelection("other", root), "tests/fixtures/other.modules.json");
+  assert.equal(gatePluginSelection("missing", root), undefined);
+  // A manifest in Core decides, with or without a selection.
+  assert.equal(gatePluginSelection("example", root), undefined);
+  writeFileSync(join(root, "module-tests", "carpool.json"), JSON.stringify({ ...carpoolManifest, pluginSelection: "tests/fixtures/a-combined.modules.json" }));
+  assert.equal(gatePluginSelection("carpool", root), "tests/fixtures/a-combined.modules.json");
 });
 
 test("module test manifests reject missing files", () => {
@@ -83,6 +105,8 @@ test("every test that composes a plugin fixture is in that plugin's module manif
   const missing = [];
   for (const [module, fixture] of Object.entries(pluginFixtures)) {
     const manifest = manifests.get(module);
+    // A plugin that carries its manifest in core-tests/ (Outreach, Carpool, Guest Visits) is checked where that manifest is overlaid, as in Verify.
+    if (!manifest && (module === "hour-tracking" || module === "carpool" || module === "visits")) continue;
     assert.ok(manifest, `module-tests/${module}.json exists`);
     for (const file of manifestExceptions[module]) assert.ok(existsSync(file), `${file} in the ${module} exceptions still exists`);
     const listed = new Set([...manifest.fast.javascript, ...manifest.fast.typescript, ...manifest.acceptance.javascript, ...manifest.acceptance.typescript, ...manifestExceptions[module]]);

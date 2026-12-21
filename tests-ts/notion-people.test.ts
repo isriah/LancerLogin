@@ -1206,7 +1206,7 @@ test("the projection never reports a match assembled from two reads", async () =
     assert.equal((await listNotionPeopleAccounts(s.db, "primary"))![0]!.matched, true);
     change(row); s.notion.pageSize = 1; s.run("UPDATE notion_people_sync SET next_due_ms=0");
     await s.slice();
-    assert.deepEqual(s.rows("SELECT member_id,match_state FROM notion_people WHERE external_id='9002'"), [{ member_id: null, match_state: "unmatched" }], change.toString());
+    assert.deepEqual(s.rows("SELECT member_id,match_state FROM notion_people WHERE external_id='9002'"), [{ member_id: "m-b", match_state: "unmatched" }], change.toString());
     assert.equal((await listNotionPeopleAccounts(s.db, "primary"))!.some((entry) => entry.matched), false);
   }
   // A row read again unchanged keeps its match through the read.
@@ -1403,4 +1403,253 @@ test("a departed member's labels are cleared in the same request that unticks Ac
   assert.deepEqual(writes(t.notion).map((call) => [call.path, Object.keys(call.body.properties).sort()]), [[`/pages/${b.id}`, ["actv", "lb%3Als"]]], "one request for the untick and the labels");
   assert.deepEqual([b.properties.Active.checkbox, labelsOf(b)], [false, []]);
   assert.equal(t.rows("SELECT labels_json FROM notion_people WHERE external_id='9002'")[0]!.labels_json, "[]");
+});
+
+// ---- A member ID changed in LancerLogin (N34): the row follows the member, not the text
+
+const memberIdOf = (row: any): string => row.properties["LancerLogin member ID"].rich_text[0]?.plain_text ?? "";
+const typeMemberId = (row: any, id: string) => { row.properties["LancerLogin member ID"].rich_text = [{ plain_text: id, text: { content: id } }]; };
+const idWrites = (notion: ReturnType<typeof fakeNotion>) => writes(notion).filter((call) => call.method === "PATCH" && Object.keys(call.body?.properties ?? {}).some((key) => decodeURIComponent(key) === "mb:id"));
+const creates = (notion: ReturnType<typeof fakeNotion>) => writes(notion).filter((call) => call.method === "POST");
+const accountsOf = async (t: ReturnType<typeof setup>) => (await listNotionPeopleAccounts(t.db, "primary"))!.map((row) => [row.memberId, row.notionUserId, row.matched]);
+
+test("a row already held by an active member stays theirs when their member ID changes, and the plan rewrites it in place", () => {
+  const roster = [{ id: "m-a", externalId: "9100", firstName: "Test Student", lastName: "A" }, { id: "m-b", externalId: "9002", firstName: "Test Student", lastName: "B" }];
+  const rows = [
+    { pageId: "p1", externalId: "9001", memberId: "m-a", name: "Test Student A", active: 1, accountCount: 1 },
+    { pageId: "p2", externalId: "9002", memberId: "m-b", name: "Test Student B", active: 1, accountCount: 1 },
+  ];
+  assert.deepEqual(matchRows(rows, roster), [{ pageId: "p1", memberId: "m-a", matchState: "matched" }, { pageId: "p2", memberId: "m-b", matchState: "matched" }]);
+  assert.deepEqual(planPeopleWrites(rows, roster), [{ kind: "update", pageId: "p1", memberId: "9100" }]);
+  // Capitals alone: the same in-place rewrite.
+  const capitals = [{ id: "m-a", externalId: "AB12", firstName: "Test Student", lastName: "A" }];
+  const lower = [{ pageId: "p1", externalId: "ab12", memberId: "m-a", name: "Test Student A", active: 1, accountCount: 1 }];
+  assert.deepEqual(matchRows(lower, capitals), [{ pageId: "p1", memberId: "m-a", matchState: "matched" }]);
+  assert.deepEqual(planPeopleWrites(lower, capitals), [{ kind: "update", pageId: "p1", memberId: "AB12" }]);
+  // The old ID given to another member: the row stays its holder's, and the other member gets a row of their own. The
+  // rewrite is planned first, so People never shows the old ID on two rows.
+  const recycled = [{ id: "m-b", externalId: "9001", firstName: "Test Student", lastName: "B" }, { id: "m-a", externalId: "9100", firstName: "Test Student", lastName: "A" }];
+  assert.deepEqual(matchRows([rows[0]!], recycled), [{ pageId: "p1", memberId: "m-a", matchState: "matched" }]);
+  assert.deepEqual(planPeopleWrites([rows[0]!], recycled), [{ kind: "update", pageId: "p1", memberId: "9100" }, { kind: "create", memberId: "m-b", externalId: "9001", name: "Test Student B" }]);
+  // Two members swapped IDs: each row is rewritten, neither changes hands.
+  const swapped = [{ id: "m-a", externalId: "9002", firstName: "Test Student", lastName: "A" }, { id: "m-b", externalId: "9001", firstName: "Test Student", lastName: "B" }];
+  assert.deepEqual(matchRows(rows, swapped).map((match) => match.memberId), ["m-a", "m-b"]);
+  assert.deepEqual(planPeopleWrites(rows, swapped), [{ kind: "update", pageId: "p1", memberId: "9002" }, { kind: "update", pageId: "p2", memberId: "9001" }]);
+  // A row with no held member (never matched, or its ID was edited in Notion) is matched by its text, as before.
+  assert.deepEqual(matchRows([{ ...rows[0]!, memberId: null }], recycled), [{ pageId: "p1", memberId: "m-b", matchState: "matched" }]);
+  // A row held by a member who has left the active roster is matched by its text too.
+  assert.deepEqual(matchRows([{ ...rows[0]!, memberId: "m-gone" }], recycled), [{ pageId: "p1", memberId: "m-b", matchState: "matched" }]);
+  // The member's held row and another row with their new ID: a person chooses, the sync changes neither.
+  const two = [rows[0]!, { pageId: "p9", externalId: "9100", memberId: null, name: "Test Student A", active: 1, accountCount: 0 }];
+  assert.deepEqual(matchRows(two, [roster[0]!]).map((match) => [match.memberId, match.matchState]), [["m-a", "ambiguous"], ["m-a", "ambiguous"]]);
+  assert.deepEqual(planPeopleWrites(two, [roster[0]!]), []);
+});
+
+test("a sync after a member ID change rewrites the member's row in place: no new row, no untick, the account and labels stay", async () => {
+  const t = setup(); t.notion.sources.set(ids.peopleSource, labelledSource()); await t.connect(); t.settings({ enabled: true, dryRun: false });
+  const a = peopleRow({ name: "Test Student A", memberId: "9001", accounts: [{ id: personA, name: "Test Student A" }], labels: [] });
+  const b = peopleRow({ name: "Test Student B", memberId: "9002", accounts: [{ id: personB, name: "Test Student B" }], labels: [] });
+  t.notion.seed(ids.peopleSource, [a, b]);
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.deepEqual(await accountsOf(t), [["m-a", personA, true], ["m-b", personB, true]]);
+
+  // An Admin changes A's member ID in LancerLogin. Before the next sync the projection still answers for A.
+  t.run("UPDATE members SET external_id='9100' WHERE id='m-a'");
+  assert.deepEqual(await accountsOf(t), [["m-a", personA, true], ["m-b", personB, true]]);
+  t.run("UPDATE notion_people_sync SET next_due_ms=0"); t.notion.calls.length = 0;
+  // After every step of the run, A is still matched to the same member and account.
+  for (let index = 0; index < 50; index++) {
+    const slice = await t.slice(); withinBudget(slice.cost, `slice ${index}`);
+    assert.deepEqual(await accountsOf(t), [["m-a", personA, true], ["m-b", personB, true]], `after step ${index}`);
+    if (!slice.outcome.more) { assert.equal(slice.outcome.done, true); break; }
+  }
+  assert.equal(creates(t.notion).length, 0, "no new row");
+  assert.equal(writes(t.notion).length, 1, "one write: the rewrite");
+  assert.equal(idWrites(t.notion).length, 1);
+  assert.equal(accountWritten(t.notion), false);
+  assert.equal(t.notion.rows.get(ids.peopleSource)!.length, 2);
+  assert.equal(memberIdOf(a), "9100");
+  assert.equal(a.properties.Active.checkbox, true);
+  assert.equal(a.properties["Notion account"].people[0].id, personA);
+  assert.deepEqual(t.rows("SELECT external_id AS externalId,member_id AS memberId,match_state AS state,notion_user_id AS account,active FROM notion_people ORDER BY name"),
+    [{ externalId: "9100", memberId: "m-a", state: "matched", account: personA, active: 1 }, { externalId: "9002", memberId: "m-b", state: "matched", account: personB, active: 1 }]);
+  assert.deepEqual((await listNotionPeopleAccounts(t.db, "primary"))![0], { memberId: "m-a", externalId: "9100", name: "Test Student A", notionUserId: personA, matched: true });
+  assert.equal(t.sync().summary_json && JSON.parse(t.sync().summary_json).updated, 1);
+  // The run after that writes nothing.
+  t.run("UPDATE notion_people_sync SET next_due_ms=0"); t.notion.calls.length = 0;
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.equal(writes(t.notion).length, 0);
+});
+
+test("a change of capitals alone rewrites the member's row in place and keeps the account", async () => {
+  const t = setup(); await t.connect(); t.settings({ enabled: true, dryRun: false });
+  t.run("UPDATE members SET external_id='ab12' WHERE id='m-a'");
+  const a = peopleRow({ name: "Test Student A", memberId: "ab12", accounts: [{ id: personA, name: "Test Student A" }] });
+  t.notion.seed(ids.peopleSource, [a, peopleRow({ name: "Test Student B", memberId: "9002" })]);
+  await t.runJob(true);
+  t.run("UPDATE members SET external_id='AB12' WHERE id='m-a'");
+  t.run("UPDATE notion_people_sync SET next_due_ms=0"); t.notion.calls.length = 0;
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.equal(creates(t.notion).length, 0);
+  assert.equal(writes(t.notion).length, 1);
+  assert.equal(memberIdOf(a), "AB12");
+  assert.equal(a.properties.Active.checkbox, true);
+  assert.deepEqual(await accountsOf(t), [["m-a", personA, true]]);
+});
+
+test("an old member ID given to another member never brings the first member's row, account or labels with it", async () => {
+  // Before the sync that would rewrite A's row: A moves to 9100 and B takes 9001 in the same day.
+  const before = setup(); before.notion.sources.set(ids.peopleSource, labelledSource()); await before.connect(); before.settings({ enabled: true, dryRun: false });
+  before.run("INSERT INTO member_labels(id,installation_id,name,created_at) VALUES('l-1','primary','Test Label','2026-01-01')");
+  before.run("INSERT INTO member_label_changes(id,installation_id,member_id,label_id,action,effective_date,created_at) VALUES('c-1','primary','m-a','l-1','add','2026-01-01','2026-01-01')");
+  before.run("UPDATE members SET external_id='9050' WHERE id='m-b'");
+  const a = peopleRow({ name: "Test Student A", memberId: "9001", accounts: [{ id: personA, name: "Test Student A" }], labels: ["Test Label"] });
+  before.notion.seed(ids.peopleSource, [a]);
+  await before.runJob(true);
+  assert.deepEqual(await accountsOf(before), [["m-a", personA, true]]);
+  before.run("UPDATE members SET external_id='9100' WHERE id='m-a'"); before.run("UPDATE members SET external_id='9001' WHERE id='m-b'");
+  before.run("UPDATE notion_people_sync SET next_due_ms=0"); before.notion.calls.length = 0;
+  for (let index = 0; index < 50; index++) {
+    const slice = await before.slice();
+    assert.deepEqual(await accountsOf(before), [["m-a", personA, true]], `after step ${index}: the account is only ever A's`);
+    if (!slice.outcome.more) break;
+  }
+  const people = before.notion.rows.get(ids.peopleSource)!;
+  assert.equal(people.length, 2, "B keeps the row they already had, rewritten to 9001");
+  assert.deepEqual([memberIdOf(a), a.properties.Name.title[0].plain_text, a.properties["Notion account"].people[0].id, labelsOf(a)], ["9100", "Test Student A", personA, ["Test Label"]]);
+  const fresh = people[1]!;
+  assert.deepEqual([memberIdOf(fresh), fresh.properties.Name.title[0].plain_text, fresh.properties["Notion account"], labelsOf(fresh)], ["9001", "Test Student B", undefined, []]);
+  assert.deepEqual(before.rows("SELECT external_id AS externalId,member_id AS memberId,notion_user_id AS account FROM notion_people ORDER BY external_id"),
+    [{ externalId: "9001", memberId: "m-b", account: null }, { externalId: "9100", memberId: "m-a", account: personA }]);
+
+  // After that sync: A's row already shows 9100, and B, who has no row yet, joins the roster with 9001 later.
+  const after = setup(); await after.connect(); after.settings({ enabled: true, dryRun: false });
+  after.run("UPDATE members SET active=0 WHERE id='m-b'");
+  const row = peopleRow({ name: "Test Student A", memberId: "9001", accounts: [{ id: personA, name: "Test Student A" }] });
+  after.notion.seed(ids.peopleSource, [row]);
+  await after.runJob(true);
+  after.run("UPDATE members SET external_id='9100' WHERE id='m-a'"); after.run("UPDATE notion_people_sync SET next_due_ms=0");
+  await after.runJob(true);
+  assert.equal(memberIdOf(row), "9100");
+  after.run("UPDATE members SET external_id='9001',active=1 WHERE id='m-b'"); after.run("UPDATE notion_people_sync SET next_due_ms=0"); after.notion.calls.length = 0;
+  assert.equal((await after.runJob(true)).at(-1)!.outcome.done, true);
+  assert.equal(creates(after.notion).length, 1, "B's row is a new one");
+  assert.deepEqual(await accountsOf(after), [["m-a", personA, true]]);
+  assert.deepEqual(after.rows("SELECT external_id AS externalId,member_id AS memberId,notion_user_id AS account FROM notion_people ORDER BY external_id"),
+    [{ externalId: "9001", memberId: "m-b", account: null }, { externalId: "9100", memberId: "m-a", account: personA }]);
+});
+
+test("a member ID edited by hand in Notion still decides the row's member: the row moves to that ID's member", async () => {
+  const t = setup(); await t.connect(); t.settings({ enabled: true, dryRun: false });
+  const a = peopleRow({ name: "Test Student A", memberId: "9001", accounts: [{ id: personA, name: "Test Student A" }] });
+  t.notion.seed(ids.peopleSource, [a]);
+  t.run("UPDATE members SET active=0 WHERE id='m-b'");
+  await t.runJob(true);
+  assert.deepEqual(await accountsOf(t), [["m-a", personA, true]]);
+  // Someone types B's member ID over A's in Notion. LancerLogin's roster did not change.
+  t.run("UPDATE members SET active=1 WHERE id='m-b'");
+  typeMemberId(a, "9002");
+  t.run("UPDATE notion_people_sync SET next_due_ms=0"); t.notion.calls.length = 0;
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.equal(idWrites(t.notion).length, 0, "the typed ID is not written back over");
+  assert.equal(memberIdOf(a), "9002");
+  assert.deepEqual(await accountsOf(t), [["m-b", personA, true]], "the row is B's now, as before this change");
+  const people = t.notion.rows.get(ids.peopleSource)!;
+  assert.equal(people.length, 2, "and A gets a new row");
+  assert.equal(memberIdOf(people[1]!), "9001");
+  // An ID nobody has: the row is unticked and belongs to nobody.
+  typeMemberId(a, "7777"); t.run("UPDATE notion_people_sync SET next_due_ms=0");
+  assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true);
+  assert.equal(a.properties.Active.checkbox, false);
+  assert.deepEqual(await accountsOf(t), [[null, personA, false]]);
+});
+
+// N34 (d): what PR 438 left. Each fails without the fix that follows it.
+const rerun = async (t: ReturnType<typeof setup>) => { t.run("UPDATE notion_people_sync SET next_due_ms=0"); assert.equal((await t.runJob(true)).at(-1)!.outcome.done, true); };
+
+test("an Active or Notion account edit in Notion between a member ID change and the next sync keeps the row with its member", async () => {
+  for (const edit of [(row: any) => { row.properties.Active.checkbox = false; }, (row: any) => { row.properties["Notion account"].people = [user(personB, "Test Student B")]; }]) {
+    const t = setup(); await t.connect(); t.settings({ enabled: true, dryRun: false });
+    const a = peopleRow({ name: "Test Student A", memberId: "9001", accounts: [{ id: personA, name: "Test Student A" }] });
+    t.notion.seed(ids.peopleSource, [a]);
+    t.run("UPDATE members SET active=0 WHERE id='m-b'");
+    await t.runJob(true);
+    // No former ID is recorded, so the repair of old orphans cannot be what keeps the row.
+    t.run("UPDATE members SET external_id='9100' WHERE id='m-a'");
+    edit(a); t.notion.calls.length = 0;
+    await rerun(t);
+    assert.equal(creates(t.notion).length, 0, `no new row (${edit.toString()})`);
+    assert.equal(memberIdOf(a), "9100");
+    assert.equal(a.properties.Active.checkbox, true);
+    assert.deepEqual(t.rows("SELECT external_id AS externalId,member_id AS memberId FROM notion_people"), [{ externalId: "9100", memberId: "m-a" }]);
+    assert.equal((await accountsOf(t))[0]![0], "m-a");
+  }
+});
+
+test("a row orphaned by an ID change before the fix is bound again to the member whose former ID it carries", async () => {
+  const t = setup(); await t.connect(); t.settings({ enabled: true, dryRun: false });
+  const a = peopleRow({ name: "Test Student A", memberId: "9001", accounts: [{ id: personA, name: "Test Student A" }] });
+  t.notion.seed(ids.peopleSource, [a, peopleRow({ name: "Test Student B", memberId: "9002", accounts: [{ id: personB, name: "Test Student B" }] })]);
+  await t.runJob(true);
+  // What an older sync left: A's ID changed, the row lost its member and was unticked.
+  t.run("UPDATE members SET external_id='9100' WHERE id='m-a'");
+  t.run("INSERT INTO member_former_ids(installation_id,external_id,member_id,changed_at) VALUES('primary','9001','m-a','2026-02-01')");
+  t.run("UPDATE notion_people SET member_id=NULL,match_state='unmatched',active=0 WHERE external_id='9001'"); a.properties.Active.checkbox = false;
+  t.notion.calls.length = 0;
+  await rerun(t);
+  assert.equal(creates(t.notion).length, 0, "no new row: the orphan is A's again");
+  assert.equal(memberIdOf(a), "9100");
+  assert.equal(a.properties.Active.checkbox, true);
+  assert.deepEqual(await accountsOf(t), [["m-a", personA, true], ["m-b", personB, true]]);
+  t.notion.calls.length = 0; await rerun(t);
+  assert.equal(writes(t.notion).length, 0, "and the run after writes nothing");
+});
+
+test("the orphan repair never takes a working row: an orphan is bound only when its member has no row, or none with an account", () => {
+  const roster = [{ id: "m-a", externalId: "9100", firstName: "Test Student", lastName: "A" }];
+  const formerIds = new Map([["9001", { memberId: "m-a", externalId: "9100", active: true }]]);
+  const orphan = { pageId: "p1", externalId: "9001", memberId: null, name: "Test Student A", active: 0, accountCount: 1 };
+  // No other row: bound and rewritten in place.
+  assert.deepEqual(matchRows([orphan], roster, { formerIds }), [{ pageId: "p1", memberId: "m-a", matchState: "unmatched" }]);
+  assert.deepEqual(planPeopleWrites([orphan], roster, { held: { formerIds } }), [{ kind: "update", pageId: "p1", memberId: "9100", active: true }]);
+  // A newer row without an account (as an older sync created it): both are A's, and a person chooses.
+  const empty = { pageId: "p2", externalId: "9100", memberId: "m-a", name: "Test Student A", active: 1, accountCount: 0 };
+  assert.deepEqual(matchRows([orphan, empty], roster, { formerIds }).map((match) => [match.memberId, match.matchState]), [["m-a", "ambiguous"], ["m-a", "ambiguous"]]);
+  assert.deepEqual(planPeopleWrites([orphan, empty], roster, { held: { formerIds } }), []);
+  // A newer row that has an account: the orphan stays nobody's.
+  const working = { ...empty, accountCount: 1 };
+  assert.deepEqual(matchRows([orphan, working], roster, { formerIds }), [{ pageId: "p1", memberId: null, matchState: "unmatched" }, { pageId: "p2", memberId: "m-a", matchState: "matched" }]);
+  // Two orphans with A's former IDs: neither is bound.
+  const formerTwo = new Map([...formerIds, ["9050", { memberId: "m-a", externalId: "9100", active: true }]]);
+  assert.deepEqual(matchRows([orphan, { ...orphan, pageId: "p3", externalId: "9050" }], roster, { formerIds: formerTwo }).map((match) => match.memberId), [null, null]);
+  // An ID somebody holds now is never read as a former ID.
+  const holder = [...roster, { id: "m-b", externalId: "9001", firstName: "Test Student", lastName: "B" }];
+  assert.deepEqual(matchRows([orphan], holder, { formerIds }).map((match) => match.memberId), ["m-b"]);
+});
+
+test("a member whose ID changes while inactive gets their own page back on reactivation, and it never goes to the old ID's new holder", async () => {
+  for (const recycle of [false, true]) {
+    const t = setup(); await t.connect(); t.settings({ enabled: true, dryRun: false });
+    const a = peopleRow({ name: "Test Student A", memberId: "9001", accounts: [{ id: personA, name: "Test Student A" }] });
+    t.notion.seed(ids.peopleSource, [a]);
+    t.run("UPDATE members SET active=0,external_id='9050' WHERE id='m-b'");
+    await t.runJob(true);
+    t.run("UPDATE members SET active=0 WHERE id='m-a'"); await rerun(t);
+    assert.equal(a.properties.Active.checkbox, false);
+    // While A is inactive an Admin changes A's ID, as Core does, and maybe gives the old one to B.
+    t.run("UPDATE members SET external_id='9100' WHERE id='m-a'");
+    t.run("INSERT INTO member_former_ids(installation_id,external_id,member_id,changed_at) VALUES('primary','9001','m-a','2026-02-01')");
+    if (recycle) { t.run("DELETE FROM member_former_ids"); t.run("UPDATE members SET external_id='9001',active=1 WHERE id='m-b'"); }
+    await rerun(t);
+    assert.equal(a.properties["Notion account"].people[0].id, personA);
+    assert.equal(a.properties.Active.checkbox, false, `A's row stays unticked (recycle ${recycle})`);
+    assert.equal(memberIdOf(a), "9100", "and shows A's new ID");
+    if (recycle) assert.deepEqual((await accountsOf(t)).filter((row) => row[1] === personA), [[null, personA, false]], "B never gets A's account");
+    t.run("UPDATE members SET active=1 WHERE id='m-a'"); t.notion.calls.length = 0;
+    await rerun(t);
+    assert.equal(creates(t.notion).length, 0, "A's page is reused");
+    assert.equal(a.properties.Active.checkbox, true);
+    assert.equal(memberIdOf(a), "9100");
+    assert.deepEqual((await accountsOf(t)).filter((row) => row[1] === personA), [["m-a", personA, true]]);
+  }
 });

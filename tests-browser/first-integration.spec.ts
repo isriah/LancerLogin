@@ -124,6 +124,10 @@ test("typed credentials hold the page until they are saved", async ({ page }) =>
   await page.goto("/settings/integrations");
   const token = card(page).getByRole("form", { name: "FRC" }).getByLabel("Token");
   await token.click(); await token.fill("synthetic-token");
+  // The card starts asking a render after the field changes: the field's form reports the typed value to the card in an
+  // effect, and the card adds its beforeunload listener in an effect of the render that follows. Closing before that
+  // closes the page with no prompt, so wait until a beforeunload event is held. A scripted event opens no prompt.
+  await expect.poll(() => page.evaluate(() => { const event = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented; })).toBe(true);
   const prompted = new Promise<string>((resolve) => page.once("dialog", (dialog) => { resolve(dialog.type()); void dialog.accept(); }));
   await page.close({ runBeforeUnload: true });
   expect(await prompted).toBe("beforeunload");

@@ -621,3 +621,37 @@ test("Discord buttons and dropdowns reach the plugin that declares them, with th
   db.raw.exec("UPDATE installations SET discord_enabled=0 WHERE id='primary'");
   assert.match((await send(click("m1:example:close:kit"))).data.content, /integration is disabled/);
 });
+
+test("a plugin's read-only response does not wake its jobs; its other writes still do (SDK 1.18.0)", async () => {
+  const { db, env, call } = installation();
+  // A Durable Object scheduler that records the jobs each request pokes.
+  const pokes: string[][] = []; const pending: Promise<unknown>[] = [];
+  const scheduler = { fetch: async (request: Request) => { if (new URL(request.url).pathname === "/poke") pokes.push((await request.json() as { jobs: string[] }).jobs); return Response.json({ alarm: 1 }); } };
+  Object.assign(env, { PLATFORM_SCHEDULER: { idFromName: (name: string) => name, get: () => scheduler } });
+  const cookie = "lancerlogin_session=" + await createSessionCodec(sessionSecret).issue({ userId: "admin", role: "admin" });
+  /** One POST from the dashboard; returns its status and the jobs it poked once its waitUntil work settled. */
+  const post = async (path: string, body: unknown) => {
+    await Promise.all(pending.splice(0)); pokes.length = 0;
+    const response = await worker.fetch(new Request(`https://api.example.test${path}`, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify(body) }), env as never, { waitUntil: (promise: Promise<unknown>) => { pending.push(promise); } } as never);
+    const text = await response.text(); await Promise.all(pending.splice(0));
+    return { status: response.status, text, poked: pokes.flat() };
+  };
+  let modules = await call("/platform/modules");
+  modules = await call("/admin/modules", { method: "PUT", body: { enabled: ["attendance", "example"], revision: modules.body.revision } });
+  db.raw.exec("INSERT INTO example_items(installation_id,id,title,created_at) VALUES ('primary','first','First item','2026-10-26T00:00:00.000Z')");
+  const generation = modules.body.modules.find((module: any) => module.id === "example").generation;
+  assert.equal((await call("/admin/modules/example/setup", { method: "PUT", body: { generation, stepId: "catalog", outcome: "completed" } })).status, 200);
+
+  // The preview answers with `respondReadOnly`: it writes nothing, so Core does not wake Example's digest job.
+  const preview = await post("/admin/example/items/preview", { id: "second", title: "Second item" });
+  assert.equal(preview.status, 200, preview.text);
+  assert.deepEqual(JSON.parse(preview.text), { id: "second", title: "Second item", exists: false });
+  assert.deepEqual(preview.poked, [], "a read-only response wakes no job");
+  assert.equal(db.count("SELECT COUNT(*) AS n FROM example_items"), 1);
+  // A write through `respond`, as every plugin built before SDK 1.18.0 answers, still wakes the module's jobs.
+  const saved = await post("/admin/example/items", { id: "second", title: "Second item" });
+  assert.equal(saved.status, 201, saved.text);
+  assert.deepEqual(saved.poked, ["example.digest"]);
+  // A refused request wakes nothing either way.
+  assert.deepEqual((await post("/admin/example/items/preview", { id: "Not An ID" })).poked, []);
+});

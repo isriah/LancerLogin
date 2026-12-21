@@ -40,8 +40,10 @@ export async function attendanceMemberSettings(request: Request, db: D1Database,
   const body = await readBody(request);
   if (Object.keys(body).length !== 2 || Object.keys(body).some((key) => !["attendanceRequiredFrom", "expected"].includes(key))) throw new HttpError(400, "Provide the participation date and its previously displayed value");
   const next = date(body.attendanceRequiredFrom, "participation start"); const expected = date(body.expected, "previous participation start");
-  const current = await db.prepare("SELECT attendance_required_from AS attendanceRequiredFrom FROM members WHERE installation_id=? AND external_id=?").bind(installationId, memberId).first<{ attendanceRequiredFrom: string | null }>();
+  // The page may still address the member by an ID an Admin has just changed: a former ID reaches the same member.
+  const current = await db.prepare("SELECT external_id AS memberId, attendance_required_from AS attendanceRequiredFrom FROM members WHERE installation_id=?1 AND (external_id=?2 OR id=(SELECT f.member_id FROM member_former_ids f WHERE f.installation_id = 'primary' AND f.external_id = ?2)) ORDER BY external_id=?2 DESC LIMIT 1").bind(installationId, memberId).first<{ memberId: string; attendanceRequiredFrom: string | null }>();
   if (!current) throw new HttpError(404, "Member not found");
+  memberId = current.memberId;
   if (current.attendanceRequiredFrom === next) return json({ memberId, attendanceRequiredFrom: next });
   if (current.attendanceRequiredFrom !== expected) throw new HttpError(409, "Participation date changed; reload before retrying");
   const now = new Date().toISOString();

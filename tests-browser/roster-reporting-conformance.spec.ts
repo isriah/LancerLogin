@@ -996,6 +996,8 @@ test("Roster quick labels, CSV defaults, and bulk selection preview changes befo
   const labelToggle=dialog.getByRole("button",{ name: "Change labels" });
   const sharedButton=page.getByRole("button",{ name: "Bulk edit" });
   expect((await labelToggle.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  // The pointer is still where Edit was clicked, which can be over this button once the dialog opens: compare it unhovered.
+  await page.mouse.move(0,0);
   const labelToggleTheme=await labelToggle.evaluate((element) => {
     const style=getComputedStyle(element);
     const reference=getComputedStyle(document.querySelector<HTMLElement>('[data-walkthrough="roster-bulk"]')!);

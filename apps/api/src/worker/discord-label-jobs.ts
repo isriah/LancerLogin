@@ -1,11 +1,13 @@
 import { type D1Database } from "../d1-usage.ts";
-import { type PassCost } from "../scheduler-budget.ts";
+import { SchedulerBudgetError, type PassCost } from "../scheduler-budget.ts";
+import { DISCORD_CALENDAR_HOLD_MS } from "../calendar-queue.ts";
 import { HttpError } from "../http-error.ts";
 import { DiscordRateLimitError } from "../discord-rate-limit.ts";
 import { confirmTwoWay, disableTwoWay, pollTwoWayLabels, previewTwoWay, twoWayLabelsToCheck, unmatchedRoleMembers, type TwoWayDependencies, type TwoWayServer } from "../discord-label-two-way.ts";
-import { type Env, type ProviderConfiguration, type WorkerContext, parseJson, passAllows, passMore, previewResponse, requireDatabase, requireRole, response, writeAudit } from "./core.ts";
+import { type Env, IntegrationUnreadableError, type ProviderConfiguration, type WorkerContext, parseJson, passAllows, passMore, previewResponse, requireDatabase, requireRole, response, writeAudit } from "./core.ts";
 import { deliveryPausedUntil } from "./delivery.ts";
 import { discordConfiguration, discordRequest } from "./discord-core.ts";
+import { integrationRecord } from "./integration-support.ts";
 import { discordAccessibleRole, discordAllGuildMembers, discordLabelMapping, discordLabelSource, discordManageableRole, discordRoleAccess, discordRoleSnapshot } from "./discord-label-roles.ts";
 
 export async function discordLabelJobStatus(request: Request, env: Env, jobId: string): Promise<Response> {
@@ -37,9 +39,10 @@ export const DISCORD_LABEL_ROLE_ITEMS_AFTER_SINGLE_SYNC = 3;
  * Runs the oldest due role sync job for up to `itemLimit` members. In a scheduled pass the job is claimed only when the
  * pass can still afford its checks and at least one member; otherwise it is left untouched and the pass reports more
  * work, so a slice never claims a job, changes nobody and releases it. Resolves "ran" when it claimed a job, "deferred"
- * when one was due but did not fit, and "none" when nothing was due.
+ * when one was due but did not fit, "held" when the Discord configuration could not be read and the job waits out a
+ * hold (holdForDiscordConfiguration), and "none" when nothing was due.
  */
-export async function processDiscordLabelRoleJobs(env: Env, targetJobId?: string, itemLimit = DISCORD_LABEL_ROLE_ITEMS_PER_PASS): Promise<"ran" | "deferred" | "none"> {
+export async function processDiscordLabelRoleJobs(env: Env, targetJobId?: string, itemLimit = DISCORD_LABEL_ROLE_ITEMS_PER_PASS): Promise<"ran" | "deferred" | "held" | "none"> {
   if (await deliveryPausedUntil(env) !== null) return "none";
   const db = requireDatabase(env); const now = new Date().toISOString();
   const job = await db.prepare("SELECT id, label_id AS labelId, guild_id AS guildId, role_id AS roleId, source_fingerprint AS sourceFingerprint, actor_user_id AS actorUserId FROM discord_label_role_jobs WHERE installation_id = 'primary' AND status IN ('pending', 'running') AND next_attempt_at <= ? AND (lease_token IS NULL OR lease_expires_at <= ?) AND (? IS NULL OR id = ?) ORDER BY created_at LIMIT 1").bind(now, now, targetJobId ?? null, targetJobId ?? null).first<{ id: string; labelId: string; guildId: string; roleId: string; sourceFingerprint: string; actorUserId?: string }>();
@@ -50,8 +53,9 @@ export async function processDiscordLabelRoleJobs(env: Env, targetJobId?: string
   const claim = await db.prepare("UPDATE discord_label_role_jobs SET status = 'running', lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE installation_id = 'primary' AND id = ? AND status IN ('pending', 'running') AND (lease_token IS NULL OR lease_expires_at <= ?)").bind(lease, leaseExpires, now, job.id, now).run();
   if ((claim.meta?.changes ?? 0) !== 1) return "none";
   let nextAttempt = new Date().toISOString();
+  let config: ProviderConfiguration | undefined;
   try {
-    const config = await discordConfiguration(env); const mapping = await discordLabelMapping(db, job.labelId);
+    config = await discordConfiguration(env); const mapping = await discordLabelMapping(db, job.labelId);
     if (config.guildId !== job.guildId || mapping.roleId !== job.roleId || (await discordLabelSource(db, mapping, config.guildId)).sourceFingerprint !== job.sourceFingerprint) {
       await db.prepare("UPDATE discord_label_role_jobs SET status = 'stale', lease_token = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE installation_id = 'primary' AND id = ? AND lease_token = ?").bind(new Date().toISOString(), new Date().toISOString(), job.id, lease).run();
       if (job.actorUserId) await writeAudit(db, { userId: job.actorUserId, role: "admin", expiresAt: 0 }, "discord.label_role_sync_stale", "member_label", job.labelId, { jobId: job.id, roleId: job.roleId });
@@ -71,6 +75,11 @@ export async function processDiscordLabelRoleJobs(env: Env, targetJobId?: string
       }
     }
   } catch (error) {
+    if (!config) {
+      // A refusal by the scheduler's budget is not a configuration problem: it ends the slice as usual.
+      if (error instanceof SchedulerBudgetError) throw error;
+      if (await holdForDiscordConfiguration(env, db, job.id, lease, error)) return "held";
+    }
     if (error instanceof DiscordRateLimitError) nextAttempt = new Date(Date.now() + error.retryAfterMs).toISOString();
     else {
       await db.prepare("UPDATE discord_label_role_jobs SET status = 'partial', lease_token = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE installation_id = 'primary' AND id = ? AND lease_token = ?").bind(new Date().toISOString(), new Date().toISOString(), job.id, lease).run();
@@ -87,6 +96,36 @@ export async function processDiscordLabelRoleJobs(env: Env, targetJobId?: string
   return "ran";
 }
 /**
+ * N19: how a role job waits when the Discord configuration is there but cannot be read right now. Credentials that
+ * can't be read wait out the 15 minutes the Discord calendar queue holds for the same refusal; a failed read of the
+ * settings (a D1 error) waits a minute. A job already waiting also keeps waiting while Discord is saved again but not yet
+ * verified, so replacing the credentials does not end it. Discord turned off, never verified, removed, or an unusable
+ * integration key end the job as before, with the reason on each member.
+ */
+const DISCORD_LABEL_ROLE_READ_RETRY_MS = 60_000;
+/**
+ * At most this many holds, then the job ends as partial with the reason, so it never waits for ever: with credentials
+ * that can't be read that is an hour, the longest backoff the calendar queues use. Each hold counts one attempt on
+ * every pending member, and the reason is stored on them so View sync can say why the sync is waiting.
+ */
+export const DISCORD_LABEL_ROLE_HOLD_LIMIT = 4;
+/** The reason a held member shows for a failed read of the Discord settings. */
+const DISCORD_SETTINGS_UNREAD = "LancerLogin could not read the Discord settings. It will try again in a minute.";
+async function holdForDiscordConfiguration(env: Env, db: D1Database, jobId: string, lease: string, error: unknown): Promise<boolean> {
+  const unreadable = error instanceof IntegrationUnreadableError; const transient = !(error instanceof HttpError);
+  const holds = Number((await db.prepare("SELECT MAX(attempts) AS holds FROM discord_label_role_job_items WHERE installation_id = 'primary' AND job_id = ? AND status = 'pending'").bind(jobId).first<{ holds: number | null }>())?.holds ?? 0);
+  let awaitingVerification = false;
+  if (!unreadable && !transient && holds > 0 && error instanceof HttpError && error.status === 503) { const record = await integrationRecord(env, "discord").catch(() => null); awaitingVerification = Boolean(record && record.enabled !== 0 && !record.verifiedAt); }
+  if (!(unreadable || transient || awaitingVerification) || holds >= DISCORD_LABEL_ROLE_HOLD_LIMIT) return false;
+  const reason = transient ? DISCORD_SETTINGS_UNREAD : (error as Error).message.slice(0, 300); const at = new Date().toISOString();
+  const until = new Date(Date.now() + (transient ? DISCORD_LABEL_ROLE_READ_RETRY_MS : DISCORD_CALENDAR_HOLD_MS)).toISOString();
+  await db.batch([
+    db.prepare("UPDATE discord_label_role_job_items SET attempts = attempts + 1, last_error = ? WHERE installation_id = 'primary' AND job_id = ? AND status = 'pending' AND EXISTS (SELECT 1 FROM discord_label_role_jobs WHERE installation_id = 'primary' AND id = ? AND lease_token = ?)").bind(reason, jobId, jobId, lease),
+    db.prepare("UPDATE discord_label_role_jobs SET status = 'pending', lease_token = NULL, lease_expires_at = NULL, next_attempt_at = ?, updated_at = ? WHERE installation_id = 'primary' AND id = ? AND lease_token = ?").bind(until, at, jobId, lease),
+  ]);
+  return true;
+}
+/**
  * The scheduled label job: queued role changes first, then the two-way check.
  *
  * Role changes come first so the check can never use up the budget a queued job needs. With several two-way labels the
@@ -98,6 +137,8 @@ export async function processDiscordLabelRoleJobs(env: Env, targetJobId?: string
 export async function processDiscordLabelRoles(env: Env): Promise<void> {
   const steps = env.schedulerPass?.steps === true;
   const roleJob = await processDiscordLabelRoleJobs(env);
+  // The two-way check needs the same configuration, so it waits too.
+  if (roleJob === "held") return;
   if (roleJob === "deferred" || (roleJob === "ran" && steps)) { passMore(env); return; }
   const queued = await processDiscordTwoWayLabels(env);
   if (!queued) return;

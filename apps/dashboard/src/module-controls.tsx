@@ -31,7 +31,7 @@ function RepositoryOnlyModuleRow({ packages, id }: { packages: ModulePackages; i
   </div>;
 }
 
-export function ModuleSettings({ snapshot, onChanged, selection = false }: { snapshot?: ModulePlatformSnapshot; onChanged: () => void; selection?: boolean }) {
+export function ModuleSettings({ snapshot, onChanged, userId, selection = false }: { snapshot?: ModulePlatformSnapshot; onChanged: () => void; /** The signed-in Admin, who alone acts on their own wish to turn an added module on. */ userId: string; selection?: boolean }) {
   const [stored, setStored] = useState(snapshot);
   const [draft, setDraft] = useState<string[]>(() => initialDraft(snapshot));
   const [confirmEmpty, setConfirmEmpty] = useState(false);
@@ -40,7 +40,7 @@ export function ModuleSettings({ snapshot, onChanged, selection = false }: { sna
   const [notice, setNotice] = useState<Notice>();
   const id = useId();
   // Settings > Modules also lists where each module comes from and its committed changes; first-run selection does not.
-  const packages = useModulePackages(!selection);
+  const packages = useModulePackages(!selection, userId);
   const reviewPanel = useRef<HTMLElement>(null);
   const loadedKey = useRef(serverKey(snapshot));
   // Background refreshes replace the snapshot object; only a server-side change resets the draft and open review.
@@ -82,17 +82,17 @@ export function ModuleSettings({ snapshot, onChanged, selection = false }: { sna
     } catch (error) { setNotice({ tone: "error", text: `${(error as Error).message} Reload the page before trying again.` }); }
     finally { setBusy(false); }
   }
-  // A module this browser added turns on once the update that installed it is verified and this page runs its code:
+  // A module this Admin added in this browser turns on once the update that installed it is verified and this page runs its code:
   // once, through the same save as the switch. If it cannot be turned on, the Admin is told and it stays off.
   const enabling = useRef(false);
   useEffect(() => {
     if (selection || !stored || busy || enabling.current || !packages.cardStatus) return;
-    const due = duePendingEnables(readPendingEnables(), packages.cardStatus.latestCompletedRequest ?? undefined, pageLoadedAt, readStorage("session", autoReloadKey));
+    const due = duePendingEnables(readPendingEnables(userId), packages.cardStatus.latestCompletedRequest ?? undefined, pageLoadedAt, readStorage("session", autoReloadKey));
     // A failed update installed nothing: the wish waits for the next update this tab starts with the same addition.
-    for (const item of due.filter((entry) => entry.action === "retry")) releasePendingEnable(item.entry.moduleId);
+    for (const item of due.filter((entry) => entry.action === "retry")) releasePendingEnable(userId, item.entry.moduleId);
     const next = due.find((entry) => entry.action === "enable");
     if (!next) return;
-    forgetPendingEnable(next.entry.moduleId);
+    forgetPendingEnable(userId, next.entry.moduleId);
     void enableAdded(next.entry.moduleId);
   }, [stored, packages.cardStatus, busy]);
   async function enableAdded(moduleId: string) {

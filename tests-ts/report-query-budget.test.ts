@@ -1,6 +1,6 @@
 // quick-check: covers apps/api/src/report-builder.ts
 // The D1 queries one uncached report run makes in a Core build, for every dataset, against the Free plan's 50 per
-// invocation. tests-ts/report-query-budget-composed.test.ts runs the same budget with Outreach and Guest Visits composed.
+// invocation. The Guest Visits plugin's core-tests/tests-ts/report-query-budget-composed.test.ts runs the same budget with both plugins composed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../apps/api/src/index.ts";

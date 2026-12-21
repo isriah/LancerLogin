@@ -8,7 +8,7 @@ import { deliverScan, type AttendanceScan, type DiscordCodeScan, type SendOutcom
 import { displayForAttendance, displayForAttendanceError, displayForCodeScan, displayForScanFate, flowReducer, moduleNoticeBox, type Flow } from "../apps/dashboard/src/web-kiosk/kiosk-flow.ts";
 import { closesOnTap, kioskState } from "../apps/kiosk/src/kiosk-presentation.mjs";
 import { createMemoryQueue } from "../apps/dashboard/src/web-kiosk/kiosk-store.ts";
-import { createMemoryRefusedStore, createScanSync } from "../apps/dashboard/src/web-kiosk/kiosk-sync.ts";
+import { createMemoryRefusedStore, createScanSync, scanIsLive } from "../apps/dashboard/src/web-kiosk/kiosk-sync.ts";
 
 const noMeeting = { error: "No meeting is accepting attendance scans at this time", code: "no_eligible_meeting" };
 // Each refusal body as the Worker sends it, and the screen it leads to.
@@ -124,4 +124,33 @@ test("typing during a module's notice starts the next member's entry; other resu
   assert.deepEqual(flowReducer(notice, { type: "key", key: "4" }), { step: "entry", text: "4" } satisfies Flow);
   const plain = { step: "result", display: kioskState("goodbye") } as Flow;
   assert.equal(flowReducer(plain, { type: "key", key: "4" }), plain);
+});
+
+// N32: the web kiosk asks for module checks only on a scan whose answer the member will see, and a module's refusal is
+// the answer shown, never a scan kept for review.
+test("a module's refusal is not kept for review, through the queue or settled straight away", async () => {
+  const body = { error: "Finish your chore first", code: "module_check_out_refused", reason: "module_refused", moduleId: "chores", title: "Finish your chore first", lines: ["Sweep the shop floor"], member: { displayName: "Test Student A" } };
+  const queue = createMemoryQueue(); const refused = createMemoryRefusedStore();
+  const sync = createScanSync({ queue, refused, send: async () => answer(body), now: () => Date.parse("2026-11-19T02:00:00.000Z") });
+  const scan = { eventId: "event-m1", memberId: "1001", occurredAt: "2026-11-19T02:00:00.000Z", pairingId: "pairing-1", queuedAt: "2026-11-19T02:00:00.000Z" };
+  await sync.enqueue(scan);
+  assert.deepEqual(await sync.sync(), { delivered: 0, pending: 0 });
+  assert.equal(displayForScanFate(sync.fate("event-m1")!, member).id, "scan_notice");
+  assert.deepEqual(await sync.refusedScans(), []);
+  await sync.settle({ ...scan, eventId: "event-m2" }, await answer(body));
+  assert.deepEqual(await sync.refusedScans(), []);
+  // Any other refusal is still kept.
+  await sync.settle({ ...scan, eventId: "event-m3" }, await answer(noMeeting));
+  assert.deepEqual((await sync.refusedScans()).map((item) => item.eventId), ["event-m3"]);
+});
+
+test("only a scan sent within two seconds of being taken asks for module checks", async () => {
+  const taken = Date.parse("2026-11-19T02:00:00.000Z");
+  assert.deepEqual([0, 2_000, 2_001, 60_000, -1].map((later) => scanIsLive("2026-11-19T02:00:00.000Z", taken + later)), [true, true, false, false, false]);
+  assert.equal(scanIsLive("not a date", taken), false);
+  const screen = await readFile("apps/dashboard/src/web-kiosk/attendance-screen.tsx", "utf8");
+  // The queue sender decides per scan; a PIN scan and a Discord code scan are always sent while the member waits.
+  assert.match(screen, /scanIsLive\(queuedAt, Date\.now\(\)\) \? \{ moduleChecks: true as const \} : \{\}/);
+  assert.match(screen, /rescanSupported: true, pin, moduleChecks: true \}/);
+  assert.match(screen, /discordCode: code,[^\n]*rescanSupported: true, moduleChecks: true \}/);
 });

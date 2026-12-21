@@ -213,7 +213,7 @@ export async function configureModulePlatform(db: ModuleDatabase, actorUserId: s
         .bind(generation, installationId, module.id, module.generation, generation),
     ]),
     ...(disablingAttendance ? [
-      db.prepare(`UPDATE kiosks SET active=0,token_hash=lower(hex(randomblob(32))) WHERE installation_id=?
+      db.prepare(`UPDATE kiosks SET active=0,token_hash=lower(hex(randomblob(32))),fingerprint_link_review=NULL WHERE installation_id=?
         AND EXISTS(SELECT 1 FROM platform_modules m JOIN platform_module_epochs e ON e.installation_id=m.installation_id AND e.module_id=m.module_id AND e.generation=m.generation
           WHERE m.installation_id=kiosks.installation_id AND m.module_id='attendance' AND m.generation=? AND m.phase='retained')`).bind(installationId, attendance.generation),
       db.prepare(`UPDATE pairing_codes SET expires_at=? WHERE installation_id=?

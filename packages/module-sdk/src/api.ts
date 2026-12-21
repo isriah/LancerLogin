@@ -13,6 +13,7 @@ export type {
   ModuleLifecycleContext,
   ModulePrincipal,
   ModuleRole,
+  // From SDK 1.18.0: `respondReadOnly` on the route context, for a request that changed nothing (it wakes no job).
   ModuleRouteContext,
   ModuleRouteHandler,
   ModuleSetupBinding,
@@ -67,6 +68,9 @@ export { installationTimeZone } from "../../../apps/api/src/core-installation-pr
 // From SDK 1.11.0: every roster label, including empty ones, and a module's reporting start date (Attendance's with
 // "attendance"). Report datasets can use another module's date with `baselineModule`.
 export { listLabels, type RosterLabel } from "../../../apps/api/src/core-roster-projection.ts";
+// From SDK 1.19.0: find active members by a member ID someone typed, as Core does: case ignored, the current holder of an ID
+// wins, and a former ID (kept when an Admin changes a member's ID) still finds its member.
+export { activeRosterIdentitiesByTypedIds, activeRosterIdentityByTypedId, type TypedRosterIdentity } from "../../../apps/api/src/core-roster-projection.ts";
 export { reportingStartDate } from "../../../apps/api/src/core-installation-projection.ts";
 // From SDK 1.10.0: which roster member is which Notion account, from Core's people matching (Settings > Integrations > Notion).
 // Read-only and local: no Notion request. Returns undefined until an Admin has verified a People database.

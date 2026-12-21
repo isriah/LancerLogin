@@ -41,6 +41,8 @@ function validEvent(value) {
 
 function rejectionRecord(event, result) {
   return { eventId: event.eventId, memberId: event.memberId, occurredAt: event.occurredAt,
+    // The roster member the scan was for (ledger N34 a): the typed ID alone may name someone else by the time it is reviewed.
+    ...(typeof event.rosterId === "string" ? { rosterId: event.rosterId } : {}),
     ...(event.meetingId ? { meetingId: event.meetingId } : {}),
     ...(event.pairingId ? { pairingId: event.pairingId } : {}),
     ...(event.clock ? { clock: { ...event.clock } } : {}),

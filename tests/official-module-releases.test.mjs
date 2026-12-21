@@ -14,17 +14,20 @@ function github({ releases = [release("v1.5.0"), release("v1.6.0"), release("v1.
   const get = async (url) => {
     calls.push(url); const { origin, pathname, searchParams } = new URL(url);
     assert.equal(origin, "https://api.github.com");
-    assert.ok(pathname.startsWith("/repos/example/lancerlogin-outreach/"), pathname);
+    assert.ok(pathname === "/repos/example/lancerlogin-outreach" || pathname.startsWith("/repos/example/lancerlogin-outreach/"), pathname);
     const path = pathname.slice("/repos/example/lancerlogin-outreach".length);
     if (fail(path)) throw new Error("provider_request_failed");
+    if (path === "") return { full_name: "example/lancerlogin-outreach" };
     if (path === "/releases") return releases;
     if (path === "/tags") return Object.entries(tags).map(([name, sha]) => ({ name, commit: { sha } }));
     if (path.startsWith("/compare/")) return { status: compare };
     const byTag = /^\/releases\/tags\/(.+)$/.exec(path);
-    if (byTag) { const found = releases.find((item) => item.tag_name === decodeURIComponent(byTag[1])); if (!found) throw new Error("provider_request_failed"); return found; }
+    // What GitHub answers for something that is not there: 404.
+    const missing = () => Object.assign(new Error("provider_request_failed"), { status: 404 });
+    if (byTag) { const found = releases.find((item) => item.tag_name === decodeURIComponent(byTag[1])); if (!found) throw missing(); return found; }
     const commit = /^\/commits\/(.+)$/.exec(path);
-    if (commit) { const sha = tags[decodeURIComponent(commit[1])]; if (!sha) throw new Error("provider_request_failed"); return { sha }; }
-    if (path === "/contents/package.json") { const found = packages[searchParams.get("ref")]; if (!found) throw new Error("provider_request_failed"); return { encoding: "base64", content: Buffer.from(JSON.stringify(found)).toString("base64") }; }
+    if (commit) { const sha = tags[decodeURIComponent(commit[1])]; if (!sha) throw missing(); return { sha }; }
+    if (path === "/contents/package.json") { const found = packages[searchParams.get("ref")]; if (!found) throw missing(); return { encoding: "base64", content: Buffer.from(JSON.stringify(found)).toString("base64") }; }
     throw new Error(`unexpected ${path}`);
   };
   return { get, calls };
@@ -46,7 +49,7 @@ test("recorded pins are a strict list of id, github.com source, full commit and 
   assert.deepEqual(parseOfficialPins(JSON.stringify([pin("", newer)])), [pin("", newer)], "an empty tag keeps the installed commit");
   for (const bad of ["{", "{}", JSON.stringify([{ ...pin("v1.6.0", newer), extra: 1 }]), JSON.stringify([pin("v1.6.0", "abc")]), JSON.stringify([pin("1.6.0", newer)]), JSON.stringify([pin("v1.6.0-beta.1", newer)]), JSON.stringify([pin("main", newer)]),
     JSON.stringify([{ ...pin("v1.6.0", newer), source: "https://git.example.org/a/b.git" }]), JSON.stringify([{ ...pin("v1.6.0", newer), source: "https://token@github.com/a/b.git" }]), JSON.stringify([{ ...pin("v1.6.0", newer), id: "Bad Id" }]),
-    JSON.stringify([pin("v1.6.0", newer), pin("v1.6.0", newer)]), JSON.stringify(Array.from({ length: maximumReleasePins + 1 }, (_, index) => ({ ...pin("v1.6.0", newer), id: `m${index}` })))]) assert.throws(() => parseOfficialPins(bad), { message: "official_plugin_pins_invalid" }, bad);
+    JSON.stringify([pin("v1.6.0", newer), pin("v1.6.0", newer)]), JSON.stringify(Array.from({ length: maximumReleasePins + 1 }, (_, index) => ({ ...pin("v1.6.0", newer), id: `m${index}` })))]) assert.throws(() => parseOfficialPins(bad), { message: "plugin_release_pins_invalid" }, bad);
   assert.deepEqual(githubRepository(source), { owner: "example", name: "lancerlogin-outreach" });
   assert.equal(githubRepository("https://github.com/example/a/b.git"), undefined);
 });
@@ -61,7 +64,7 @@ test("the controller composes a recorded release only after checking it against 
     assert.deepEqual(await verifyOfficialPins({ official, pins, coreVersion: "2.1.0", get: quiet.get }), official);
     assert.equal(quiet.calls.length, 0);
   }
-  const refused = { message: "official_plugin_pin_invalid" };
+  const refused = { message: "plugin_release_pin_invalid" };
   // A commit that is not the tag's commit, as a fork's commit would be.
   await assert.rejects(verifyOfficialPins({ official, pins: [pin("v1.6.0", "d".repeat(40))], coreVersion: "2.1.0", get }), refused);
   // A draft, a prerelease or a mutable release.
@@ -101,7 +104,7 @@ test("a pin without a tag keeps the installed commit when it is a published rele
   assert.deepEqual(await verifyOfficialPins({ official, pins: [pin("", "d".repeat(40))], coreVersion: "2.1.0", get, log: (line) => lines.push(line) }), official);
   assert.match(lines.join("\n"), /installed commit is not a release/);
   // The release behind the installed commit is checked like any other.
-  await assert.rejects(verifyOfficialPins({ official, pins: [pin("", newer)], coreVersion: "2.1.0", get: github({ releases: [release("v1.6.0", { immutable: false })] }).get }), { message: "official_plugin_pin_invalid" });
+  await assert.rejects(verifyOfficialPins({ official, pins: [pin("", newer)], coreVersion: "2.1.0", get: github({ releases: [release("v1.6.0", { immutable: false })] }).get }), { message: "plugin_release_pin_invalid" });
 });
 
 test("the installation workflow composes the newest release this LancerLogin can run, and the shipped commit when releases cannot be read", async () => {
@@ -205,7 +208,7 @@ test("a followed entry never goes below the commit it starts from", async () => 
 test("a recorded release of a followed entry that is not the plugin's published release stops the update before claim", async () => {
   const selection = selectionOf(followed());
   for (const fake of [github({ tags: { "v1.5.0": shipped, "v1.6.0": newest } }), github({ releases: [release("v1.6.0", { immutable: false })] }), github({ releases: [release("v1.6.0", { prerelease: true })] }), github({ releases: [release("v1.6.0", { draft: true })] })]) {
-    await assert.rejects(verifyFollowedPins({ selection, pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get }), { message: "official_plugin_pin_invalid" });
+    await assert.rejects(verifyFollowedPins({ selection, pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get }), { message: "plugin_release_pin_invalid" });
   }
   // GitHub not answering is not read as "no release": the controller stops, having changed nothing.
   await assert.rejects(verifyFollowedPins({ selection, pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: github({ fail: () => true }).get }), { message: "provider_request_failed" });
@@ -249,65 +252,77 @@ test("the commits an installation runs are read from /health as module IDs and f
   assert.deepEqual(installedCommits({ pluginCommits: { "hour-tracking": { ...good, commit: "main" }, "Bad Id": good, carpool: { ...good, commit: newer.toUpperCase() }, bare: newer, nohash: { commit: newer }, badhash: { ...good, sourceHash: source }, ok: { ...good, floor: "main", source } } }), { ok: good });
 });
 
-test("a failed GitHub read composes the installed commit, in the installation workflow and in an update, for official and followed plugins", async () => {
+test("a failed GitHub read never sends a plugin back, and never composes an installed release unchecked: the run stops instead", async () => {
   const lines = []; const log = (line) => lines.push(line);
   // The installation runs v1.6.0; the release ships v1.5.0 and the followed entry starts from it. GitHub is down, rate
-  // limited, or the repository is gone: v1.6.0 stays. Before, each of these composed v1.5.0 or stopped the update.
-  for (const fake of [github({ fail: () => true }), gone(), github({ fail: (path) => path === "/releases" }), github({ fail: (path) => path.startsWith("/contents/") })]) {
-    assert.deepEqual((await followOfficialReleases({ official, coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) })).modules, [{ id: "hour-tracking", source, commit: newer }]);
-    assert.deepEqual(await followSelectionReleases({ selection: selectionOf(followed()), coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }]);
-    // An update whose request recorded v1.7.0's predecessor, or nothing at all: it is not stopped, and not sent back.
+  // limited, or the repository is gone: v1.5.0 would take it back, and v1.6.0 cannot be checked as a release again
+  // (N53 e). The installation workflow and a dashboard update both stop before any change.
+  for (const [index, fake] of [github({ fail: () => true }), gone(), github({ fail: (path) => path === "/releases" }), github({ fail: (path) => path.startsWith("/contents/") })].entries()) {
+    await assert.rejects(followOfficialReleases({ official, coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) }), { message: "plugin_installed_unreadable" });
+    await assert.rejects(followSelectionReleases({ selection: selectionOf(followed()), coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) }), { message: "plugin_installed_unreadable" });
+    // Only the release list fails: an update, which reads the recorded and installed releases by tag, checks and keeps v1.6.0.
+    if (index === 2) {
+      assert.deepEqual((await verifyOfficialPins({ official, pins: [], coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) })).modules, [{ id: "hour-tracking", source, commit: newer }]);
+      continue;
+    }
     for (const pins of [[pin("v1.6.0", newer)], [pin("", newer)], []]) {
-      assert.deepEqual((await verifyOfficialPins({ official, pins, coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) })).modules, [{ id: "hour-tracking", source, commit: newer }]);
-      assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins, coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }]);
+      await assert.rejects(verifyOfficialPins({ official, pins, coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) }), (error) => error.message === "provider_request_failed", JSON.stringify(pins));
+      await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins, coreVersion: "2.1.0", get: fake.get, log, installed: running(newer) }), (error) => error.message === "provider_request_failed", JSON.stringify(pins));
     }
   }
-  assert.match(lines.join("\n"), /GitHub could not be read for it; composing the installed commit b{40}/);
-  // A recorded release that needs GitHub and cannot get it never fails the update when something is installed.
-  assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.7.0", newest)], coreVersion: "2.2.0", get: gone().get, log, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }]);
+  assert.match(lines.join("\n"), /GitHub could not be read for it, so the installed commit b{40} cannot be checked as a release/);
+  // The installation runs the floor itself: that needs no check, so the same failures keep it and the run goes on.
+  for (const fake of [github({ fail: () => true }), gone()]) {
+    assert.deepEqual((await followOfficialReleases({ official, coreVersion: "2.1.0", get: fake.get, log, installed: running(shipped) })).modules, official.modules);
+    assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, log, installed: running(shipped) }), []);
+  }
   // Nothing installed (a new installation, or /health unreadable): today's behaviour, the floor or a stopped update.
   assert.deepEqual((await followOfficialReleases({ official, coreVersion: "2.1.0", get: gone().get, log })).modules, official.modules);
   await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: gone().get, log, installed: {} }), { message: "provider_request_failed" });
 });
 
-test("a keep pin for the commit the installation runs needs no lookup, however many tags the repository has", async () => {
+test("a keep pin for the commit the installation runs needs no tag list, however many tags the repository has", async () => {
   // More than 100 tags: the installed commit's tag is not on the first page, which once sent the plugin to its floor.
-  const many = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`v0.${index}.0`, index.toString(16).padStart(40, "0")]));
+  // Its release is found by its package.json version and checked like a recorded one (N53 e).
+  const many = { ...Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`v0.${index}.0`, index.toString(16).padStart(40, "0")])), "v1.6.0": newer };
   const fake = github({ tags: many });
   assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("", newer)], coreVersion: "2.1.0", get: fake.get, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }]);
   assert.deepEqual((await verifyOfficialPins({ official, pins: [pin("", newer)], coreVersion: "2.1.0", get: fake.get, installed: running(newer) })).modules, [{ id: "hour-tracking", source, commit: newer }]);
-  assert.equal(fake.calls.length, 0, "the running commit is composed as it is");
-  // The same for a tagged pin of the running commit.
+  assert.ok(!fake.calls.some((url) => url.includes("/tags?")), "no tag list is read");
+  assert.ok(fake.calls.some((url) => url.endsWith("/releases/tags/v1.6.0")));
+  // A tagged pin of the running commit is checked as any recorded release.
   assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }]);
-  assert.equal(fake.calls.length, 0);
 });
 
 test("a release older than the installed commit is never composed; a newer one still passes every check", async () => {
   const lines = []; const log = (line) => lines.push(line);
-  // The installation runs v1.7.0 (it was on a newer LancerLogin track, or was updated by hand). This release can only
-  // run v1.6.0, which the request recorded and the workflow would resolve: v1.7.0 is kept, since it does run here.
-  const runsAll = github({ packages: { [shipped]: pkg("1.5.0"), [newer]: pkg("1.6.0"), [newest]: pkg("1.7.0") }, releases: [release("v1.5.0"), release("v1.6.0")] });
+  // The installation runs v1.7.0 (it was on a newer LancerLogin track, or was updated by hand), and the request recorded
+  // v1.6.0: v1.7.0 is kept, since it does run here and is a published, immutable release (checked again, N53 e).
+  const runsAll = github({ packages: { [shipped]: pkg("1.5.0"), [newer]: pkg("1.6.0"), [newest]: pkg("1.7.0") }, releases: [release("v1.5.0"), release("v1.6.0"), release("v1.7.0")] });
   assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: runsAll.get, log, installed: running(newest) }), [{ id: "hour-tracking", source, commit: newest }]);
   assert.deepEqual(await followSelectionReleases({ selection: selectionOf(followed()), coreVersion: "2.1.0", get: runsAll.get, log, installed: running(newest) }), [{ id: "hour-tracking", source, commit: newest }]);
   assert.deepEqual((await followOfficialReleases({ official, coreVersion: "2.1.0", get: runsAll.get, log, installed: running(newest) })).modules, [{ id: "hour-tracking", source, commit: newest }]);
-  assert.match(lines.join("\n"), /already runs c{40}, which is not older than v1\.6\.0; composing the installed commit/);
+  assert.match(lines.join("\n"), /already runs v1\.7\.0 at c{40}, which is not older than v1\.6\.0; composing the installed commit/);
   // No pin at all (a preparation whose lookup threw): the installed commit, not the commit the entry starts from.
   assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [], coreVersion: "2.1.0", get: runsAll.get, log, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }]);
   assert.deepEqual((await verifyOfficialPins({ official, pins: [], coreVersion: "2.1.0", get: runsAll.get, log, installed: running(newer) })).modules, [{ id: "hour-tracking", source, commit: newer }]);
   // A newer release is composed, after the tag and immutability checks, which still gate any commit that is not installed.
   assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: github().get, log, installed: running(shipped) }), [{ id: "hour-tracking", source, commit: newer }]);
   for (const fake of [github({ tags: { "v1.5.0": shipped, "v1.6.0": newest } }), github({ releases: [release("v1.6.0", { immutable: false })] })]) {
-    await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, log, installed: running(shipped) }), { message: "official_plugin_pin_invalid" });
+    await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, log, installed: running(shipped) }), { message: "plugin_release_pin_invalid" });
   }
   // A floor that is newer than the installed commit is composed: a release that ships a newer official plugin, or an
   // entry the Admin moved forward.
   assert.deepEqual((await verifyOfficialPins({ official: { ...official, modules: [{ id: "hour-tracking", source, commit: newer }] }, pins: [], coreVersion: "2.1.0", get: github().get, log, installed: running(shipped) })).modules, [{ id: "hour-tracking", source, commit: newer }]);
-  // The same version at two commits: GitHub's comparison decides, and anything but "the choice contains the installed
-  // commit" keeps the installed one.
+  // The same version at two commits: GitHub's comparison decides. When the choice contains the installed commit, the
+  // choice is composed. Otherwise the installed commit is not older, but it is not the v1.6.0 release either (that tag
+  // resolves to the choice), so it is not composed again unchecked and the run stops (N53 e).
   const sibling = "d".repeat(40);
-  for (const [compare, expected] of [["behind", newer], ["ahead", sibling], ["diverged", sibling], [null, sibling]]) {
+  for (const compare of ["behind", "ahead", "diverged", null]) {
     const fake = github({ packages: { [shipped]: pkg("1.5.0"), [newer]: pkg("1.6.0"), [sibling]: pkg("1.6.0") }, compare });
-    assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, log, installed: running(sibling) }), [{ id: "hour-tracking", source, commit: expected }], String(compare));
+    const run = verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, log, installed: running(sibling) });
+    if (compare === "behind") assert.deepEqual(await run, [{ id: "hour-tracking", source, commit: newer }]);
+    else await assert.rejects(run, { message: "plugin_installed_unverified" }, String(compare));
   }
 });
 
@@ -412,7 +427,142 @@ test("the floor changed, a commit is installed and GitHub fails: a dashboard upd
     assert.deepEqual(await followSelectionReleases({ selection: selectionOf(followed(newer)), coreVersion: "2.2.0", get: down().get, installed }), []);
     assert.match(lines.join("\n"), /its floor changed since the installed commit was composed; composing the commit this release ships with/);
   }
-  // With the floor known (the release ships the commit the build was composed above), the same failure keeps the
-  // installed commit and the update goes on.
-  assert.deepEqual((await verifyOfficialPins({ official, pins: [pin("v1.7.0", newest)], coreVersion: "2.2.0", get: down().get, installed: running(newest, shipped) })).modules, [{ id: "hour-tracking", source, commit: newest }]);
+  // With the floor known (the release ships the commit the build was composed above), the same failure still stops the
+  // update: v1.7.0 cannot be checked as a release again (N53 e). It goes on once GitHub answers.
+  await assert.rejects(verifyOfficialPins({ official, pins: [pin("v1.7.0", newest)], coreVersion: "2.2.0", get: down().get, installed: running(newest, shipped) }), { message: "provider_request_failed" });
+  assert.deepEqual((await verifyOfficialPins({ official, pins: [pin("v1.7.0", newest)], coreVersion: "2.2.0", get: github().get, installed: running(newest, shipped) })).modules, [{ id: "hour-tracking", source, commit: newest }]);
+});
+
+// N53 (e): the installed commit is composed again only as the floor or as a checked release.
+test("an installed commit kept above the choice passes the tag and immutable-release checks, or the run stops before any change", async () => {
+  // The installation runs v1.7.0 above the recorded v1.6.0, and this release can run both.
+  const hub = (extra = {}) => github({ packages: { [shipped]: pkg("1.5.0"), [newer]: pkg("1.6.0"), [newest]: pkg("1.7.0") }, ...extra });
+  const checked = hub();
+  assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: checked.get, installed: running(newest) }), [{ id: "hour-tracking", source, commit: newest }]);
+  assert.ok(checked.calls.some((url) => url.endsWith("/releases/tags/v1.7.0")) && checked.calls.some((url) => url.endsWith("/commits/v1.7.0")), "the installed release is checked like a recorded one");
+  // A keep pin for the commit the installation runs is checked too, by its version rather than a page of tags.
+  const kept = hub();
+  assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("", newest)], coreVersion: "2.1.0", get: kept.get, installed: running(newest) }), [{ id: "hour-tracking", source, commit: newest }]);
+  assert.ok(!kept.calls.some((url) => url.includes("/tags?")), "no tag list is read");
+  // Its release is mutable, its tag points elsewhere, or there is no such release: never composed unchecked, and the
+  // older choice is not composed either. The dashboard update and the installation workflow both stop.
+  const missing = (fake) => ({ ...fake, get: async (url) => { if (url.endsWith("/releases/tags/v1.7.0")) throw Object.assign(new Error("provider_request_failed"), { status: 404 }); return fake.get(url); } });
+  for (const [label, fake] of [["mutable", hub({ releases: [release("v1.5.0"), release("v1.6.0"), release("v1.7.0", { immutable: false })] })], ["moved tag", hub({ tags: { "v1.5.0": shipped, "v1.6.0": newer, "v1.7.0": "d".repeat(40) } })], ["no release", missing(hub())]]) {
+    const unverified = { message: "plugin_installed_unverified" };
+    await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, installed: running(newest) }), unverified, label);
+    await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("", newest)], coreVersion: "2.1.0", get: fake.get, installed: running(newest) }), unverified, `${label}, keep pin`);
+    await assert.rejects(verifyOfficialPins({ official, pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, installed: running(newest) }), unverified, `${label}, official`);
+    // The installation workflow resolves the newest release itself, which skips a mutable v1.7.0 and keeps the installed one.
+    if (label === "mutable") await assert.rejects(followSelectionReleases({ selection: selectionOf(followed()), coreVersion: "2.1.0", get: fake.get, installed: running(newest) }), unverified, `${label}, workflow`);
+  }
+  // GitHub failing: the installed commit cannot be checked. A dashboard update stops with the provider failure, the
+  // installation workflow with its own code; neither composes it unchecked nor anything older.
+  const down = github({ fail: () => true });
+  await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: down.get, installed: running(newer) }), { message: "provider_request_failed" });
+  await assert.rejects(followOfficialReleases({ official, coreVersion: "2.1.0", get: down.get, installed: running(newer) }), { message: "plugin_installed_unreadable" });
+  // The floor itself needs no check: an installation that runs it keeps it when GitHub fails, as before.
+  assert.deepEqual((await verifyOfficialPins({ official, pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: down.get, installed: running(shipped) })).modules, official.modules);
+  assert.deepEqual((await followOfficialReleases({ official, coreVersion: "2.1.0", get: down.get, installed: running(shipped) })).modules, official.modules);
+});
+
+// N53 (d): a /health that may predate the last deployment.
+test("a stale installed commit is never composed when GitHub cannot be read: the update stops before claim", async () => {
+  // A module update just moved the plugin to v1.6.0, and its request recorded that (a keep pin). /health is still
+  // answered by the deployment before, which ran the floor v1.5.0. GitHub is down.
+  const stale = { "hour-tracking": { ...running(shipped)["hour-tracking"], stale: true } };
+  const down = () => github({ fail: () => true });
+  for (const pins of [[pin("", newer)], [pin("v1.6.0", newer)]]) {
+    await assert.rejects(verifyOfficialPins({ official, pins, coreVersion: "2.1.0", get: down().get, installed: stale }), { message: "provider_request_failed" }, JSON.stringify(pins));
+    await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins, coreVersion: "2.1.0", get: down().get, installed: stale }), { message: "provider_request_failed" }, JSON.stringify(pins));
+  }
+  // The same answer from a current /health keeps the floor, as before.
+  assert.deepEqual((await verifyOfficialPins({ official, pins: [pin("", newer)], coreVersion: "2.1.0", get: down().get, installed: running(shipped) })).modules, official.modules);
+});
+
+// N53 (f): the public /health lists only official plugins; every plugin's commit is in the Worker's settings.
+test("every composed plugin's commit is recorded in the Worker's settings and read back from them", async () => {
+  const { pluginCommitVariables, pluginCommitsFromSettings, composedPluginSources, recordPluginCommits, pluginCommitsPerVariable } = await import("../scripts/official-module-releases.mjs");
+  const third = "https://github.com/example/private-plugin.git";
+  const sources = { "hour-tracking": { source, commit: newer, official: true, floor: shipped }, "private-plugin": { source: third, commit: newest, selected: true } };
+  const variables = pluginCommitVariables(sources);
+  assert.deepEqual(Object.keys(variables), ["PLUGIN_COMMITS_1"]);
+  assert.doesNotMatch(JSON.stringify(variables), /https?:|\.git\b/, "no source is recorded, only its hash");
+  const bindings = Object.entries(variables).map(([name, text]) => ({ name, type: "plain_text", text }));
+  const read = pluginCommitsFromSettings([{ name: "DB", type: "d1", id: "x" }, ...bindings]);
+  assert.deepEqual(installedCommits({ pluginCommits: read }), { "hour-tracking": { commit: newer, sourceHash: sourceHash(source), floor: shipped }, "private-plugin": { commit: newest, sourceHash: sourceHash(third) } });
+  // No plugins still records the variable, so "nothing installed" is told from a Worker deployed before them.
+  assert.deepEqual(pluginCommitsFromSettings(Object.entries(pluginCommitVariables({})).map(([name, text]) => ({ name, type: "plain_text", text }))), {});
+  // A full selection is split so that no variable passes Cloudflare's 5 KB limit.
+  const many = Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`${"m".repeat(60)}-${index}`, { source: `https://github.com/example/plugin-${index}.git`, commit: newer, selected: true, floor: shipped }]));
+  const split = pluginCommitVariables(many);
+  assert.equal(Object.keys(split).length, Math.ceil(40 / pluginCommitsPerVariable));
+  for (const text of Object.values(split)) assert.ok(new TextEncoder().encode(text).length < 5_000);
+  assert.equal(Object.keys(pluginCommitsFromSettings(Object.entries(split).map(([name, text]) => ({ name, type: "plain_text", text })))).length, 40);
+  // A Worker deployed before them, or a variable that cannot be read: unknown, so /health is read instead.
+  for (const bad of [undefined, [], [{ name: "PLUGIN_COMMITS_2", type: "plain_text", text: "{}" }], [{ name: "PLUGIN_COMMITS_1", type: "secret_text" }], [{ name: "PLUGIN_COMMITS_1", type: "plain_text", text: "{" }], [{ name: "PLUGIN_COMMITS_1", type: "plain_text", text: "[]" }]]) assert.equal(pluginCommitsFromSettings(bad), undefined, JSON.stringify(bad));
+  // At deployment, from the module data the composition generated.
+  const { mkdtemp, mkdir, writeFile, readFile, rm } = await import("node:fs/promises"); const { join } = await import("node:path"); const { tmpdir } = await import("node:os");
+  const root = await mkdtemp(join(tmpdir(), "lancerlogin-plugin-commits-"));
+  try {
+    await mkdir(join(root, "apps/api/src/generated"), { recursive: true }); await mkdir(join(root, ".provision"));
+    const configPath = join(root, ".provision/wrangler.json");
+    await writeFile(configPath, JSON.stringify({ name: "example-api", vars: { RELEASE_VERSION: "2.1.0", PLUGIN_COMMITS_3: "{}" } }));
+    // Without generated module data nothing is recorded.
+    await recordPluginCommits(configPath, root);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")).vars, { RELEASE_VERSION: "2.1.0", PLUGIN_COMMITS_3: "{}" });
+    const generated = `// Generated.\nimport type { X } from "../x.ts";\n\nexport const externalModuleMigrations: readonly X[] = [];\n\nexport const externalModuleSources: Readonly<Record<string, { readonly source: string }>> = ${JSON.stringify(sources, null, 2)};\n`;
+    assert.deepEqual(composedPluginSources(generated), sources);
+    await writeFile(join(root, "apps/api/src/generated/external-module-data.ts"), generated);
+    await recordPluginCommits(configPath, root);
+    // A release deployment records its followed commits as verified (the floor, or checked releases).
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")).vars, { RELEASE_VERSION: "2.1.0", ...pluginCommitVariables(sources, { verified: true }) }, "an earlier deployment's extra variable is dropped");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// N53 review: the maintainer's decision on (e). A GitHub outage does not block a normal update: an installed commit
+// that was verified when it was installed (the floor, or recorded as verified by the deployment) is kept.
+test("a failed GitHub read keeps an installed commit its deployment recorded as verified, and stops only for one never verified", async () => {
+  const verified = { "hour-tracking": { ...running(newer)["hour-tracking"], verified: true } };
+  assert.deepEqual(installedCommits({ pluginCommits: verified }), verified, "the flag is read back");
+  for (const fake of [github({ fail: () => true }), gone()]) {
+    const lines = [];
+    assert.deepEqual((await verifyOfficialPins({ official, pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: fake.get, log: (line) => lines.push(line), installed: verified })).modules, [{ id: "hour-tracking", source, commit: newer }]);
+    assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [], coreVersion: "2.1.0", get: fake.get, installed: verified }), [{ id: "hour-tracking", source, commit: newer }]);
+    assert.deepEqual((await followOfficialReleases({ official, coreVersion: "2.1.0", get: fake.get, installed: verified })).modules, [{ id: "hour-tracking", source, commit: newer }]);
+    assert.match(lines.join("\n"), /which was verified when it was installed/);
+    // Never verified (a Worker that listed it on /health): the run stops, as before.
+    await assert.rejects(verifyOfficialPins({ official, pins: [], coreVersion: "2.1.0", get: fake.get, installed: running(newer) }), { message: "provider_request_failed" });
+    // Verified, but read from a /health that may be stale: not trusted.
+    await assert.rejects(verifyOfficialPins({ official, pins: [], coreVersion: "2.1.0", get: fake.get, installed: { "hour-tracking": { ...verified["hour-tracking"], stale: true } } }), { message: "provider_request_failed" });
+    // Composed above another floor: the installation workflow composes the moved floor, as before.
+    assert.equal((await followOfficialReleases({ official: { ...official, modules: [{ id: "hour-tracking", source, commit: "e".repeat(40) }] }, coreVersion: "2.1.0", get: fake.get, installed: verified })).modules[0].commit, "e".repeat(40));
+  }
+  // Deployments record the flag for followed commits (those with a floor) only when asked to: release deployments do.
+  const { pluginCommitVariables, pluginCommitsFromSettings } = await import("../scripts/official-module-releases.mjs");
+  const sources = { "hour-tracking": { source, commit: newer, official: true, floor: shipped }, held: { source, commit: shipped, selected: true } };
+  const read = (variables) => installedCommits({ pluginCommits: pluginCommitsFromSettings(Object.entries(variables).map(([name, text]) => ({ name, type: "plain_text", text }))) });
+  assert.equal(read(pluginCommitVariables(sources, { verified: true }))["hour-tracking"].verified, true);
+  assert.equal(read(pluginCommitVariables(sources, { verified: true })).held.verified, undefined, "a held commit has no floor and is not followed");
+  assert.equal(read(pluginCommitVariables(sources))["hour-tracking"].verified, undefined);
+});
+
+// N53 review 3: a release whose tag is not v + its package.json version.
+test("an installed release is found by its recorded tag or by the tags at its commit, not only by its package.json version", async () => {
+  // v1.6.0 was published from a commit whose package.json still says 1.5.9.
+  const hub = () => github({ packages: { [shipped]: pkg("1.5.0"), [newer]: pkg("1.5.9") } });
+  const recorded = hub();
+  assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("v1.6.0", newer)], coreVersion: "2.1.0", get: recorded.get, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }]);
+  assert.ok(!recorded.calls.some((url) => url.endsWith("/releases/tags/v1.5.9")), "the recorded tag is tried first");
+  // No tag recorded: v1.5.9 is not a release, and the tags at the commit find v1.6.0.
+  for (const pins of [[pin("", newer)], []]) {
+    const found = hub();
+    assert.deepEqual(await verifyFollowedPins({ selection: selectionOf(followed()), pins, coreVersion: "2.1.0", get: found.get, installed: running(newer) }), [{ id: "hour-tracking", source, commit: newer }], JSON.stringify(pins));
+    assert.ok(found.calls.some((url) => url.includes("/tags?")), JSON.stringify(pins));
+  }
+  // An installed commit its repository no longer holds, while the repository answers: refused for good, not reported
+  // as GitHub not answering.
+  const lost = "f".repeat(40);
+  await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("", lost)], coreVersion: "2.1.0", get: hub().get, installed: running(lost) }), { message: "plugin_installed_unverified" });
+  // The repository itself gone: GitHub not answering for it, so the usual failure path applies.
+  await assert.rejects(verifyFollowedPins({ selection: selectionOf(followed()), pins: [pin("", lost)], coreVersion: "2.1.0", get: gone().get, installed: running(lost) }), { message: "provider_request_failed" });
 });

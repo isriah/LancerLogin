@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { affectedPlugins, browserGroupsTest, buildTestClosures, changedPaths, closureChain, coverHeaders, defaultBase, defaultTests, deviceTests, executedFiles, exitCodeFor, explainPath, globPattern, literalDirectoryReads, main, referenceKeys, selectQuickChecks, slowTests, StartupError } from "../scripts/check-quick.mjs";
+import { affectedPlugins, browserGroupsTest, browserSpecHint, buildTestClosures, changedPaths, closureChain, coverHeaders, defaultBase, defaultTests, deviceTests, executedFiles, exitCodeFor, explainPath, globPattern, literalDirectoryReads, main, referenceKeys, selectQuickChecks, slowTests, StartupError } from "../scripts/check-quick.mjs";
 import { spawnSync } from "node:child_process";
 import { dropGitRepositoryVariables } from "../scripts/git-env.mjs";
 
@@ -289,14 +289,15 @@ test("pin and composition changes run each affected plugin's module gate and the
   const withComposition = new Map([...tests, ["tests-ts/module-composition.test.ts", 'import "../scripts/compose-modules.mjs";']]);
   const closures = new Map([["tests-ts/module-composition.test.ts", new Set(["scripts/official-modules.json", "scripts/compose-modules.mjs"])]]);
   const pin = selectQuickChecks({ changes: ["scripts/official-modules.json"], tests: withComposition, closures });
-  assert.deepEqual(names(pin.modules), ["carpool", "hour-tracking"]);
+  assert.deepEqual(names(pin.modules), ["carpool", "hour-tracking", "visits"]);
   assert.ok(names(pin.typescript).includes("tests-ts/module-composition.test.ts"));
   assert.deepEqual(names(pin.skipped), []);
   assert.deepEqual(affectedPlugins("tests/fixtures/carpool.modules.json"), ["carpool"]);
+  assert.deepEqual(affectedPlugins("tests/fixtures/visits.modules.json"), ["visits"]);
   assert.deepEqual(affectedPlugins("module-tests/hour-tracking.json"), ["hour-tracking"]);
   assert.deepEqual(affectedPlugins("module-tests/attendance.json"), []);
-  assert.deepEqual(affectedPlugins("scripts/test-plugin-sources.mjs"), ["carpool", "hour-tracking"]);
-  assert.deepEqual(affectedPlugins("scripts/plugin-core-tests.mjs"), ["carpool", "hour-tracking"]);
+  assert.deepEqual(affectedPlugins("scripts/test-plugin-sources.mjs"), ["carpool", "hour-tracking", "visits"]);
+  assert.deepEqual(affectedPlugins("scripts/plugin-core-tests.mjs"), ["carpool", "hour-tracking", "visits"]);
   assert.deepEqual(affectedPlugins("apps/api/src/plugin-selection.ts"), []);
   // Anything else leaves the composition suite to npm test.
   const other = selectQuickChecks({ changes: ["apps/api/src/plugin-selection.ts"], tests: withComposition, closures: new Map([["tests-ts/module-composition.test.ts", new Set(["apps/api/src/plugin-selection.ts"])]]) });
@@ -313,7 +314,7 @@ test("the text selection ignores closures, headers and the pin rule", async () =
   assert.equal(text.fallback, true);
   assert.ok(!names(text.javascript).includes("tests/attendance-service.test.mjs") && !names(text.javascript).includes("tests/foundation.test.mjs"));
   const full = selectQuickChecks({ changes: ["scripts/official-modules.json"], tests: withComposition, closures, covers });
-  assert.deepEqual(names(full.modules), ["carpool", "hour-tracking"]);
+  assert.deepEqual(names(full.modules), ["carpool", "hour-tracking", "visits"]);
   assert.ok(names(full.javascript).includes("tests/attendance-service.test.mjs") && names(full.javascript).includes("tests/foundation.test.mjs"));
   await assert.rejects(main(["--selection", "closure"]), StartupError);
 });
@@ -322,6 +323,70 @@ test("a changed slow suite is listed only as run", () => {
   const plan = selectQuickChecks({ changes: ["apps/kiosk/src/kiosk-poll.mjs", "tests/kiosk-poll-service.test.mjs"], tests });
   assert.deepEqual(names(plan.javascript), ["tests/kiosk-poll-service.test.mjs"]);
   assert.deepEqual(names(plan.skipped), []);
+});
+
+// N22 and N52: these suites read whole folders as text, so a file they never name (a new dashboard control, a new
+// migration) must still select them, and the slow workerd suite must then run rather than be reported.
+const folderRuleTests = new Map([...tests,
+  ["tests-ts/ui-control-inventory.test.ts", 'readdirSync(dashboardSource);'],
+  ["tests-ts/time-field-tab.test.ts", 'readdirSync(dashboardSource);'],
+  ["tests/dashboard-shell.test.mjs", 'readFile(shellSource);'],
+  ["tests/web-updates-workerd.test.mjs", 'startWorkerd();'],
+  ["tests/web-upgrade.test.mjs", 'runUpgrade();'],
+]);
+const dashboardRuleTests = ["tests-ts/time-field-tab.test.ts", "tests-ts/ui-control-inventory.test.ts", "tests/dashboard-shell.test.mjs"];
+const migrationRuleTests = ["tests/web-updates-workerd.test.mjs", "tests/web-upgrade.test.mjs"];
+const ran = (plan) => [...names(plan.javascript), ...names(plan.typescript)];
+
+test("a dashboard .tsx change runs the suites that read the whole dashboard source", () => {
+  for (const path of ["apps/dashboard/src/brand-new-card.tsx", "apps/dashboard/src/settings/nested-panel.tsx"]) {
+    const plan = selectQuickChecks({ changes: [path], tests: folderRuleTests });
+    for (const file of dashboardRuleTests) assert.ok(ran(plan).includes(file), `${path} runs ${file}`);
+    assert.equal(plan.fallback, false);
+    assert.ok(!plan.notes.length, plan.notes.join());
+    assert.ok(ran(plan).every((file) => !migrationRuleTests.includes(file)));
+  }
+  // Other dashboard files and other folders keep the ordinary selection.
+  for (const path of ["apps/dashboard/src/brand-new-helper.ts", "apps/dashboard/public/logo.png", "apps/kiosk/src/view.tsx"]) {
+    const plan = selectQuickChecks({ changes: [path], tests: folderRuleTests });
+    assert.ok(dashboardRuleTests.every((file) => !ran(plan).includes(file)), path);
+  }
+});
+
+test("a migration or web-updates.ts change runs the Worker update suites, the slow workerd one included", () => {
+  for (const path of ["apps/api/migrations/0999_brand_new.sql", "apps/api/src/web-updates.ts"]) {
+    const plan = selectQuickChecks({ changes: [path], tests: folderRuleTests });
+    assert.deepEqual(ran(plan).filter((file) => migrationRuleTests.includes(file)), migrationRuleTests, path);
+    assert.deepEqual(names(plan.skipped), [], path);
+    assert.ok(slowTests.has("tests/web-updates-workerd.test.mjs"));
+  }
+  for (const path of ["apps/api/src/web-updates-helper.ts", "apps/api/src/index.ts"]) {
+    const plan = selectQuickChecks({ changes: [path], tests: folderRuleTests });
+    assert.ok(migrationRuleTests.every((file) => !ran(plan).includes(file)), path);
+  }
+});
+
+test("the folder rules leave --all unchanged and name real test files", () => {
+  const plain = selectQuickChecks({ changes: [], tests: folderRuleTests, all: true });
+  const changed = selectQuickChecks({ changes: ["apps/api/migrations/0999_brand_new.sql", "apps/dashboard/src/brand-new-card.tsx"], tests: folderRuleTests, all: true });
+  assert.deepEqual(ran(changed), ran(plain));
+  assert.deepEqual(names(changed.skipped), names(plain.skipped));
+  assert.ok(names(changed.skipped).includes("tests/web-updates-workerd.test.mjs"));
+  for (const file of [...dashboardRuleTests, ...migrationRuleTests]) assert.ok(existsSync(file), file);
+});
+
+test("changed dashboard source names the browser specs that mention it", () => {
+  const specs = new Map([
+    ["tests-browser/updates-page.spec.ts", 'page.locator(".web-update-card > .web-update-notes")'],
+    ["tests-browser/web-updates.spec.ts", 'page.locator(".web-update-card")'],
+    ["tests-browser/dashboard-smoke.spec.ts", 'await page.goto("/main");'],
+  ]);
+  const hint = browserSpecHint(["apps/dashboard/src/web-update-card.tsx", "apps/api/src/web-updates.ts"], specs);
+  assert.deepEqual(hint.specs, ["tests-browser/updates-page.spec.ts", "tests-browser/web-updates.spec.ts"]);
+  assert.equal(hint.command, "npm run test:browser -- tests-browser/updates-page.spec.ts tests-browser/web-updates.spec.ts");
+  // Short base names such as main match too much to mean anything; non-dashboard changes give no hint.
+  assert.equal(browserSpecHint(["apps/dashboard/src/main.tsx"], specs), undefined);
+  assert.equal(browserSpecHint(["apps/api/src/web-update-card.ts"], specs), undefined);
 });
 
 test("globs and headers", () => {

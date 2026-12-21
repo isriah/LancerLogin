@@ -83,3 +83,48 @@ export async function eraseUnlinkedTemplates({ sensor, mappings, journalRoots, v
   }
   return { erased: unlinked.length, stored: after.length, linked: linked.size, forgotten, capacity: slots };
 }
+
+/**
+ * Removes one fingerprint link held for review (remove_fingerprint_link, ledger N30): erases the slot's template from
+ * the reader and drops its mapping. `target` is { slot, memberId, rosterId } as the Admin saw it on the Kiosks page.
+ *
+ * Nothing is erased unless the slot is still mapped to exactly that member and the mapping is still held (`isHeld`, read
+ * against the current roster): a slot linked to someone else meanwhile, or whose member is back on the roster, is
+ * refused. A slot that is no longer mapped is reported as already removed, so a command delivered twice changes nothing.
+ *
+ * Order, so that a stop at any point is finished by running the command again:
+ * 1. `suppress` marks this pairing's cloud journal records for the slot superseded, as removing a mapping locally does,
+ *    so cloud storage does not download the fingerprint back into it;
+ * 2. the template is erased (DeletChar) and the reader must report the slot empty. A mapping left pointing at an empty
+ *    slot matches nothing and is still held;
+ * 3. the mapping is removed, only if it is still the same one;
+ * 4. superseded records for the now-empty slot are forgotten in this pairing's cloud journals, as the reader cleanup
+ *    does, so a later import can use the slot.
+ *
+ * The caller holds the sensor lock and keeps enrollment, cloud import and reset recovery from running meanwhile.
+ */
+export async function removeHeldLink({ sensor, mappings, target, isHeld, suppress = async () => {}, vaultRoot, binding }) {
+  const { slot } = target, mapping = (await mappings.read())[String(slot)];
+  if (!mapping) return { removed: false, erased: false };
+  if (mapping.memberId !== target.memberId || (mapping.rosterId ?? null) !== target.rosterId) throw new Error(`Slot ${slot} is now linked to another member, so nothing was erased.`);
+  if (!await isHeld(mapping)) throw new Error(`Slot ${slot} is no longer held for review, so nothing was erased.`);
+  await suppress(slot, mapping);
+  let erased = false;
+  if ((await sensor.occupiedSlots()).includes(slot)) {
+    await sensor.deleteTemplate(slot); erased = true;
+    if ((await sensor.occupiedSlots()).includes(slot)) throw new Error("The reader still reports the erased fingerprint. Test the reader and try again.");
+  }
+  if (!await mappings.removeIfLinked(slot, target)) throw new Error(`Slot ${slot} changed while its fingerprint was erased. Check its mapping in kiosk maintenance.`);
+  // Bookkeeping only: the link is gone either way. A journal that cannot be read here is left to Erase unlinked fingerprints.
+  let journalsTidied = true;
+  if (vaultRoot && binding?.kioskId && binding.pairingId) {
+    try {
+      for (const path of await journalPaths(join(vaultRoot, `${binding.kioskId}-${binding.pairingId}`))) {
+        const state = await readJournal(path);
+        if (state.binding?.kioskId !== binding.kioskId || state.binding?.pairingId !== binding.pairingId || !state.records.some(record => record.phase === "superseded" && record.slot === slot)) continue;
+        await createFingerprintJournal(path, state.binding, { allowSuperseded: true }).forgetSuperseded([slot]);
+      }
+    } catch { journalsTidied = false; }
+  }
+  return { removed: true, erased, journalsTidied };
+}

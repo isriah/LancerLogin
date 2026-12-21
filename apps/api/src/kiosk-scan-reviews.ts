@@ -3,15 +3,20 @@ import { HttpError } from "./http-error.ts";
 
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown, maximum = 128): value is string => typeof value === "string" && value.length > 0 && value.length <= maximum && !/[\u0000-\u001f]/.test(value);
-type ScanEvidence = { eventId: string; memberId: string; occurredAt: string; reasonCode: string; httpStatus: number | null; meetingId?: string; pairingId?: string; clock?: Record<string, unknown> };
-type Upload = { evidence: ScanEvidence; reviewed: boolean };
+// The heartbeat reply names this feature: refused scans may carry the rosterId of the member a fingerprint, badge or code was
+// linked to (ledger N34 a). A kiosk sends it only to a Worker that names it, since an older one refuses unknown fields.
+export const scanRosterIdFeature = "scanRosterId";
+const rosterIdentity = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
+type ScanEvidence = { eventId: string; memberId: string; rosterId?: string; occurredAt: string; reasonCode: string; httpStatus: number | null; meetingId?: string; pairingId?: string; clock?: Record<string, unknown> };
+// legacy: the evidence as a kiosk sent it before it knew this Worker keeps rosterIds. The same scan may come again with one.
+type Upload = { evidence: ScanEvidence; legacy?: ScanEvidence; reviewed: boolean };
 
 export function validateScanReviewUpload(input: unknown): Upload[] {
   if (!object(input) || Object.keys(input).some(key => key !== "records") || !Array.isArray(input.records) || !input.records.length || input.records.length > 50) throw new HttpError(400, "Provide between 1 and 50 retained scan records");
   const seen = new Set<string>();
   return input.records.map(value => {
-    if (!object(value) || Object.keys(value).some(key => !["eventId", "memberId", "occurredAt", "reasonCode", "httpStatus", "meetingId", "pairingId", "clock", "reviewStatus", "reviewedAt"].includes(key))
-      || !text(value.eventId) || seen.has(value.eventId) || !text(value.memberId) || !text(value.occurredAt, 64) || !Number.isFinite(Date.parse(value.occurredAt))
+    if (!object(value) || Object.keys(value).some(key => !["eventId", "memberId", "rosterId", "occurredAt", "reasonCode", "httpStatus", "meetingId", "pairingId", "clock", "reviewStatus", "reviewedAt"].includes(key))
+      || !text(value.eventId) || seen.has(value.eventId) || !text(value.memberId) || value.rosterId !== undefined && !rosterIdentity(value.rosterId) || !text(value.occurredAt, 64) || !Number.isFinite(Date.parse(value.occurredAt))
       || typeof value.reasonCode !== "string" || !/^[a-z][a-z0-9_]{0,39}$/.test(value.reasonCode)
       || value.httpStatus !== null && value.httpStatus !== undefined && (!Number.isInteger(value.httpStatus) || Number(value.httpStatus) < 100 || Number(value.httpStatus) > 599)
       || !["open", "reviewed"].includes(String(value.reviewStatus))
@@ -27,23 +32,30 @@ export function validateScanReviewUpload(input: unknown): Upload[] {
         || source.source !== undefined && !["network", "operator"].includes(String(source.source))) throw new HttpError(400, "Invalid scan clock evidence");
       clock = Object.fromEntries(["version", "bootId", "elapsedMs", "observedAt", "verified", "source"].filter(key => source[key] !== undefined).map(key => [key, source[key]]));
     }
-    return { evidence: { eventId: value.eventId, memberId: value.memberId, occurredAt: value.occurredAt, reasonCode: value.reasonCode, httpStatus: value.httpStatus as number ?? null,
-      ...(value.meetingId ? { meetingId: String(value.meetingId) } : {}), ...(value.pairingId ? { pairingId: String(value.pairingId) } : {}), ...(clock ? { clock } : {}) }, reviewed: value.reviewStatus === "reviewed" };
+    const evidence = (rosterId?: string): ScanEvidence => ({ eventId: value.eventId as string, memberId: value.memberId as string, ...(rosterId ? { rosterId } : {}), occurredAt: value.occurredAt as string, reasonCode: value.reasonCode as string, httpStatus: value.httpStatus as number ?? null,
+      ...(value.meetingId ? { meetingId: String(value.meetingId) } : {}), ...(value.pairingId ? { pairingId: String(value.pairingId) } : {}), ...(clock ? { clock } : {}) });
+    return { evidence: evidence(value.rosterId as string | undefined), ...(value.rosterId !== undefined ? { legacy: evidence() } : {}), reviewed: value.reviewStatus === "reviewed" };
   });
 }
 
 export async function syncKioskScanReviews(db: D1Database, kiosk: { id: string; pairingId: string | null; tokenHash: string }, input: unknown) {
   const records = validateScanReviewUpload(input), now = new Date().toISOString();
-  const selected = JSON.stringify(records.map(record => ({ eventId: record.evidence.eventId, evidence: JSON.stringify(record.evidence), reviewed: record.reviewed, auditId: crypto.randomUUID() })));
+  // A rosterId is the only part of a record that may come and go between uploads of one scan: a kiosk sends it only while
+  // the Worker's heartbeat reply names it. A copy stored without one is upgraded when the scan arrives with one, and a copy
+  // stored with one stays when the scan arrives without it. Any other difference is a conflict.
+  const selected = JSON.stringify(records.map(record => ({ eventId: record.evidence.eventId, evidence: JSON.stringify(record.evidence), legacy: JSON.stringify(record.legacy ?? record.evidence), reviewed: record.reviewed, auditId: crypto.randomUUID() })));
   // A fixed number of statements keeps a full batch within request query budgets. Each statement drives from
   // the uploaded batch into the primary key (CROSS JOIN fixes that loop order), so D1 rows read stay
   // proportional to the batch rather than to every review the kiosk has already stored.
   const statements = [
     db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 FROM kiosks WHERE installation_id='primary' AND id=? AND active=1 AND pairing_code_id IS ? AND token_hash=?) THEN 1 ELSE json_extract('{}','scan-review-authority') END`).bind(kiosk.id, kiosk.pairingId, kiosk.tokenHash),
-    db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 FROM json_each(?) s CROSS JOIN kiosk_scan_reviews r ON r.installation_id='primary' AND r.kiosk_id=? AND r.event_id=json_extract(s.value,'$.eventId') WHERE r.record_json<>json_extract(s.value,'$.evidence')) THEN json_extract('{}','scan-review-conflict') ELSE 1 END`).bind(selected, kiosk.id),
+    db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 FROM json_each(?) s CROSS JOIN kiosk_scan_reviews r ON r.installation_id='primary' AND r.kiosk_id=? AND r.event_id=json_extract(s.value,'$.eventId') WHERE r.record_json<>json_extract(s.value,'$.evidence') AND r.record_json<>json_extract(s.value,'$.legacy') AND (json_extract(s.value,'$.evidence')<>json_extract(s.value,'$.legacy') OR json_remove(r.record_json,'$.rosterId')<>json(json_extract(s.value,'$.legacy')))) THEN json_extract('{}','scan-review-conflict') ELSE 1 END`).bind(selected, kiosk.id),
     db.prepare(`INSERT INTO kiosk_scan_reviews(installation_id,kiosk_id,event_id,record_json,received_at)
       SELECT 'primary',?,json_extract(value,'$.eventId'),json_extract(value,'$.evidence'),? FROM json_each(?) WHERE 1
       ON CONFLICT(installation_id,kiosk_id,event_id) DO NOTHING`).bind(kiosk.id, now, selected),
+    db.prepare(`UPDATE kiosk_scan_reviews SET record_json=(SELECT json_extract(s.value,'$.evidence') FROM json_each(?) s WHERE json_extract(s.value,'$.eventId')=kiosk_scan_reviews.event_id)
+      WHERE (installation_id,kiosk_id,event_id) IN (SELECT 'primary',?,json_extract(s.value,'$.eventId') FROM json_each(?) s WHERE json_extract(s.value,'$.evidence')<>json_extract(s.value,'$.legacy'))
+      AND EXISTS(SELECT 1 FROM json_each(?) s WHERE json_extract(s.value,'$.eventId')=kiosk_scan_reviews.event_id AND json_extract(s.value,'$.legacy')=kiosk_scan_reviews.record_json)`).bind(selected, kiosk.id, selected, selected),
     db.prepare(`INSERT INTO audit_log(id,installation_id,actor_user_id,action,target_type,target_id,metadata_json,created_at)
       SELECT json_extract(s.value,'$.auditId'),'primary',NULL,'kiosk.scan_reviewed_locally','kiosk',?,json_object('eventId',r.event_id),?
       FROM json_each(?) s CROSS JOIN kiosk_scan_reviews r ON r.installation_id='primary' AND r.kiosk_id=? AND r.event_id=json_extract(s.value,'$.eventId')
@@ -68,17 +80,23 @@ export async function listKioskScanReviews(db: D1Database, status: string, offse
   const filter = `r.installation_id='primary' AND r.review_status=? AND (?='' OR r.kiosk_id=?) AND (?='' OR json_extract(r.record_json,'$.reasonCode')=?)`;
   const values = [status, kioskId, kioskId, reasonCode, reasonCode];
   const result = await db.batch([
-    db.prepare(`SELECT r.kiosk_id AS kioskId,k.name AS kioskName,r.record_json AS evidence,r.received_at AS receivedAt,r.review_status AS reviewStatus,r.reviewed_at AS reviewedAt,r.review_note AS reviewNote
+    // A scan that names its roster member (rosterId) shows who that is now: their current ID and name, and whether they are
+    // active. The typed ID alone may name someone else by the time the scan is reviewed (ledger N34 a).
+    db.prepare(`SELECT r.kiosk_id AS kioskId,k.name AS kioskName,r.record_json AS evidence,r.received_at AS receivedAt,r.review_status AS reviewStatus,r.reviewed_at AS reviewedAt,r.review_note AS reviewNote,
+    m.external_id AS rosterMemberId,m.first_name AS rosterFirstName,m.last_name AS rosterLastName,m.active AS rosterActive
     FROM kiosk_scan_reviews r JOIN kiosks k ON k.installation_id=r.installation_id AND k.id=r.kiosk_id
+    LEFT JOIN members m ON m.installation_id=r.installation_id AND m.id=json_extract(r.record_json,'$.rosterId')
     WHERE ${filter} ORDER BY r.received_at,r.kiosk_id,r.event_id LIMIT 51 OFFSET ?`).bind(...values, offset),
     db.prepare(`SELECT r.kiosk_id AS kioskId,r.event_id AS eventId,COUNT(*) OVER() AS total FROM kiosk_scan_reviews r WHERE ${filter} ORDER BY r.received_at,r.kiosk_id,r.event_id LIMIT 501`).bind(...values),
     db.prepare(`SELECT DISTINCT r.kiosk_id AS kioskId,k.name AS kioskName,json_extract(r.record_json,'$.reasonCode') AS reasonCode FROM kiosk_scan_reviews r JOIN kiosks k ON k.installation_id=r.installation_id AND k.id=r.kiosk_id WHERE r.installation_id='primary' ORDER BY k.name,r.kiosk_id,reasonCode`),
   ]);
-  const rows = (result[0].results ?? []) as { evidence: string; [key: string]: unknown }[];
+  type Row = { evidence: string; rosterMemberId?: string | null; rosterFirstName?: string | null; rosterLastName?: string | null; rosterActive?: number | null; [key: string]: unknown };
+  const rows = (result[0].results ?? []) as Row[];
   const matching = (result[1].results ?? []) as { kioskId: string; eventId: string; total: number }[];
   // Freeze explicit immutable record identities from this read transaction. A later
   // upload cannot enter an already confirmed all-matching dismissal.
-  return { records: rows.slice(0, 50).map(({ evidence, ...row }) => ({ ...JSON.parse(evidence), ...row })), hasMore: rows.length > 50,
+  return { records: rows.slice(0, 50).map(({ evidence, rosterMemberId, rosterFirstName, rosterLastName, rosterActive, ...row }) => ({ ...JSON.parse(evidence), ...row,
+    ...(typeof rosterMemberId === "string" ? { rosterMember: { memberId: rosterMemberId, name: `${rosterFirstName ?? ""} ${rosterLastName ?? ""}`.trim(), active: Number(rosterActive) === 1 } } : {}) })), hasMore: rows.length > 50,
     matchingCount: matching[0]?.total ?? 0, selection: matching.length <= 500 ? matching.map(({ kioskId, eventId }) => ({ kioskId, eventId })) : null,
     filters: result[2].results ?? [] };
 }

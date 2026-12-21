@@ -115,7 +115,10 @@ export const registeredPlatformSchedulerJobs = Object.freeze([...registeredCoreS
 // budget, so it starts only with room for its own checks and a short batch.
 const selfLimitingJobs: ReadonlySet<string> = new Set([...registeredCoreSchedulerJobs.map((job) => job.id), ...Object.keys(attendanceRuntime.jobs)]);
 const pluginJobStartCost: PassCost = Object.freeze({ d1: 12, external: 3 });
-/** The jobs a module's own writes poke: a plugin route that queues work gets its jobs run within seconds. */
+/**
+ * The jobs a module's own writes poke: a plugin route that queues work gets its jobs run within seconds. A plugin route
+ * that only reads answers with `respondReadOnly` (SDK 1.18.0), and the router skips the poke for it.
+ */
 export const moduleSchedulerJobIds = (moduleId: string) => (bundledModuleRegistry.modules.find((module) => module.id === moduleId)?.jobs ?? []).map((job) => job.id);
 
 type SchedulerStateRow = { pausedUntil: string | null; pausedAt: string | null; pausedBy: string | null; jobsJson: string | null; updatedAt: string | null };
@@ -139,7 +142,7 @@ function schedulerJobsWrite(db: D1Database, jobs: JobStates, ids: readonly strin
 /**
  * The jobs a successful write should poke, by route: writes that queue calendar operations, label role changes, notice
  * changes, channel changes, or a plugin's own work (its publication requests or visit notifications, for example).
- * Kiosk scans, reads and previews (responses made with previewResponse) never poke.
+ * Kiosk scans, reads and previews (responses made with previewResponse, or a plugin's respondReadOnly) never poke.
  */
 export function schedulerPokesFor(pathname: string): readonly string[] {
   if (/^\/(meetings|meeting-series|meeting-templates|calendars\/sync|discord\/calendar)(\/|$)/.test(pathname) || /^\/admin\/integrations\/(google-calendar|discord\/calendar)(\/|$)/.test(pathname)) return [...schedulerJobsFor.calendar, ...schedulerJobsFor.notices];

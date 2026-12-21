@@ -1,7 +1,7 @@
 import { fingerprintDiagnosticError, fingerprintDiagnosticOperation } from "./fingerprint-diagnostics.mjs";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
+import { chmod, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { acquireFingerprintStateLock } from "./fingerprint-state-lock.mjs";
 
@@ -64,13 +64,13 @@ export function createFingerprintJournal(path, binding, { allowSuperseded = fals
       }
     } finally { await file?.close(); await unlink(temporary).catch(() => undefined); }
   }
-  const mutate = (operation) => exclusive(async () => {
+  const mutate = (operation, { onlyIfChanged = false } = {}) => exclusive(async () => {
     await fingerprintDiagnosticOperation("local_state_review", directory); let lock;
     try {
       lock = await fingerprintDiagnosticOperation("local_state_review", () => acquireFingerprintStateLock(`${path}.lock`));
       const state = await fingerprintDiagnosticOperation("local_state_review", load);
       const result = operation(state);
-      await fingerprintDiagnosticOperation("local_state_review", () => save(state));
+      if (!onlyIfChanged || result.changed) await fingerprintDiagnosticOperation("local_state_review", () => save(state));
       return { ...result };
     } finally { if (lock) await fingerprintDiagnosticOperation("local_state_review", () => lock.close()); }
   });
@@ -146,6 +146,27 @@ export function createFingerprintJournal(path, binding, { allowSuperseded = fals
       for (const record of state.records) if (record.phase === "complete" && released.has(record.slot)) { record.phase = "superseded"; count += 1; }
       return { released: count };
     }),
+    // A member's typed ID changed (mapping-store rekeyByRoster, pendingJournalFollows). Each change names a slot, the
+    // member ID its mapping has now (`to`) and every ID the mapping had since the journals last agreed with it (`from`).
+    // The record that owns the slot (any phase but superseded) takes `to` when it carries one of those IDs, so a journal
+    // left at an in-between ID by an interrupted earlier follow still ends where the mapping is. A superseded record is
+    // history: it changes only when it is this very enrollment (`fingerprintId`), never because it shares the slot, so a
+    // record of someone who had the slot before is left alone. All changes are read against the records as they were,
+    // then written once: two members who swapped IDs both come out right. Running it again changes nothing, and the
+    // file is not written when no record changes.
+    rekeyMembers: (changes) => mutate(state => {
+      const former = change => Array.isArray(change.from) ? change.from : [change.from];
+      if (!Array.isArray(changes) || changes.length > 1024 || new Set(changes.map(change => change?.slot)).size !== changes.length
+        || changes.some(change => !Number.isInteger(change?.slot) || change.slot < 0 || change.slot >= 1024 || !memberId(change.to) || !former(change).length || former(change).length > 8
+          || former(change).some(value => !memberId(value) || value === change.to) || change.fingerprintId !== undefined && !id(change.fingerprintId))) return fail();
+      const bySlot = new Map(changes.map(change => [change.slot, change])); let changed = 0;
+      for (const record of state.records) {
+        const change = bySlot.get(record.slot);
+        if (!change || !former(change).includes(record.memberId) || record.phase === "superseded" && record.enrollmentId !== change.fingerprintId) continue;
+        record.memberId = change.to; changed += 1;
+      }
+      return { changed };
+    }, { onlyIfChanged: true }),
     advance: (transferId, expectedPhase, nextPhase) => mutate((state) => {
       const record = state.records.find((item) => item.transferId === transferId);
       if (!record || !phases.includes(expectedPhase) || (nextPhase !== "needs_review" && phases.indexOf(nextPhase) !== phases.indexOf(expectedPhase) + 1)) return fail();
@@ -154,4 +175,29 @@ export function createFingerprintJournal(path, binding, { allowSuperseded = fals
       record.phase = nextPhase; return record;
     }),
   };
+}
+
+/**
+ * Applies member ID changes (mapping-store pendingJournalFollows) to the journal of every cloud storage generation of
+ * one pairing: root/<vault id>/received.json, the same files Remove mapping reads. A change's fingerprintId counts only
+ * in the generation its vaultId names. A generation without a journal is skipped, not created. Every generation is
+ * tried; if any could not be read or written this throws after the others were done, and a repeat is safe. Returns how
+ * many records changed.
+ */
+export async function rekeyFingerprintJournals(root, binding, changes) {
+  let entries;
+  try { entries = await readdir(root, { withFileTypes: true }); }
+  catch (error) { if (error?.code === "ENOENT") return 0; throw error; }
+  let changed = 0, failure;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !digest(entry.name)) continue;
+    const path = join(root, entry.name, "received.json");
+    try {
+      try { await lstat(path); } catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+      const journal = createFingerprintJournal(path, { installationId: entry.name, kioskId: binding.kioskId, pairingId: binding.pairingId }, { allowSuperseded: true });
+      changed += (await journal.rekeyMembers(changes.map(({ slot, from, to, vaultId, fingerprintId }) => ({ slot, from, to, ...(vaultId === entry.name && fingerprintId !== undefined ? { fingerprintId } : {}) })))).changed;
+    } catch (error) { failure ??= error; }
+  }
+  if (failure) throw failure;
+  return changed;
 }

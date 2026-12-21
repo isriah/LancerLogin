@@ -94,6 +94,14 @@ const api: ApiModuleContribution<unknown> = {
         const commented = input?.comment && created.ok ? await attempt(async () => (await notion.createComment("items", created.ok, { richText: [{ text: { content: "Example comment" } }] })).id) : null;
         return context.respond({ ready, status, binding, rows, created, updatedOwn, updatedOther, trashed, users, imported, commented });
       }
+      // Lets tests confirm a read-only answer (SDK 1.18.0) does not wake the module's jobs: it checks an item and saves nothing.
+      if (context.url.pathname === "/admin/example/items/preview" && context.request.method === "POST") {
+        await context.requireRole(["admin", "operator"]);
+        const input = await context.json(4096);
+        if (!validId(input?.id) || typeof input?.title !== "string" || !input.title.trim()) return context.respond({ error: "An item ID and title are required" }, 400);
+        const existing = await context.db.prepare("SELECT 1 AS found FROM example_items WHERE installation_id = ? AND id = ?").bind(installationId, input.id).first();
+        return context.respondReadOnly({ id: input.id, title: input.title.trim(), exists: Boolean(existing) });
+      }
       if (context.url.pathname !== "/admin/example/items") return undefined;
       await context.requireRole(["admin", "operator"]);
       if (context.request.method === "GET") return context.respond({ items: await itemsWithRequests(context.db, installationId) });

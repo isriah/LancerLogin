@@ -144,6 +144,19 @@ export function effectiveSelection({ selection, official, followed = [], log = (
   return releases(merged);
 }
 
+/**
+ * The module IDs a composition of these files includes when it succeeds, read without fetching any plugin: composition
+ * composes every entry of effectiveSelection or fails (validatePluginPackage and checkExternalManifest refuse a plugin
+ * whose ID is not its entry's), and the releases a followed or official entry moves to never change its ID. The
+ * launcher's preflight uses this to run the module-drop check before the build. Throws when either file cannot be read
+ * or parsed; composition then reports the problem itself.
+ */
+export async function plannedModuleIds({ selectionPath, officialModulesPath = join(coreRoot, officialModulesFile) }) {
+  const official = parseSelectionFile(await readFile(resolve(officialModulesPath), "utf8"), { name: "official-modules.json", official: true });
+  const selected = selectionPath && existsSync(selectionPath) ? parseSelectionFile(await readFile(selectionPath, "utf8")) : undefined;
+  return effectiveSelection({ selection: selected, official }).map((entry) => entry.id);
+}
+
 /** The commits given for followed selection entries: a JSON list of { id, source, commit }. Anything else is refused. */
 export function parseFollowedList(text) {
   let value;

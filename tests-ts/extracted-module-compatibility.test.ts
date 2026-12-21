@@ -1,6 +1,6 @@
 // Core without the Carpool plugin: modules that moved from first-party into plugins (apps/api/src/extracted-modules.ts) keep
 // historical backups restorable, never orphan retained data, and stay out of new backups. The same archive restoring through
-// the composed plugin is covered by tests-ts/carpool-worker.test.ts.
+// the composed plugin is covered by the Carpool plugin's own core-tests/tests-ts/carpool-worker.test.ts, overlaid when it is composed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -15,7 +15,7 @@ import { bundledModuleRegistry } from "../packages/shared/src/module-platform.ts
 import { BackupDatabase, backupClient, sessionSecret } from "./fixtures/backup-database.ts";
 
 type Backup = Record<string, any>;
-// Exported by the Core Worker at e4a348ff while Carpool was first-party; see tests-ts/carpool/worker.ts.
+// Exported by the Core Worker at e4a348ff while Carpool was first-party; see the Carpool plugin's core-tests/tests-ts/carpool/worker.ts.
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/carpool-first-party-backup.json", import.meta.url), "utf8")) as Backup;
 const recordedCatalog = JSON.parse(readFileSync(new URL("./fixtures/carpool-first-party-catalog.json", import.meta.url), "utf8")) as { json: string; sha: string };
 const carpoolTables = ["carpool_settings", "carpool_plans", "carpool_people", "carpool_assignments", "carpool_unresolved", "carpool_import_profiles", "carpool_location_cache"];

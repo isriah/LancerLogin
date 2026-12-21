@@ -11,6 +11,7 @@ export const pinKeyBytes = 32;
 export const maxPinIterations = 100_000;
 const maxReportedFailures = 200;
 const maxFailureCount = 1000;
+const maxFollowed = 10_000;
 // One call sends the report that was waiting and the one holding the tries made since; anything more waits for the next call.
 const maxReportsPerCall = 2;
 
@@ -71,7 +72,15 @@ function cleanEntry(value) {
   const streak = Number.isInteger(value.streak) && value.streak > 0 ? Math.min(value.streak, maxFailureCount) : 0;
   const date = (field) => typeof value[field] === "string" && Number.isFinite(Date.parse(value[field])) ? new Date(value[field]).toISOString() : null;
   const entry = { unreported, lastAt: date("lastAt"), streak, lockedUntil: date("lockedUntil") };
+  // The rosterId of the member this entry was moved here for (moveMembers). Only that member's later moves take it.
+  if (typeof value.rosterId === "string" && value.rosterId && value.rosterId.length <= 128) entry.rosterId = value.rosterId;
   return entry.unreported || entry.streak || entry.lockedUntil ? entry : undefined;
+}
+
+/** Which member ID each rosterId's tries were last moved to (moveMembers), or {} when missing or malformed. */
+function cleanFollowed(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter(([rosterId, memberId]) => rosterId.length <= 128 && typeof memberId === "string" && memberId && memberId.length <= 100).slice(-maxFollowed));
 }
 
 /** A saved report: an id and the tries it carries, or null when it is missing or malformed. */
@@ -93,7 +102,7 @@ function cleanReport(value) {
  * in the next report, under a new id.
  */
 export function createPinFailureStore(path, { now = Date.now, newId = randomUUID } = {}) {
-  let members; let report = null; let operations = Promise.resolve();
+  let members; let report = null; let followed = {}; let operations = Promise.resolve();
   const exclusive = (operation) => { const result = operations.then(operation); operations = result.catch(() => undefined); return result; };
   async function load() {
     if (members) return members;
@@ -101,17 +110,17 @@ export function createPinFailureStore(path, { now = Date.now, newId = randomUUID
       const value = JSON.parse(await readFile(path, "utf8"));
       members = {};
       for (const [memberId, entry] of Object.entries(value?.members ?? {})) { const clean = cleanEntry(entry); if (clean && memberId.length <= 100) members[memberId] = clean; }
-      report = cleanReport(value?.report);
-    } catch (error) { if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error; members = {}; report = null; }
+      report = cleanReport(value?.report); followed = cleanFollowed(value?.followed);
+    } catch (error) { if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error; members = {}; report = null; followed = {}; }
     return members;
   }
-  async function save(next, nextReport = report) {
+  async function save(next, nextReport = report, nextFollowed = followed) {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
     try {
       const file = await open(temporary, "wx", 0o600);
-      try { await file.writeFile(`${JSON.stringify({ version: 1, members: next, ...(nextReport ? { report: nextReport } : {}) })}\n`); await file.sync(); } finally { await file.close(); }
-      await chmod(temporary, 0o600); await rename(temporary, path); members = next; report = nextReport;
+      try { await file.writeFile(`${JSON.stringify({ version: 1, members: next, ...(nextReport ? { report: nextReport } : {}), ...(Object.keys(nextFollowed).length ? { followed: nextFollowed } : {}) })}\n`); await file.sync(); } finally { await file.close(); }
+      await chmod(temporary, 0o600); await rename(temporary, path); members = next; report = nextReport; followed = nextFollowed;
     } catch (error) { await unlink(temporary).catch(() => undefined); throw error; }
   }
   const update = (memberId, change) => exclusive(async () => {
@@ -143,6 +152,55 @@ export function createPinFailureStore(path, { now = Date.now, newId = randomUUID
     recordSuccess(memberId) { return update(memberId, (entry) => ({ entry: { ...entry, streak: 0, lockedUntil: null } })); },
     /** A lock the server reported, so the kiosk refuses the member offline too. */
     recordLock(memberId, lockedUntil) { return update(memberId, (entry) => ({ entry: { ...entry, streak: 0, lockedUntil: future(lockedUntil, now()) ? lockedUntil : entry.lockedUntil } })); },
+    /**
+     * Follows members whose typed member ID changed: moves is [{ rosterId, from, to }]. Each member's wrong tries, run
+     * and lock move from the old ID to the new one. Every move is read from the ledger as it was and all are written at
+     * once, so two members who swapped IDs each keep their own. What an earlier holder left under the new ID does not
+     * pass to the member who has it now.
+     *
+     * Applying the same moves again changes nothing. A move whose old ID has nothing to move leaves the new ID as it is.
+     * The ledger remembers, per rosterId, the ID it last followed that member to, whether or not anything moved, in the
+     * same write as the moves: a repeat after a stop between this write and the roster cache's is skipped. And an entry
+     * that was moved carries the rosterId it was moved for, so only that member's later moves take it. Both matter for
+     * a swap: moving the pair again must not swap them back, and when only one of the two had an entry, the other's
+     * move must not carry it off. A move without a rosterId has only the first protection.
+     *
+     * A report already frozen keeps the IDs it was saved with (the server knows former IDs). The tries it carries stay
+     * counted under the ID it names until it is acknowledged, so they are not sent a second time under the new ID.
+     * Moves that are malformed or ambiguous change nothing. Returns how many members moved.
+     */
+    moveMembers(moves) {
+      return exclusive(async () => {
+        const key = (value) => typeof value === "string" && value.length > 0 && value.length <= 100;
+        if (!Array.isArray(moves) || !moves.length || moves.some((move) => !key(move?.from) || !key(move?.to) || move.from === move.to || move.rosterId !== undefined && (typeof move.rosterId !== "string" || !move.rosterId || move.rosterId.length > 128))
+          || new Set(moves.map((move) => move.from)).size !== moves.length || new Set(moves.map((move) => move.to)).size !== moves.length) return 0;
+        const current = await load(); const next = { ...current }; const nextFollowed = { ...followed };
+        const frozen = (memberId) => Math.min(current[memberId]?.unreported ?? 0, report?.failures.find((item) => item.memberId === memberId)?.count ?? 0);
+        // What of a member's entry moves: everything but the tries a frozen report still carries under the old ID.
+        const movable = (memberId, rosterId) => {
+          const entry = Object.hasOwn(current, memberId) ? current[memberId] : undefined; if (!entry) return undefined;
+          if (entry.rosterId !== undefined && rosterId !== undefined && entry.rosterId !== rosterId) return undefined;
+          const moving = { unreported: entry.unreported - frozen(memberId), lastAt: entry.lastAt, streak: entry.streak, lockedUntil: entry.lockedUntil };
+          return moving.unreported || moving.streak || moving.lockedUntil ? moving : undefined;
+        };
+        const arriving = new Map(), leaving = new Set();
+        for (const move of moves) {
+          if (move.rosterId !== undefined && Object.hasOwn(nextFollowed, move.rosterId) && nextFollowed[move.rosterId] === move.to) continue;
+          const moving = movable(move.from, move.rosterId);
+          // Re-added last, so the oldest entries are the ones dropped at the limit.
+          if (move.rosterId !== undefined) { delete nextFollowed[move.rosterId]; nextFollowed[move.rosterId] = move.to; }
+          if (moving) { arriving.set(move.to, { ...moving, ...(move.rosterId !== undefined ? { rosterId: move.rosterId } : {}) }); leaving.add(move.from); }
+        }
+        for (const memberId of new Set([...leaving, ...arriving.keys()])) {
+          const moved = arriving.get(memberId);
+          const entry = cleanEntry({ unreported: frozen(memberId) + (moved?.unreported ?? 0), lastAt: moved?.lastAt ?? current[memberId]?.lastAt ?? null, streak: moved?.streak ?? 0, lockedUntil: moved?.lockedUntil ?? null, rosterId: moved?.rosterId });
+          if (entry) next[memberId] = entry; else delete next[memberId];
+        }
+        const kept = Object.fromEntries(Object.entries(nextFollowed).slice(-maxFollowed));
+        if (JSON.stringify(next) !== JSON.stringify(current) || JSON.stringify(kept) !== JSON.stringify(followed)) await save(next, report, kept);
+        return arriving.size;
+      });
+    },
     /** Forgets a member after their PIN is set or reset: tries against an older PIN no longer count. */
     forget(memberId) { return update(memberId, () => ({ entry: undefined })); },
     async pending() {
@@ -178,7 +236,7 @@ export function createPinFailureStore(path, { now = Date.now, newId = randomUUID
         await save(next, reportId !== undefined && report?.id === reportId ? null : report);
       });
     },
-    clear() { return exclusive(async () => { members = {}; report = null; await unlink(path).catch((error) => { if (error?.code !== "ENOENT") throw error; }); }); },
+    clear() { return exclusive(async () => { members = {}; report = null; followed = {}; await unlink(path).catch((error) => { if (error?.code !== "ENOENT") throw error; }); }); },
   };
 }
 

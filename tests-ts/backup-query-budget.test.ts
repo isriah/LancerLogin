@@ -1,7 +1,7 @@
 // quick-check: covers apps/api/migrations/**
 // The D1 queries a dashboard backup makes in a Core build, against the Workers Free plan's 50 per invocation. One read per
 // table had reached 51 for an entire-installation backup, which is also the backup a web update requires first.
-// tests-ts/backup-query-budget-composed.test.ts pins the same count with Outreach and Guest Visits composed.
+// The Guest Visits plugin's core-tests/tests-ts/backup-query-budget-composed.test.ts pins the same count with Outreach and Guest Visits composed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../apps/api/src/index.ts";

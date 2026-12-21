@@ -14,6 +14,7 @@ const pinned = (overrides: Partial<WebUpdateRequest> = {}): WebUpdateRequest => 
 async function setup(page: Page, initial: WebUpdateRequest | null = null) {
   let request = initial; let starts = 0; let prepares = 0; let backups = 0; let backupFailure = false;
   let statusFailure = false; let prepareError = ""; let startError = ""; let readiness: UpdateSetup | undefined;
+  let cancels = 0; let cancelFailure = false;
   let installed = bundledVersion; let served = bundledVersion;
   await page.route("**/admin/update-info", (route) => route.fulfill({ json: { releaseVersion: installed, workflowUrl } }));
   await page.route("**/__lancerlogin-release", (route) => route.fulfill({ json: { releaseVersion: served } }));
@@ -24,6 +25,8 @@ async function setup(page: Page, initial: WebUpdateRequest | null = null) {
   await page.route("**/admin/web-updates/prepare", (route) => {
     expect(route.request().postDataJSON()).toEqual({}); prepares++;
     if (prepareError) return route.fulfill({ status: 409, json: { code: prepareError } });
+    // As the Worker does: a cancelled request holds the same preparation until two minutes after it was prepared.
+    if (request?.errorCode === "cancelled" && Date.now() - Date.parse(request.createdAt) < 120_000) return route.fulfill({ status: 429, json: { code: "cooldown" } });
     request = pinned(); return route.fulfill({ json: result() });
   });
   await page.route("**/admin/data/backup?scope=installation&updateRequestId=*", (route) => {
@@ -31,14 +34,24 @@ async function setup(page: Page, initial: WebUpdateRequest | null = null) {
     if (backupFailure) return route.fulfill({ status: 503, body: "{}" });
     request = { ...request!, backupExported: true }; return route.fulfill({ body: "{}", headers: { "content-disposition": 'attachment; filename="synthetic-update-backup.json"', "access-control-expose-headers": "content-disposition" } });
   });
+  await page.route("**/admin/web-updates/cancel", (route) => {
+    expect(route.request().postDataJSON()).toEqual({ requestId: request?.requestId }); cancels++;
+    if (cancelFailure) return route.fulfill({ status: 500, json: { error: "Synthetic cancel failure." } });
+    // As the Worker does: only a request still prepared is withdrawn, recorded as expired with the code cancelled.
+    const cancelled = request?.state === "prepared";
+    if (cancelled) request = { ...request!, state: "expired", errorCode: "cancelled" };
+    return route.fulfill({ json: { ...result(), cancelled } });
+  });
   await page.route("**/admin/web-updates/start", (route) => {
     expect(route.request().postDataJSON()).toEqual({ requestId: request?.requestId, backupSaved: true }); starts++;
     if (startError) return route.fulfill({ status: 409, json: { code: startError } });
     request = { ...request!, state: "dispatching", stage: "dispatch" }; return route.fulfill({ status: 202, json: result() });
   });
-  return { set readiness(value: UpdateSetup | undefined) { readiness = value; }, get request() { return request; }, set request(value) { request = value; }, set installed(value: string) { installed = value; }, set served(value: string) { served = value; }, get starts() { return starts; }, get prepares() { return prepares; }, get backups() { return backups; }, set backupFailure(value: boolean) { backupFailure = value; }, set statusFailure(value: boolean) { statusFailure = value; }, set prepareError(value: string) { prepareError = value; }, set startError(value: string) { startError = value; } };
+  return { set readiness(value: UpdateSetup | undefined) { readiness = value; }, get request() { return request; }, set request(value) { request = value; }, set installed(value: string) { installed = value; }, set served(value: string) { served = value; }, get starts() { return starts; }, get prepares() { return prepares; }, get cancels() { return cancels; }, set cancelFailure(value: boolean) { cancelFailure = value; }, get backups() { return backups; }, set backupFailure(value: boolean) { backupFailure = value; }, set statusFailure(value: boolean) { statusFailure = value; }, set prepareError(value: string) { prepareError = value; }, set startError(value: string) { startError = value; } };
 }
 const webStatus = (page: Page) => page.locator(".web-update-status");
+/** Two minutes pass since the cancelled request was prepared, so the Worker prepares the same update again. */
+const outlastCancel = (state: { request: WebUpdateRequest | null }) => { state.request = { ...state.request!, createdAt: new Date(Date.now() - 121_000).toISOString() }; };
 const refresh = (page: Page) => page.getByRole("button", { name: "Refresh update status", exact: true });
 // Pressing the confirmation is the saved-file confirmation and sends the one start.
 const confirmButton = (page: Page) => page.getByRole("button", { name: "I saved the backup: start update", exact: true });
@@ -85,13 +98,14 @@ test("the update's backup downloads in parts and counts as exported only once th
   release(); held = undefined;
   await expect.poll(() => calls).toContain("DELETE"); expect(calls).not.toContain("complete"); expect(state.request?.backupExported).toBeFalsy();
   await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
-  // The next press reuses the prepared request.
-  calls.length = 0;
+  // Cancel withdrew the prepared request on the server, so the next press, two minutes after it was prepared, prepares a fresh one.
+  expect(state.cancels).toBe(1); expect(state.request?.state).toBe("expired");
+  outlastCancel(state); calls.length = 0;
   const saved = page.waitForEvent("download"); await page.getByRole("button", { name: updateLabel }).click();
   const download = await saved; expect(download.suggestedFilename()).toBe("synthetic-update-backup.json");
   const stream = await download.createReadStream(); const chunks: Buffer[] = []; for await (const chunk of stream) chunks.push(chunk as Buffer);
   expect(JSON.parse(Buffer.concat(chunks).toString("utf8"))).toEqual({ product: "LancerLogin", scope: "installation", tables: { installations: [{ id: "primary" }], members: [{ id: "test-member-1", first_name: "Test Student A" }, { id: "test-member-2", first_name: "Test Student B" }] } });
-  expect(calls).toEqual(["start", "part", "part", "complete"]); expect(state.backups).toBe(0); expect(state.prepares).toBe(1);
+  expect(calls).toEqual(["start", "part", "part", "complete"]); expect(state.backups).toBe(0); expect(state.prepares).toBe(2);
   await expect(webStatus(page)).toBeFocused(); await expect(pill(page)).toHaveText("Ready to update");
   await expect(page.locator("#web-backup-help")).toContainText("The backup was saved as synthetic-update-backup.json. Keep it somewhere safe: an update cannot be rolled back without it. Prepared until");
   expect(state.starts).toBe(0);
@@ -136,7 +150,7 @@ test("pins release, retries associated backup, confirms only by the start button
   expect(state.starts).toBe(1); expect(state.backups).toBe(2);
 });
 
-test("Cancel returns to the first step without withdrawing the prepared request, and Download again downloads the same backup", async ({ page }) => {
+test("Cancel withdraws the prepared request on the server, and the next press prepares a fresh one", async ({ page }) => {
   const state = await setup(page); await page.goto("/settings/updates");
   let release = () => {}; let held: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
   let reached = 0;
@@ -144,23 +158,63 @@ test("Cancel returns to the first step without withdrawing the prepared request,
   await page.getByRole("button", { name: updateLabel }).click();
   await expect(pill(page)).toHaveText("Backing up"); await expect(confirmButton(page)).toBeDisabled(); await expect.poll(() => reached).toBe(1);
   await cancelButton(page).click();
-  // Nothing can withdraw the prepared request on the server, so it stays prepared and the button resumes it.
-  await expect(pill(page)).toHaveText("Update available"); await expect(confirmButton(page)).toHaveCount(0);
-  await expect(page.getByRole("button", { name: updateLabel })).toBeVisible();
-  // The single-request backup was already sent: it finishes and is saved, but Cancel still holds the card at its first step.
+  // The card leaves the backup step at once.
+  await expect(confirmButton(page)).toHaveCount(0); await expect(page.getByRole("button", { name: updateLabel })).toBeVisible();
+  // The single-request backup was already sent: it finishes and is saved, then Cancel withdraws the request on the server.
   const late = page.waitForEvent("download"); release(); held = undefined; await late;
+  await expect.poll(() => state.cancels).toBe(1); expect(state.request?.state).toBe("expired");
   await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled(); await expect(confirmButton(page)).toHaveCount(0);
+  await expect(pill(page)).toHaveText("Update available"); await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
   expect(state.prepares).toBe(1); expect(state.starts).toBe(0);
+  // Preparing the same update again at once is held by the Worker for two minutes from the cancelled preparation.
+  await page.getByRole("button", { name: updateLabel }).click();
+  await expect(webStatus(page)).toContainText("after a Cancel, two minutes from when the cancelled update was prepared");
+  expect(state.prepares).toBe(2); expect(state.backups).toBe(1);
+  // After that, the next press prepares a fresh request and downloads its backup; Download again downloads the same one.
+  outlastCancel(state); await refresh(page).click(); await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
   const again = page.waitForEvent("download"); await page.getByRole("button", { name: updateLabel }).click(); await again;
-  expect(state.prepares).toBe(1); expect(state.backups).toBe(2);
+  expect(state.prepares).toBe(3); expect(state.backups).toBe(2);
   await expect(webStatus(page)).toBeFocused();
   const repeat = page.waitForEvent("download"); await downloadAgain(page).click(); await repeat;
-  expect(state.backups).toBe(3); expect(state.prepares).toBe(1); await expect(webStatus(page)).toBeFocused();
-  // Cancel from Ready to update, then a return visit: the recorded backup comes back, still unconfirmed.
-  await page.locator(".web-update-backup").getByRole("button", { name: "Cancel" }).click();
+  expect(state.backups).toBe(3); expect(state.prepares).toBe(3); await expect(webStatus(page)).toBeFocused();
+  // Cancel from Ready to update withdraws it too, so a return visit finds nothing prepared.
+  await cancelButton(page).click();
   await expect(confirmButton(page)).toHaveCount(0); await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
-  await page.reload(); await expect(pill(page)).toHaveText("Ready to update"); await expect(confirmButton(page)).toBeEnabled();
-  expect(state.starts).toBe(0); expect(state.prepares).toBe(1);
+  expect(state.cancels).toBe(2);
+  await page.reload(); await expect(pill(page)).toHaveText("Update available"); await expect(confirmButton(page)).toHaveCount(0);
+  expect(state.starts).toBe(0); expect(state.prepares).toBe(3);
+});
+
+test("a Cancel pressed while preparing withdraws the request the Worker prepares after the tab gave up", async ({ page }) => {
+  const state = await setup(page); await page.goto("/settings/updates");
+  let release = () => {}; const held = new Promise<void>((resolve) => { release = resolve; }); let landed = false;
+  // The Worker answers this preparation late: the tab has aborted it, but the request is still created.
+  await page.route("**/admin/web-updates/prepare", async (route) => { await held; state.request = pinned(); landed = true; await route.abort().catch(() => undefined); });
+  await page.getByRole("button", { name: updateLabel }).click();
+  await expect(pill(page)).toHaveText("Backing up"); await expect(webStatus(page)).toContainText("Preparing the update.");
+  await cancelButton(page).click();
+  // Status shows nothing prepared yet, so there is nothing to withdraw at once.
+  await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled(); expect(state.cancels).toBe(0);
+  release(); await expect.poll(() => landed).toBe(true);
+  // The next status read shows the late request, and the card withdraws it without another press.
+  await openDetails(page); await refresh(page).click();
+  await expect.poll(() => state.cancels).toBe(1); expect(state.request?.state).toBe("expired");
+  await expect(confirmButton(page)).toHaveCount(0); await expect(page.getByRole("button", { name: updateLabel })).toBeVisible();
+  expect(state.starts).toBe(0); expect(state.backups).toBe(0);
+});
+
+test("a Cancel that fails keeps the prepared update and says so", async ({ page }) => {
+  const state = await setup(page, pinned({ backupExported: true })); await page.goto("/settings/updates");
+  await expect(pill(page)).toHaveText("Ready to update");
+  state.cancelFailure = true; await cancelButton(page).click();
+  await expect(webStatus(page)).toContainText("Cancel failed, so this update is still prepared. Synthetic cancel failure.");
+  await expect(webStatus(page)).toHaveAttribute("data-tone", "error");
+  await expect(confirmButton(page)).toBeVisible(); expect(state.request?.state).toBe("prepared");
+  // Cancel again once the server answers: the request is withdrawn and the card returns to its first step.
+  state.cancelFailure = false; await cancelButton(page).click();
+  await expect(confirmButton(page)).toHaveCount(0); await expect(page.getByRole("button", { name: updateLabel })).toBeEnabled();
+  await expect(webStatus(page)).not.toHaveAttribute("data-tone", "error");
+  expect(state.cancels).toBe(2); expect(state.starts).toBe(0); expect(state.request?.state).toBe("expired");
 });
 
 test("keys pressed while the backup downloads never start the update or cancel it", async ({ page }) => {
@@ -274,6 +328,8 @@ test("completed failures stay in history instead of overriding healthy installat
   await setup(page, pinned({ state: "failed", targetTag: "v0.0.0", releaseNotes: "Old failed request notes", errorCode: "preflight_failed" }));
   await page.goto("/settings/updates");
   await expect(pill(page)).toHaveText("Update available"); await expect(webStatus(page)).toHaveText("");
+  // The failure is said on the card itself, without opening Diagnostics, and leaves the pill alone (N21).
+  await expect(page.locator(".web-update-last-result")).toHaveText(/^Last update: Update to v0\.0\.0\. Update failed\..*The update stopped during its preflight checks, before anything changed\./);
   await expect(page.locator(".web-update-notes")).not.toContainText("Old failed request notes");
   await expect(diagnostics(page)).not.toHaveAttribute("open", "");
   await openDiagnostics(page);
@@ -618,6 +674,8 @@ const earlierFiles = [".github/workflows/refresh-web-update-credential.yml", ".g
 const filesFixture = (overrides: Partial<NonNullable<UpdateSetup["repositoryFiles"]>> = {}): NonNullable<UpdateSetup["repositoryFiles"]> => ({ state: "outdated", release: `v${bundledVersion}`, outdated: [".github/workflows/lancerlogin.yml", ...earlierFiles], removed: earlierFiles, pullRequest: null, ...overrides });
 const runFixture = (overrides: Partial<NonNullable<UpdateSetup["refreshRun"]>> = {}): NonNullable<UpdateSetup["refreshRun"]> => ({ state: "succeeded", runUrl: `https://github.com/${repository}/actions/runs/41`, finishedAt: "2026-10-28T10:00:00.000Z", code: null, reason: null, failedStep: null, ...overrides });
 const pullRequest = { number: 12, url: `https://github.com/${repository}/pull/12` };
+/** An installation still on the token secrets stored earlier, which "Refresh web update credential" installs. */
+const onEarlierTokens = (overrides: Partial<UpdateSetup> = {}) => readiness({ credential: tokenState({ source: "legacy", verifiedAt: null }), ...overrides });
 
 test("the update track sits in the page header and the page is the Dashboard card, then Setup", async ({ page }) => {
   const state = await setup(page); state.readiness = readiness();
@@ -724,8 +782,8 @@ test("outdated repository workflow files open a pull request to review and merge
 
 test("Check again rereads the repository files and refresh run rows, and returning to the tab checks unsettled rows again", async ({ page }) => {
   const state = await setup(page);
-  const unsettled = readiness({ refreshRun: runFixture({ state: "running", finishedAt: null }), repositoryFiles: filesFixture() });
-  const settled = readiness({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
+  const unsettled = onEarlierTokens({ refreshRun: runFixture({ state: "running", finishedAt: null }), repositoryFiles: filesFixture() });
+  const settled = onEarlierTokens({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
   state.readiness = unsettled;
   const posts: unknown[] = []; let reply: { status: number; json: object } = { status: 200, json: { setup: settled } };
   // Like the API, a successful recheck refreshes what later status reads report.
@@ -770,7 +828,7 @@ test("Check again rereads the repository files and refresh run rows, and returni
   await expect(run.getByRole("alert")).toHaveCount(0);
   await expect(files.locator(".update-setup-badge")).toHaveText("Up to date");
   // Without a usable dashboard update credential nothing can be checked, so neither row offers Check again.
-  state.readiness = readiness({ dispatchCredential: { state: "missing", expiresAt: null }, refreshRun: runFixture({ state: "unknown", runUrl: null }), repositoryFiles: filesFixture({ state: "unknown", outdated: [] }) }); await page.reload();
+  state.readiness = onEarlierTokens({ dispatchCredential: { state: "missing", expiresAt: null }, refreshRun: runFixture({ state: "unknown", runUrl: null }), repositoryFiles: filesFixture({ state: "unknown", outdated: [] }) }); await page.reload();
   await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Not checked"); await openDiagnostics(page);
   await expect(page.locator(".update-workflow-checks .update-setup-row")).toHaveCount(3);
   await expect(page.locator(".update-workflow-checks").getByRole("button", { name: "Check again" })).toHaveCount(0);
@@ -780,8 +838,8 @@ test("a status read answered after a check does not bring back the rows from bef
   // Returning to the tab sends a status read and a check together. Here the status read carries the rows from before
   // the check and is answered after it, as one slow read does on a real installation.
   const state = await setup(page);
-  const unsettled = readiness({ refreshRun: runFixture({ state: "running", finishedAt: null }), repositoryFiles: filesFixture() });
-  const settled = readiness({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
+  const unsettled = onEarlierTokens({ refreshRun: runFixture({ state: "running", finishedAt: null }), repositoryFiles: filesFixture() });
+  const settled = onEarlierTokens({ refreshRun: runFixture(), repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
   state.readiness = unsettled;
   await page.route("**/admin/web-updates/setup/recheck", (route) => { state.readiness = settled; return route.fulfill({ json: { setup: settled } }); });
   await page.goto("/settings/updates");
@@ -798,9 +856,29 @@ test("a status read answered after a check does not bring back the rows from bef
   await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Up to date");
 });
 
+test("once a token is pasted, Diagnostics leaves out the latest credential refresh unless module changes still use the earlier token", async ({ page }) => {
+  const state = await setup(page);
+  // A failed refresh from before the token was pasted: nothing it refreshes is in use, so it neither shows nor opens Diagnostics.
+  const current = filesFixture({ state: "current", outdated: [], removed: undefined });
+  state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: current });
+  await page.goto("/settings/updates");
+  await expect(checksRow(page, "Repository workflow files").locator(".update-setup-badge")).toHaveText("Up to date");
+  await expect(diagnostics(page)).not.toHaveAttribute("open", ""); await openDiagnostics(page);
+  await expect(page.locator(".update-workflow-checks .update-setup-row")).toHaveCount(2);
+  await expect(page.locator(".update-workflow-checks [data-setup='refresh-run']")).toHaveCount(0);
+  await expect(page.getByText("Latest credential refresh")).toHaveCount(0);
+  // A pasted token without Contents leaves module changes on the earlier module token, which the refresh still installs.
+  state.readiness = readiness({ credential: tokenState({ selection: "legacy" }), refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: current }); await page.reload();
+  await expect(diagnostics(page)).toHaveAttribute("open", "");
+  await expect(checksRow(page, "Latest credential refresh").locator(".update-setup-badge")).toHaveText("Failed");
+  // An installation still on the earlier tokens keeps the row.
+  state.readiness = onEarlierTokens({ refreshRun: runFixture(), repositoryFiles: current }); await page.reload(); await openDiagnostics(page);
+  await expect(checksRow(page, "Latest credential refresh").locator(".update-setup-badge")).toHaveText("Succeeded");
+});
+
 test("the latest credential refresh failure is explained in plain words with a link to the run", async ({ page }, testInfo) => {
   const state = await setup(page);
-  state.readiness = readiness({ refreshRun: runFixture({ state: "failed", code: "dispatch_credential_access_denied", reason: "coded" }), repositoryFiles: filesFixture() });
+  state.readiness = onEarlierTokens({ refreshRun: runFixture({ state: "failed", code: "dispatch_credential_access_denied", reason: "coded" }), repositoryFiles: filesFixture() });
   await page.goto("/settings/updates");
   const row = checksRow(page, "Latest credential refresh");
   await expect(diagnostics(page)).toHaveAttribute("open", "");
@@ -810,16 +888,16 @@ test("the latest credential refresh failure is explained in plain words with a l
   await expect(row.getByRole("link", { name: "Open the run on GitHub" })).toHaveAttribute("href", `https://github.com/${repository}/actions/runs/41`);
   await expect(row.getByRole("link", { name: "Run Refresh web update credential" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/refresh-web-update-credential.yml`);
   // An earlier script's generic failure points to Update repository files, which sits right below.
-  state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: filesFixture() }); await page.reload();
+  state.readiness = onEarlierTokens({ refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: filesFixture() }); await page.reload();
   await expect(row).toContainText("The run stopped without saying why. This usually means the repository runs an older copy of the refresh workflow. Use Update repository files below");
   const order = await page.locator(".update-workflow-checks .update-setup-row").evaluateAll((rows) => rows.map((element) => element.getAttribute("data-setup")));
   expect(order.indexOf("refresh-run")).toBeLessThan(order.indexOf("repository-files"));
-  state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unreadable", failedStep: "Install the script's dependencies" }) }); await page.reload();
+  state.readiness = onEarlierTokens({ refreshRun: runFixture({ state: "failed", reason: "unreadable", failedStep: "Install the script's dependencies" }) }); await page.reload();
   await expect(row).toContainText("The run failed at the step \"Install the script's dependencies\". To see the reason here, add Checks: Read-only to the GitHub token");
-  state.readiness = readiness({ refreshRun: runFixture() }); await page.reload();
+  state.readiness = onEarlierTokens({ refreshRun: runFixture() }); await page.reload();
   await expect(row.locator(".update-setup-badge")).toHaveText("Succeeded");
   for (const width of [1280, 390]) for (const theme of ["light", "dark"]) {
-    state.readiness = readiness({ refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: filesFixture(), selectionCredential: { state: "missing", expiresAt: null } });
+    state.readiness = onEarlierTokens({ refreshRun: runFixture({ state: "failed", reason: "unexplained" }), repositoryFiles: filesFixture(), selectionCredential: { state: "missing", expiresAt: null } });
     await page.setViewportSize({ width, height: 900 }); await page.addInitScript((theme) => localStorage.setItem("lancerlogin-theme", theme), theme);
     await page.goto("/settings/updates"); await expect(page.locator(".app")).toHaveAttribute("data-theme", theme);
     await expect(checksRow(page, "Repository workflow files").getByRole("button", { name: "Update repository files" })).toBeVisible();
@@ -890,4 +968,43 @@ test("an installation on the launcher sees one workflow check, and one with no a
   await expect(checksRow(page, "Update workflow").getByRole("link", { name: "Open the deployment repository's Actions" })).toHaveAttribute("href", `https://github.com/${repository}/actions`);
   // (The mocked status supplies its own diagnostic link; no link the page builds for this repository names a workflow file.)
   await expect(page.locator(`a[href^='https://github.com/${repository}/actions/workflows/']`)).toHaveCount(0);
+});
+
+test("an earlier Worker secret set again in Cloudflare after it was marked removed is explained in one status line", async ({ page }) => {
+  const state = await setup(page);
+  state.readiness = notSetUp({ credential: { ...noToken, removed: true, ignoredSecrets: ["WEB_UPDATE_TOKEN"], ignoredAfter: "removal" } });
+  await page.goto("/settings/updates");
+  const line = tokenRow(page).locator(".update-token-ignored");
+  await expect(line).toHaveText("Cloudflare has the earlier Worker secret WEB_UPDATE_TOKEN again, set after an Admin removed it here. LancerLogin does not use it; to set up updates, paste a token below. To remove the value, delete it from the API Worker in Cloudflare.");
+  await expect(line).toHaveClass(/ui-status/); await expect(line).toHaveAttribute("role", "status");
+  // After the installation was deleted, the next Admin is told that, not that someone removed it here.
+  state.readiness = notSetUp({ credential: { ...noToken, ignoredSecrets: ["WEB_UPDATE_TOKEN", "MODULE_SELECTION_TOKEN"], ignoredAfter: "deletion" } }); await page.reload();
+  await expect(line).toHaveText("Cloudflare has the earlier Worker secrets WEB_UPDATE_TOKEN and MODULE_SELECTION_TOKEN again, set after this installation's data was deleted. LancerLogin does not use them; to set up updates, paste a token below. To remove the values, delete them from the API Worker in Cloudflare.");
+  // Nothing set again: no line.
+  state.readiness = notSetUp({ credential: { ...noToken, removed: true } }); await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Not set up");
+  await expect(line).toHaveCount(0);
+});
+
+test("Check again counts the Worker's delay from this browser's own clock, and a click that read nothing says so", async ({ page }) => {
+  const state = await setup(page);
+  const waitingSetup = readiness({ credential: tokenState({ selection: "legacy", savedWithoutContents: true }) }); state.readiness = waitingSetup;
+  let rechecks = 0; let reply: object = { setup: waitingSetup, retryAfterMs: 3_000, throttled: true };
+  await page.route("**/admin/web-updates/setup/recheck", (route) => { rechecks++; return route.fulfill({ json: reply }); });
+  await page.goto("/settings/updates");
+  const row = tokenRow(page);
+  await row.getByRole("button", { name: "Check again", exact: true }).click();
+  const waiting = row.getByRole("button", { name: /^Check again after / });
+  await expect(waiting).toBeDisabled();
+  await expect(row.getByRole("status").filter({ hasText: "GitHub was checked moments ago" })).toHaveText(/^GitHub was checked moments ago, so these are the latest results\. Check again after .+\.$/);
+  expect(rechecks).toBe(1);
+  // The delay runs out on this browser's clock: the button works again and the notice goes.
+  await expect(row.getByRole("button", { name: "Check again", exact: true })).toBeEnabled({ timeout: 8_000 });
+  await expect(row.getByText("GitHub was checked moments ago")).toHaveCount(0);
+  // A click that did read something waits too, but says nothing about it.
+  reply = { setup: waitingSetup, retryAfterMs: 3_000 };
+  await row.getByRole("button", { name: "Check again", exact: true }).click();
+  await expect(waiting).toBeDisabled();
+  await expect(row.getByText("GitHub was checked moments ago")).toHaveCount(0);
+  expect(rechecks).toBe(2);
 });

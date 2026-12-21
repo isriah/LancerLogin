@@ -51,14 +51,14 @@ test("rows 30 days past their use are removed; pending, recent and live rows are
 
   let batches = 0; const batch = database.batch.bind(database); database.batch = (statements) => { batches += 1; return batch(statements); };
   const reads = database.reads;
-  assert.deepEqual(await pruneStaleRows(database, now), { pinSetupRequests: 4, discordLabelPreviews: 2, pinFailureReports: 1, discordKioskCodes: 1, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, ...noRetained });
+  assert.deepEqual(await pruneStaleRows(database, now), { pinSetupRequests: 4, discordLabelPreviews: 2, pinFailureReports: 1, discordKioskCodes: 1, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, discordCheckInCodes: 0, discordCheckInFailures: 0, ...noRetained });
   assert.deepEqual([batches, database.reads - reads], [1, 0], "one D1 subrequest: a single batch and no other query");
   assert.deepEqual(left("pin_setup_requests"), ["test-declined-edge", "test-pending-live", "test-pending-ran-out-29", "test-used-29"]);
   assert.deepEqual(left("discord_label_two_way_previews"), ["test-preview-live", "test-preview-recent"]);
   assert.deepEqual(left("kiosk_pin_failure_reports", "report_id"), ["test-report-recent"]);
   assert.deepEqual(left("discord_kiosk_codes", "member_id"), ["test-b"]);
   // Nothing more to remove: a second pass changes nothing.
-  assert.deepEqual(await pruneStaleRows(database, now), { pinSetupRequests: 0, discordLabelPreviews: 0, pinFailureReports: 0, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, ...noRetained });
+  assert.deepEqual(await pruneStaleRows(database, now), { pinSetupRequests: 0, discordLabelPreviews: 0, pinFailureReports: 0, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, discordCheckInCodes: 0, discordCheckInFailures: 0, ...noRetained });
 });
 
 test("one pass removes a bounded number of rows of each table, oldest first", async (context) => {
@@ -69,12 +69,12 @@ test("one pass removes a bounded number of rows of each table, oldest first", as
     preview.run(`test-preview-${index}`, ago(40 + index), null, ago(40 + index, 10));
     reportId.run(`test-report-${index}`, ago(40 + index));
   }
-  assert.deepEqual(await pruneStaleRows(database, now, 2), { pinSetupRequests: 2, discordLabelPreviews: 2, pinFailureReports: 2, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, ...noRetained });
+  assert.deepEqual(await pruneStaleRows(database, now, 2), { pinSetupRequests: 2, discordLabelPreviews: 2, pinFailureReports: 2, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, discordCheckInCodes: 0, discordCheckInFailures: 0, ...noRetained });
   assert.deepEqual(left("pin_setup_requests"), ["test-request-0", "test-request-1", "test-request-2"], "the two oldest went first");
   assert.deepEqual(left("discord_label_two_way_previews"), ["test-preview-0", "test-preview-1", "test-preview-2"]);
   assert.deepEqual(left("kiosk_pin_failure_reports", "report_id"), ["test-report-0", "test-report-1", "test-report-2"]);
-  assert.deepEqual(await pruneStaleRows(database, now, 2), { pinSetupRequests: 2, discordLabelPreviews: 2, pinFailureReports: 2, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, ...noRetained });
-  assert.deepEqual(await pruneStaleRows(database, now, 2), { pinSetupRequests: 1, discordLabelPreviews: 1, pinFailureReports: 1, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, ...noRetained });
+  assert.deepEqual(await pruneStaleRows(database, now, 2), { pinSetupRequests: 2, discordLabelPreviews: 2, pinFailureReports: 2, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, discordCheckInCodes: 0, discordCheckInFailures: 0, ...noRetained });
+  assert.deepEqual(await pruneStaleRows(database, now, 2), { pinSetupRequests: 1, discordLabelPreviews: 1, pinFailureReports: 1, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, discordCheckInCodes: 0, discordCheckInFailures: 0, ...noRetained });
   assert.deepEqual(left("pin_setup_requests"), []);
 });
 
@@ -122,7 +122,7 @@ test("finished rows nothing reads again are removed a few a pass; live, recent a
   for (let index = 0; index < 14; index += 1) f.command.run(`test-command-${String(index).padStart(2, "0")}`, "reload_display", ago(91 + index), ago(91 + index), 1);
 
   let batches = 0; const batch = f.database.batch.bind(f.database); f.database.batch = (statements) => { batches += 1; return batch(statements); };
-  assert.deepEqual(await pruneStaleRows(f.database, now), { pinSetupRequests: 0, discordLabelPreviews: 0, pinFailureReports: 0, discordKioskCodes: 0, staleEmailDeliveries: 1, googleCalendarOperations: 0, discordCalendarOperations: 0,
+  assert.deepEqual(await pruneStaleRows(f.database, now), { pinSetupRequests: 0, discordLabelPreviews: 0, pinFailureReports: 0, discordKioskCodes: 0, staleEmailDeliveries: 1, googleCalendarOperations: 0, discordCalendarOperations: 0, discordCheckInCodes: 0, discordCheckInFailures: 0,
     discordAttendanceRecipients: 3, emailDeliveries: 2, discordLabelRoleJobs: 1, discordLabelRolePreviews: 1, discordLabelRoleChallenges: 1, kioskCommands: 2 });
   assert.equal(batches, 1, "still one D1 subrequest");
   assert.deepEqual(f.left("discord_attendance_recipients", "message_id"), ["message-1c", "message-2", "message-3b"]);
@@ -135,7 +135,7 @@ test("finished rows nothing reads again are removed a few a pass; live, recent a
   // The next pass takes the next job; then nothing is left that may go.
   assert.equal((await pruneStaleRows(f.database, now)).discordLabelRoleJobs, 1);
   assert.deepEqual(f.left("discord_label_role_jobs"), ["test-job-3", "test-job-b"]);
-  assert.deepEqual(await pruneStaleRows(f.database, now), { pinSetupRequests: 0, discordLabelPreviews: 0, pinFailureReports: 0, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, ...noRetained });
+  assert.deepEqual(await pruneStaleRows(f.database, now), { pinSetupRequests: 0, discordLabelPreviews: 0, pinFailureReports: 0, discordKioskCodes: 0, staleEmailDeliveries: 0, googleCalendarOperations: 0, discordCalendarOperations: 0, discordCheckInCodes: 0, discordCheckInFailures: 0, ...noRetained });
 });
 
 test("each retained-row prune searches an index for its oldest finished rows instead of scanning its table", (context) => {
@@ -169,4 +169,27 @@ test("migration 0101 adds the report id table and removes a kiosk's ids with the
   assert.throws(() => sqlite.exec("INSERT INTO kiosk_pin_failure_reports(installation_id,kiosk_id,report_id,recorded,applied_at) VALUES ('primary','test-no-such-kiosk','test-orphan',1,'2026-11-19')"), /FOREIGN KEY/);
   sqlite.exec("DELETE FROM kiosks WHERE id = 'test-kiosk'");
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM kiosk_pin_failure_reports").get()!.n, 0);
+});
+
+// N33: a meeting's Discord check-in code and its wrong-code counts only matter while attendance is open.
+test("Discord check-in codes and wrong-code counts go 30 days after their meeting ended, a bounded number per pass", async () => {
+  const { database, sqlite } = fixture();
+  const meeting = sqlite.prepare("INSERT INTO meetings(id,installation_id,title,starts_at,ends_at,created_by,created_at) VALUES (?, 'primary', ?, ?, ?, 'admin', '2026-01-01')");
+  // The second old meeting's times carry an offset, as meetings saved before times were canonical do.
+  meeting.run("test-old", "Test meeting A", ago(31, 120), ago(31));
+  meeting.run("test-old-offset", "Test meeting B", "2026-10-01T10:00:00-07:00", "2026-10-01T12:00:00-07:00");
+  meeting.run("test-recent", "Test meeting C", ago(29, 120), ago(29));
+  meeting.run("test-open", "Test meeting D", ago(0, 60), ago(0, -60));
+  for (const id of ["test-old", "test-old-offset", "test-recent", "test-open"]) {
+    sqlite.prepare("INSERT INTO discord_check_in_codes(installation_id,meeting_id,code,created_at,created_by) VALUES ('primary', ?, '1234', ?, 'admin')").run(id, ago(1));
+    sqlite.prepare("INSERT INTO discord_check_in_failures(installation_id,meeting_id,member_id,failures,updated_at) VALUES ('primary', ?, 'test-a', 2, ?)").run(id, ago(1));
+  }
+  const left = (table: string) => sqlite.prepare(`SELECT meeting_id AS id FROM ${table} ORDER BY meeting_id`).all().map((row) => String(row.id));
+  const first = await pruneStaleRows(database, now, 1);
+  assert.deepEqual([first.discordCheckInCodes, first.discordCheckInFailures], [1, 1], "one of each per pass at this limit");
+  const second = await pruneStaleRows(database, now);
+  assert.deepEqual([second.discordCheckInCodes, second.discordCheckInFailures], [1, 1]);
+  assert.deepEqual(left("discord_check_in_codes"), ["test-open", "test-recent"]);
+  assert.deepEqual(left("discord_check_in_failures"), ["test-open", "test-recent"]);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM meetings").get()!.count, 4, "meetings are untouched");
 });

@@ -493,7 +493,11 @@ test("a token saved without Contents is asked again on Check again, and serves m
   // Recorded: the pasted token now serves module changes, with nothing pasted again and no audit entry claiming a save.
   assert.deepEqual(await selection(), [pasted, "stored", false]);
   assert.equal(await open(stored(db).find((row) => row.purpose === "github")!), pasted);
-  assert.equal(db.count("SELECT COUNT(*) AS n FROM audit_log WHERE target_type = 'github_credential'"), audits);
+  assert.equal(db.count("SELECT COUNT(*) AS n FROM audit_log WHERE target_type = 'github_credential' AND action != 'web_update.credential_contents_recorded'"), audits);
+  // The re-seal itself is audited once, by the Worker, with neither the token nor its ciphertext.
+  const recorded = db.rows<{ actor: string | null; target: string; metadata: string }>("SELECT actor_user_id AS actor, target_id AS target, metadata_json AS metadata FROM audit_log WHERE action = 'web_update.credential_contents_recorded'");
+  assert.deepEqual(recorded.map((row) => ({ ...row, metadata: JSON.parse(row.metadata) })), [{ actor: null, target: "github", metadata: { contents: "readable" } }]);
+  assert.equal(JSON.stringify(db.rows("SELECT * FROM audit_log")).includes(stored(db).find((row) => row.purpose === "github")!.ciphertext!), false);
   assert.equal(JSON.stringify(db.rows(`SELECT * FROM ${table}`)).includes(pasted), false);
 
   // Through Check again itself, with the launcher only and a missing selection file (404 is an answer, not a refusal).
@@ -506,10 +510,82 @@ test("a token saved without Contents is asked again on Check again, and serves m
     const after = await response.json() as { setup: { credential: { moduleChanges: string; savedWithoutContents: boolean } } };
     assert.equal(after.setup.credential.moduleChanges, "ready"); assert.equal(after.setup.credential.savedWithoutContents, false);
   });
+  // Through Check again, the Admin who asked is the actor.
+  assert.deepEqual(fresh.rows<{ actor: string | null }>("SELECT actor_user_id AS actor FROM audit_log WHERE action = 'web_update.credential_contents_recorded'"), [{ actor: "admin" }]);
   // While an update has paused writes the answer is not recorded.
   const paused = database(t); const pausedEnv = environment(paused);
   await withGitHub({ contents: 403 }, async () => { assert.equal((await put(pausedEnv, pasted)).status, 200); });
   paused.raw.exec("INSERT INTO web_update_requests (id,installation_id,release_tag,release_sha,release_notes,previous_version,state,created_at,expires_at,updated_at,maintenance) VALUES ('11111111-1111-4111-8111-111111111111','primary','v2.1.0','" + "b".repeat(40) + "','n','2.1.0-beta.1','running','2026-01-01','2999-01-01','2026-01-01',1)");
-  await withGitHub({ contents: 200 }, async () => { assert.equal(await refreshContentsAccess(pausedEnv as never, { force: true }), false); });
+  await withGitHub({ contents: 200 }, async () => { assert.equal(await refreshContentsAccess(pausedEnv as never), false); });
   assert.equal((await withGitHubCredentials(pausedEnv, { fresh: true })).githubCredential?.savedWithoutContents, true);
+  assert.equal(paused.count("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'web_update.credential_contents_recorded'"), 0, "no record of a re-seal that did not happen");
+});
+
+test("Check again rereads each part when its own limit allows, and says how long until anything can be read again", async (t) => {
+  const db = database(t); const env = environment(db);
+  type Answer = { setup: { credential: { savedWithoutContents: boolean } }; retryAfterMs?: number; throttled?: boolean };
+  const recheck = async () => await (await send(env, "/admin/web-updates/setup/recheck", { method: "POST", body: {} })).json() as Answer;
+  await withGitHub({ contents: 403 }, async () => { assert.equal((await put(env, pasted)).status, 200); });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T12:00:00Z") });
+  await withGitHub({ contents: 403 }, async (calls) => {
+    const contentsReads = () => calls.filter((call) => call.path.endsWith("/contents/lancerlogin.modules.json")).length;
+    const setupReads = () => calls.filter((call) => call.path.includes("/actions/workflows/")).length;
+    // Both parts run; the setup checks can run again first, in 30 seconds.
+    const first = await recheck();
+    assert.equal(contentsReads(), 1); assert.ok(setupReads() > 0); assert.equal(first.throttled, undefined); assert.equal(first.retryAfterMs, 30_000);
+    // Within both limits nothing is read, and the answer says so and how long to wait.
+    const before = calls.length; t.mock.timers.tick(10_000);
+    const blocked = await recheck();
+    assert.equal(calls.length, before, "no GitHub read at all"); assert.equal(blocked.throttled, true); assert.equal(blocked.retryAfterMs, 20_000);
+    assert.equal(blocked.setup.credential.savedWithoutContents, true);
+    // After 30 seconds the setup checks are read again, while the contents re-check keeps its minute.
+    t.mock.timers.tick(20_000);
+    const setupOnly = setupReads();
+    const second = await recheck();
+    assert.ok(setupReads() > setupOnly, "the setup checks were read again"); assert.equal(contentsReads(), 1);
+    assert.equal(second.throttled, undefined); assert.equal(second.retryAfterMs, 30_000);
+    // A module page asks about contents at its own minute; that delays only the contents part of Check again.
+    t.mock.timers.tick(30_000);
+    assert.equal(await refreshContentsAccess(env as never), false); assert.equal(contentsReads(), 2);
+    const afterModules = setupReads();
+    const third = await recheck();
+    assert.ok(setupReads() > afterModules, "the setup checks are not held back by the module page"); assert.equal(contentsReads(), 2);
+    assert.equal(third.throttled, undefined);
+  });
+});
+
+test("an earlier Worker secret set again in Cloudflare after it was marked removed is named, and only then", async (t) => {
+  const secrets = { WEB_UPDATE_TOKEN: legacyDispatch, MODULE_SELECTION_TOKEN: legacySelection };
+  type Named = { ignoredSecrets?: string[]; ignoredAfter?: string };
+  const named = async (db: BackupDatabase, values: Record<string, unknown>): Promise<Named> => { const { ignoredSecrets, ignoredAfter } = (await (await send(environment(db, values), "/admin/web-updates/status")).json() as { setup: { credential: Named } }).setup.credential; return { ignoredSecrets, ignoredAfter }; };
+  const none = { ignoredSecrets: undefined, ignoredAfter: undefined };
+  const db = database(t);
+  await withGitHub({}, async () => {
+    assert.deepEqual(await named(db, secrets), none, "in use, nothing is ignored");
+    assert.equal((await put(environment(db, secrets), pasted)).status, 200);
+    assert.deepEqual(await named(db, secrets), none, "replaced by the pasted token");
+    assert.equal((await remove(environment(db, secrets))).status, 200);
+    // The values left in place since Remove are not "set again"; the docs say only deleting them in Cloudflare removes them.
+    assert.deepEqual(await named(db, secrets), none);
+    assert.equal(JSON.stringify(db.rows(`SELECT * FROM ${table}`)).includes(legacyDispatch), false, "a marker keeps a keyed fingerprint, never the value");
+    // A workflow uploads a new update secret: it is named, and still not used.
+    assert.deepEqual(await named(db, { ...secrets, WEB_UPDATE_TOKEN: renewed }), { ignoredSecrets: ["WEB_UPDATE_TOKEN"], ignoredAfter: "removal" });
+    assert.equal((await withGitHubCredentials(environment(db, { ...secrets, WEB_UPDATE_TOKEN: renewed }), { fresh: true })).WEB_UPDATE_TOKEN, undefined);
+    // Deleted in Cloudflare and set again later, both: named.
+    assert.deepEqual(await named(db, { WEB_UPDATE_TOKEN: renewed, MODULE_SELECTION_TOKEN: renewed }), { ignoredSecrets: ["WEB_UPDATE_TOKEN", "MODULE_SELECTION_TOKEN"], ignoredAfter: "removal" });
+    assert.deepEqual(await named(db, {}), none);
+    // Once a token is pasted again it serves both purposes: the earlier secrets have no bearing and are not named.
+    assert.equal((await put(environment(db, { WEB_UPDATE_TOKEN: renewed }), pasted)).status, 200);
+    assert.deepEqual(await named(db, { WEB_UPDATE_TOKEN: renewed }), none);
+  });
+  // After the installation was deleted, the next Admin is told it was the deletion, not a removal here.
+  const erased = database(t);
+  await withGitHub({}, async () => {
+    await withGitHubCredentials(environment(erased, secrets), { fresh: true });
+    assert.equal((await send(environment(erased, secrets), "/admin/data", { method: "DELETE", body: { scope: "installation", confirmation: "DELETE INSTALLATION" } })).status, 200);
+    // No one is signed in after a deletion, so this reads what the Worker decides.
+    const decided = async (values: Record<string, unknown>) => { const origin = (await withGitHubCredentials(environment(erased, values), { fresh: true })).githubCredential; return { ignoredSecrets: origin?.ignoredSecrets, ignoredAfter: origin?.ignoredAfter }; };
+    assert.deepEqual(await decided(secrets), none, "the values left in place");
+    assert.deepEqual(await decided({ ...secrets, MODULE_SELECTION_TOKEN: renewed }), { ignoredSecrets: ["MODULE_SELECTION_TOKEN"], ignoredAfter: "deletion" });
+  });
 });

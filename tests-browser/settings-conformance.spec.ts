@@ -1295,7 +1295,8 @@ for (const view of [{ width: 1280, height: 900, theme: "light" }, { width: 390, 
 test("Admin resets another account's password from Access", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const writes = await useAccessAccounts(page); let fail = false;
-  await page.route("**/admin/users/operator-b", (route) => fail ? route.fulfill({ status: 503, json: { error: "Try again shortly." } }) : route.fallback());
+  // The update maintenance pause refuses before anything is written, so its message stands as it is.
+  await page.route("**/admin/users/operator-b", (route) => fail ? route.fulfill({ status: 503, json: { error: "Try again shortly.", code: "update_maintenance" } }) : route.fallback());
   await page.goto("/settings/access");
   const card = page.locator(".user-section");
   // A Google-only account has no password to set, and an inactive account cannot sign in.
@@ -1412,6 +1413,67 @@ test("password copy fits an installation where Google is the only sign-in method
   await page.goto("/settings/access");
   await page.getByRole("button", { name: "Edit Test Student A access" }).click(); await page.getByRole("button", { name: "Change password", exact: true }).click();
   await expect(page.getByText("Password sign-in is off, so sign in again with Google.")).toBeVisible();
+});
+
+test("on a Google-only installation an Admin without a Google email is not told to sign in with Google", async ({ page }) => {
+  await useAccessAccounts(page); await mockSession(page, "admin", { id: "admin-a", debugMode: false });
+  await mockSetupStatus(page, { settings, installation: { authMode: "google" } });
+  await page.route("**/admin/users", (route) => route.fulfill({ json: { users: accessUsers.map((user) => user.id === "admin-a" ? { ...user, email: null } : user) } }));
+  await page.goto("/settings/access");
+  await page.getByRole("button", { name: "Edit Test Student A access" }).click(); await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await expect(page.getByText("Password sign-in is off and this account has no Google email, so you could not sign in again. Cancel this reset and save a Google email first.")).toBeVisible();
+  await expect(page.getByText("sign in again with Google")).toHaveCount(0);
+});
+
+test("turning Google sign-in off updates the password copy without a reload", async ({ page }) => {
+  await useAccessAccounts(page); await mockSession(page, "admin", { id: "admin-a", debugMode: false });
+  let authMode = "google";
+  await page.route("**/setup/status", (route) => route.fulfill({ json: { configured: true, installation: { authMode }, settings } }));
+  await page.route("**/admin/integrations/google", (route) => { authMode = "local"; return route.fulfill({ json: { provider: "google", enabled: false } }); });
+  await page.goto("/settings/integrations");
+  const google = page.locator(".integration-card").filter({ hasText: "Google OAuth" });
+  await google.getByRole("switch", { name: "Enable Google OAuth" }).click();
+  await expect(google.getByText("Google OAuth disabled.")).toBeVisible();
+  await openSettingsNavigation(page); await page.getByRole("navigation", { name: "Settings categories" }).getByRole("link", { name: "Access" }).click();
+  await page.getByRole("button", { name: "Edit Test Student A access" }).click(); await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await expect(page.getByText("You will be signed out everywhere, including here. Sign in again with the new password.")).toBeVisible();
+});
+
+test("a password reset the server fails to confirm says the password may have changed", async ({ page }) => {
+  const writes = await useAccessAccounts(page);
+  // The write is saved, then the read after it fails.
+  await page.route("**/admin/users/operator-b", (route) => { writes.push({ url: route.request().url(), method: route.request().method(), body: route.request().postDataJSON() }); return route.fulfill({ status: 500, json: { error: "Internal server error" } }); });
+  await page.goto("/settings/access");
+  const card = page.locator(".user-section"); const panel = card.getByRole("form", { name: "Edit Test Student B" });
+  await card.getByRole("button", { name: "Edit Test Student B access" }).click();
+  await panel.getByRole("button", { name: "Reset password for Test Student B", exact: true }).click();
+  await panel.getByLabel("New password", { exact: true }).fill("synthetic horse battery"); await panel.getByLabel("Confirm new password", { exact: true }).fill("synthetic horse battery");
+  await panel.getByRole("button", { name: "Set new password", exact: true }).click();
+  await expect(panel.getByRole("alert")).toHaveText("The server did not confirm the change, so the password may or may not have changed. Set it again to be sure.");
+  expect(writes).toHaveLength(1);
+});
+
+test("a late answer to your own password change leaves a later sign-in alone", async ({ page }) => {
+  await useAccessAccounts(page); await mockSession(page, "admin", { id: "admin-a", debugMode: false });
+  await page.route("**/auth/logout", (route) => route.fulfill({ json: { ok: true } }));
+  await page.route("**/auth/local/params", (route) => route.fulfill({ json: { algorithm: "scrypt", N: 32768, r: 8, p: 1, dkLen: 32, salt: "AQEBAQEBAQEBAQEBAQEBAQ", legacy: false } }));
+  await page.route("**/auth/local", (route) => route.fulfill({ json: { user: { id: "admin-a", role: "admin" } } }));
+  let release!: () => void; const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/admin/users/admin-a", async (route) => { await held; return route.fulfill({ json: { ok: true } }); });
+  await page.goto("/settings/access");
+  await page.getByRole("button", { name: "Edit Test Student A access" }).click(); await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await page.getByLabel("New password", { exact: true }).fill("synthetic horse battery"); await page.getByLabel("Confirm new password", { exact: true }).fill("synthetic horse battery");
+  const sent = page.waitForRequest("**/admin/users/admin-a"); await page.getByRole("button", { name: "Set password and sign out", exact: true }).click(); await sent;
+  // The answer stalls; meanwhile the Admin signs out and back in.
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  // The Access page stays up until the sign-out is answered, and a loose "Username" also matches its read-only "Local username".
+  await page.getByRole("textbox", { name: "Username", exact: true }).fill("test.admin.a"); await page.getByLabel("Password", { exact: true }).fill("synthetic horse battery");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Edit Test Student A access" })).toBeVisible();
+  const answered = page.waitForResponse("**/admin/users/admin-a"); release(); await (await answered).finished();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Edit Test Student A access" })).toBeVisible();
 });
 
 test("module assignments are read only for active Operators; other accounts get a plain explanation", async ({ page }) => {

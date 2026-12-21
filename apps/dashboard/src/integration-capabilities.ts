@@ -6,7 +6,8 @@
 // This file has no React import, so tests-ts can load it; app-shell.tsx wires it to the shell's state.
 import { createRetryingRead, type RetryingReadOptions } from "./retrying-read.ts";
 
-export type IntegrationCapability = { enabled: boolean; configured: boolean };
+/** `unreadable` marks saved credentials that cannot be read; such a provider is never `configured`. */
+export type IntegrationCapability = { enabled: boolean; configured: boolean; unreadable?: true };
 export type IntegrationCapabilities = Record<"google" | "resend" | "discord", IntegrationCapability> & { google_calendar?: IntegrationCapability };
 
 /** What the shell shows before the first successful read: no integration, so no integration feature appears early. */

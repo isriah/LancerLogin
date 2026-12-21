@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import worker, { PlatformScheduler, type Env } from "../apps/api/src/index.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
-import { officialWebRelease, newerRelease, prepareWebUpdate, startWebUpdate, recordUpdateBackup, webUpdateStatus, latestUpdate, fixedWorkflowPath, updateCredentialMinimumValidityMs, resetControllerCache, updateChannelControllerName } from "../apps/api/src/web-updates.ts";
+import { changeUpdateChannel } from "../apps/api/src/update-channel.ts";
+import { cancelWebUpdate, officialWebRelease, newerRelease, prepareWebUpdate, startWebUpdate, recordUpdateBackup, webUpdateStatus, latestUpdate, fixedWorkflowPath, updateCredentialMinimumValidityMs, resetControllerCache, updateChannelControllerName } from "../apps/api/src/web-updates.ts";
 import { expirationHeader, parseGitHubExpiration, resetCredentialObservations } from "../apps/api/src/github-credential.ts";
 import { sendAttendance } from "../apps/kiosk/src/cloud-client.mjs";
 import { createFileQueue } from "../apps/kiosk/src/file-queue.mjs";
@@ -35,7 +36,7 @@ class D1 {
       } };
   }
   // As D1 does, a read in a batch returns its rows.
-  async batch(statements: Array<{ sql: string; all(): Promise<unknown>; run(): Promise<unknown> }>) { return Promise.all(statements.map((statement) => /^\s*(?:SELECT|WITH)\b/i.test(statement.sql) ? statement.all() : statement.run())); }
+  async batch(statements: Array<{ sql: string; all(): Promise<unknown>; run(): Promise<unknown> }>) { return Promise.all(statements.map((statement) => /^\s*(?:SELECT|WITH)\b/i.test(statement.sql) || /\bRETURNING\b/i.test(statement.sql) ? statement.all() : statement.run())); }
 }
 const secret = "A".repeat(43);
 function environment(database = new D1()): Env {
@@ -594,7 +595,8 @@ test("Update repository files: an Admin on the dashboard origin opens the pull r
   globalThis.fetch = async (url, init) => {
     const path = String(url).replace("https://api.github.com", ""); calls.push({ url: path, method: init?.method });
     if (path.startsWith("/repos/isriah/LancerLogin/contents/.github/workflows?ref=v2.0.1")) return Response.json([{ type: "file", path: ".github/workflows/upgrade-web.yml", sha: releaseSha }]);
-    if (path.startsWith("/repos/example/private-install/contents/.github/workflows?ref=main")) return Response.json([{ type: "file", path: ".github/workflows/upgrade-web.yml", sha: "e".repeat(40) }]);
+    // main, and the exact commit the branch is built on.
+    if (path.startsWith("/repos/example/private-install/contents/.github/workflows?ref=")) return Response.json([{ type: "file", path: ".github/workflows/upgrade-web.yml", sha: "e".repeat(40) }]);
     if (path.includes("/contents/")) return Response.json([]);
     if (path === `/repos/isriah/LancerLogin/git/blobs/${releaseSha}`) return Response.json({ encoding: "base64", content: Buffer.from(text).toString("base64") });
     if (path.startsWith("/repos/example/private-install/pulls")) return init?.method === "POST" ? (pullOpen = true, Response.json({ number: 3 }, { status: 201 })) : Response.json(pullOpen ? [{ number: 3 }] : []);
@@ -622,7 +624,7 @@ test("Update repository files: an Admin on the dashboard origin opens the pull r
     assert.equal(created.status, 201);
     assert.deepEqual(await created.json(), { pullRequest: { number: 3, url: "https://github.com/example/private-install/pull/3" }, created: true, release: "v2.0.1", files: [".github/workflows/upgrade-web.yml"] });
     const audit = database.sqlite.prepare("SELECT actor_user_id AS actor, target_id AS target, metadata_json AS metadata FROM audit_log WHERE action = 'web_update.repository_files_proposed'").all() as Array<{ actor: string; target: string; metadata: string }>;
-    assert.deepEqual(audit.map((row) => ({ ...row, metadata: JSON.parse(row.metadata) })), [{ actor: "admin", target: "example/private-install", metadata: { release: "v2.0.1", files: [".github/workflows/upgrade-web.yml"], pullRequest: 3 } }]);
+    assert.deepEqual(audit.map((row) => ({ ...row, metadata: JSON.parse(row.metadata) })), [{ actor: "admin", target: "example/private-install", metadata: { release: "v2.0.1", changed: [".github/workflows/upgrade-web.yml"], removed: [], pullRequest: 3 } }]);
     // The proposal clears the cached comparison, so status shows the open pull request at once.
     assert.deepEqual((await webUpdateStatus(env)).setup.repositoryFiles.pullRequest, { number: 3, url: "https://github.com/example/private-install/pull/3" });
     const again = await worker.fetch(request(), env);
@@ -634,4 +636,210 @@ test("Update repository files: an Admin on the dashboard origin opens the pull r
     const denied = await worker.fetch(request(), env);
     assert.equal(denied.status, 403); assert.equal((await denied.json()).code, "repository_files_contents_permission");
   } finally { globalThis.fetch = previous; resetControllerCache(); }
+});
+
+test("Update repository files: the audit entry for the launcher's transition pull request lists what it adds apart from what it removes", async () => {
+  const database = new D1(); const env = environment(database); env.RELEASE_VERSION = "2.1.0";
+  const codec = createSessionCodec(secret);
+  const request = new Request("https://api.test/admin/web-updates/repository-files", { method: "POST", headers: { "content-type": "application/json", origin: env.ALLOWED_ORIGIN, cookie: `lancerlogin_session=${await codec.issue({ userId: "admin", role: "admin" })}` }, body: "{}" });
+  const text = "name: LancerLogin\n";
+  const bytes = new TextEncoder().encode(text);
+  const launcherSha = (await import("node:crypto")).createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${bytes.byteLength}\0`), bytes])).digest("hex");
+  const launcher = ".github/workflows/lancerlogin.yml"; const retired = [".github/workflows/refresh-web-update-credential.yml", ".github/workflows/upgrade-web.yml"];
+  const previous = globalThis.fetch; let pullOpen = false;
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).replace("https://api.github.com", "");
+    if (path.startsWith("/repos/isriah/LancerLogin/contents/.github/workflows?ref=v2.1.0")) return Response.json([{ type: "file", path: launcher, sha: launcherSha }]);
+    // main, and the exact commit the branch is built on, still hold the earlier workflows.
+    if (path.startsWith("/repos/example/private-install/contents/.github/workflows?ref=")) return Response.json([{ type: "file", path: retired[0], sha: "e".repeat(40) }, { type: "file", path: retired[1], sha: "f".repeat(40) }]);
+    if (path.includes("/contents/")) return Response.json([]);
+    if (path === `/repos/isriah/LancerLogin/git/blobs/${launcherSha}`) return Response.json({ encoding: "base64", content: Buffer.from(text).toString("base64") });
+    if (path.startsWith("/repos/example/private-install/pulls")) return init?.method === "POST" ? (pullOpen = true, Response.json({ number: 4 }, { status: 201 })) : Response.json(pullOpen ? [{ number: 4 }] : []);
+    if (path === "/repos/example/private-install/git/ref/heads/main") return Response.json({ object: { sha: "a".repeat(40) } });
+    if (path === `/repos/example/private-install/git/commits/${"a".repeat(40)}`) return Response.json({ tree: { sha: "b".repeat(40) } });
+    if (path === "/repos/example/private-install/git/trees") return Response.json({ sha: "c".repeat(40) }, { status: 201 });
+    if (path === "/repos/example/private-install/git/commits") return Response.json({ sha: "d".repeat(40) }, { status: 201 });
+    if (path === "/repos/example/private-install/git/refs") return Response.json({}, { status: 201 });
+    return new Response(null, { status: 404 });
+  };
+  try {
+    resetControllerCache();
+    const created = await worker.fetch(request, env);
+    assert.equal(created.status, 201);
+    assert.deepEqual(await created.json(), { pullRequest: { number: 4, url: "https://github.com/example/private-install/pull/4" }, created: true, release: "v2.1.0", files: [launcher, ...retired], removed: retired });
+    const audit = database.sqlite.prepare("SELECT metadata_json AS metadata FROM audit_log WHERE action = 'web_update.repository_files_proposed'").all() as Array<{ metadata: string }>;
+    assert.deepEqual(audit.map((row) => JSON.parse(row.metadata)), [{ release: "v2.1.0", changed: [launcher], removed: retired, pullRequest: 4 }]);
+  } finally { globalThis.fetch = previous; resetControllerCache(); }
+});
+test("Update repository files with a pasted token: refused while upgrade-web.yml would stay, allowed for the pull request that removes it, and never with the launcher disabled", async () => {
+  const codec = createSessionCodec(secret);
+  const cookie = `lancerlogin_session=${await codec.issue({ userId: "admin", role: "admin" })}`;
+  const launcher = ".github/workflows/lancerlogin.yml"; const earlier = ".github/workflows/upgrade-web.yml";
+  const { createHash } = await import("node:crypto");
+  const blob = (text: string) => { const bytes = new TextEncoder().encode(text); return createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${bytes.byteLength}\0`), bytes])).digest("hex"); };
+  const origin = (source: "stored" | "legacy") => ({ source, verifiedAt: null, removed: false, unreadable: false, selection: source, savedWithoutContents: false });
+  /** A deployment repository with upgrade-web.yml on main. The release ships the launcher from 2.1.0. */
+  async function propose(version: string, source: "stored" | "legacy", launcherState?: string) {
+    const database = new D1(); const env = environment(database); env.RELEASE_VERSION = version;
+    (env as unknown as { githubCredential: unknown }).githubCredential = origin(source);
+    const releaseFile = version === "2.1.0" ? { path: launcher, text: "name: LancerLogin\n" } : { path: earlier, text: "name: Upgrade LancerLogin web (update channels v2)\n" };
+    const writes: string[] = []; const previous = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url).replace("https://api.github.com", "");
+      if (init?.method) writes.push(path);
+      if (path.startsWith(`/repos/isriah/LancerLogin/contents/.github/workflows?ref=v${version}`)) return Response.json([{ type: "file", path: releaseFile.path, sha: blob(releaseFile.text) }]);
+      if (path.startsWith("/repos/example/private-install/contents/.github/workflows?ref=")) return Response.json([{ type: "file", path: earlier, sha: "e".repeat(40) }]);
+      if (path.includes("/contents/")) return Response.json([]);
+      if (path === `/repos/isriah/LancerLogin/git/blobs/${blob(releaseFile.text)}`) return Response.json({ encoding: "base64", content: Buffer.from(releaseFile.text).toString("base64") });
+      if (path === "/repos/example/private-install/actions/workflows/lancerlogin.yml") return launcherState ? Response.json({ state: launcherState, path: launcher }) : new Response(null, { status: 404 });
+      if (path.startsWith("/repos/example/private-install/pulls")) return init?.method === "POST" ? Response.json({ number: 6 }, { status: 201 }) : Response.json([]);
+      if (path === "/repos/example/private-install/git/ref/heads/main") return Response.json({ object: { sha: "a".repeat(40) } });
+      if (path === `/repos/example/private-install/git/commits/${"a".repeat(40)}`) return Response.json({ tree: { sha: "b".repeat(40) } });
+      if (path === "/repos/example/private-install/git/trees") return Response.json({ sha: "c".repeat(40) }, { status: 201 });
+      if (path === "/repos/example/private-install/git/commits") return Response.json({ sha: "d".repeat(40) }, { status: 201 });
+      if (path === "/repos/example/private-install/git/refs") return Response.json({}, { status: 201 });
+      return new Response(null, { status: 404 });
+    };
+    try {
+      resetControllerCache();
+      const response = await worker.fetch(new Request("https://api.test/admin/web-updates/repository-files", { method: "POST", headers: { "content-type": "application/json", origin: env.ALLOWED_ORIGIN, cookie }, body: "{}" }), env);
+      const body = await response.json() as { code?: string; error?: string; created?: boolean; removed?: string[] };
+      const audits = database.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'web_update.repository_files_proposed'").get() as { n: number };
+      return { status: response.status, body, writes, audits: audits.n };
+    } finally { globalThis.fetch = previous; resetControllerCache(); }
+  }
+  // A pull request that keeps upgrade-web.yml is not opened with a pasted token: that is the exposure the guard forbids.
+  const kept = await propose("2.0.1", "stored");
+  assert.equal(kept.status, 409); assert.equal(kept.body.code, "token_contents_with_earlier_workflow");
+  assert.match(kept.body.error ?? "", /upgrade-web\.yml/); assert.match(kept.body.error ?? "", /No change was made/); assert.doesNotMatch(kept.body.error ?? "", /please/i);
+  assert.deepEqual(kept.writes, [], "nothing is written"); assert.equal(kept.audits, 0);
+  // The earlier Worker secret is not a pasted token, so it keeps working as before.
+  assert.equal((await propose("2.0.1", "legacy")).status, 201);
+  // The one exception: the transition pull request, which removes upgrade-web.yml.
+  const transition = await propose("2.1.0", "stored");
+  assert.equal(transition.status, 201, JSON.stringify(transition.body)); assert.deepEqual(transition.body.removed, [earlier]);
+  // An existing launcher that is enabled is fine; a disabled one refuses the transition, whatever the token.
+  assert.equal((await propose("2.1.0", "stored", "active")).status, 201);
+  for (const source of ["stored", "legacy"] as const) {
+    const disabled = await propose("2.1.0", source, "disabled_manually");
+    assert.equal(disabled.status, 409); assert.equal(disabled.body.code, "repository_files_launcher_disabled");
+    assert.deepEqual(disabled.writes, []); assert.equal(disabled.audits, 0);
+  }
+});
+test("Cancel withdraws only a prepared request, once, for an Admin on the dashboard origin, and holds the next preparation", async () => {
+  const database = new D1(); const env = environment(database); const codec = createSessionCodec(secret);
+  const adminCookie = `lancerlogin_session=${await codec.issue({ userId: "admin", role: "admin" })}`;
+  const operatorCookie = `lancerlogin_session=${await codec.issue({ userId: "operator", role: "operator" })}`;
+  const cancel = async (body: object, cookie = adminCookie, origin = env.ALLOWED_ORIGIN) => worker.fetch(new Request("https://api.test/admin/web-updates/cancel", { method: "POST", headers: { "content-type": "application/json", origin, cookie }, body: JSON.stringify(body) }), env);
+  const audits = () => database.sqlite.prepare("SELECT actor_user_id AS actor, target_id AS target, metadata_json AS metadata FROM audit_log WHERE action = 'web_update.cancelled'").all() as Array<{ actor: string; target: string; metadata: string }>;
+  await withGitHub(async (calls) => {
+    // Nothing prepared: cancelling nothing is not an error.
+    const nothing = await cancel({ requestId: crypto.randomUUID() });
+    assert.equal(nothing.status, 200); assert.deepEqual(await nothing.json().then((body) => [body.cancelled, body.request]), [false, null]);
+    const row = await prepared(env);
+    // Only an Admin, only from the dashboard origin, and only the request id.
+    assert.equal((await cancel({ requestId: row.id }, "")).status, 401);
+    assert.equal((await cancel({ requestId: row.id }, operatorCookie)).status, 403);
+    assert.equal((await cancel({ requestId: row.id }, adminCookie, "https://hostile.test")).status, 403);
+    assert.equal((await cancel({ requestId: "not-a-request" })).status, 400);
+    assert.equal((await cancel({ requestId: row.id, release: "v12.0.0" })).status, 400);
+    assert.equal((await latestUpdate(env))?.state, "prepared");
+    // The prepared request is withdrawn and audited once; the card's status has no active request left.
+    const before = calls.length;
+    const withdrawn = await cancel({ requestId: row.id });
+    assert.equal(withdrawn.status, 200);
+    const view = await withdrawn.json() as { cancelled: boolean; activeRequest: unknown; latestCompletedRequest: { state: string; errorCode: string } };
+    assert.equal(view.cancelled, true); assert.equal(view.activeRequest, null);
+    assert.deepEqual([view.latestCompletedRequest.state, view.latestCompletedRequest.errorCode], ["expired", "cancelled"]);
+    assert.equal(calls.length, before, "cancel makes no GitHub request");
+    assert.deepEqual(audits().map(({ actor, target, metadata }) => [actor, target, JSON.parse(metadata)]), [["admin", row.id, { release: "v1.0.0", mode: "release" }]]);
+    // Idempotent: a second cancel changes nothing and writes no second record.
+    const again = await cancel({ requestId: row.id });
+    assert.equal(again.status, 200); assert.equal((await again.json() as { cancelled: boolean }).cancelled, false); assert.equal(audits().length, 1);
+    // Cancel then prepare: the prepared request is no longer reused, so preparing again waits two minutes from when the
+    // cancelled one was prepared, and asks GitHub nothing meanwhile.
+    const held = calls.length;
+    await assert.rejects(prepareWebUpdate(env, "admin"), { code: "cooldown" });
+    assert.equal(calls.length, held);
+    database.sqlite.prepare("UPDATE web_update_requests SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 121_000).toISOString(), row.id);
+    const fresh = await prepareWebUpdate(env, "admin");
+    assert.equal(fresh.activeRequest?.state, "prepared"); assert.notEqual(fresh.activeRequest?.requestId, row.id);
+  });
+});
+test("Cancel never withdraws a request that has been started, whichever of the two D1 runs first", async () => {
+  const database = new D1(); const env = environment(database);
+  const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+  const cancel = async (requestId: string) => (await worker.fetch(new Request("https://api.test/admin/web-updates/cancel", { method: "POST", headers: { "content-type": "application/json", origin: env.ALLOWED_ORIGIN, cookie }, body: JSON.stringify({ requestId }) }), env)).json() as Promise<{ cancelled: boolean }>;
+  const state = () => ({ ...database.sqlite.prepare("SELECT state, error_code AS code FROM web_update_requests ORDER BY created_at DESC, rowid DESC LIMIT 1").get() }) as { state: string; code: string | null };
+  // A start that wins: the cancel sent while GitHub receives the dispatch finds the request already claimed.
+  let during: Promise<{ cancelled: boolean }> | undefined;
+  await withGitHub(async (calls) => {
+    const row = await prepared(env); await recordUpdateBackup(env, row.id);
+    await startWebUpdate(env, { requestId: row.id, backupSaved: true }, "admin");
+    assert.equal((await during!).cancelled, false);
+    assert.equal(calls.filter((call) => call.url.endsWith("/dispatches")).length, 1);
+    assert.deepEqual(state(), { state: "queued", code: null });
+    // And once it is running, cancel still changes nothing.
+    assert.equal((await cancel(row.id)).cancelled, false); assert.equal(state().state, "queued");
+  }, async () => { during = cancel((await latestUpdate(env))!.id); await during; return Response.json({ workflow_run_id: 123 }); });
+  assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'web_update.cancelled'").get()?.n, 0);
+  // A cancel that wins: it lands after the start read the prepared request but before its claim, so the start's
+  // conditional claim finds nothing prepared and nothing is dispatched.
+  database.sqlite.exec("UPDATE web_update_requests SET state = 'succeeded', started_at = '2020-01-01'");
+  let dispatches = 0; let cancelled: { cancelled: boolean } | undefined;
+  await withGitHub(async () => {
+    const row = await prepared(env); await recordUpdateBackup(env, row.id);
+    // withGitHub's synthetic GitHub, which it restores afterwards; never the network.
+    const previous = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const path = String(url);
+      if (path.includes("/dispatches")) { dispatches++; return Response.json({ workflow_run_id: 456 }); }
+      // The launcher check comes before the claim; the cancel arrives while it waits for GitHub.
+      if (path.endsWith("/workflows/lancerlogin.yml")) { cancelled = await cancel(row.id); return new Response(null, { status: 404 }); }
+      return previous(url, init);
+    };
+    const view = await startWebUpdate(env, { requestId: row.id, backupSaved: true }, "admin");
+    assert.equal(cancelled?.cancelled, true); assert.equal(dispatches, 0);
+    assert.deepEqual([view.request?.state, view.request?.errorCode, view.activeRequest], ["expired", "cancelled", null]);
+  });
+});
+test("a cancelled request holds only the same preparation: another track or another mode is prepared at once", async () => {
+  const database = new D1(); const env = environment(database);
+  await withGitHub(async () => {
+    const first = await prepared(env);
+    assert.equal((await cancelWebUpdate(env, { requestId: first.id }, "admin")).cancelled, true);
+    // The same preparation again is held.
+    await assert.rejects(prepareWebUpdate(env, "admin"), { code: "cooldown" });
+    // A track change since the cancelled request was prepared (here to Beta and back) changes what a preparation asks for.
+    const setting = () => database.sqlite.prepare("SELECT update_channel_revision AS revision FROM installation_update_settings").get() as { revision: number };
+    await changeUpdateChannel(env, { channel: "beta", revision: setting().revision, betaConfirmed: true }, "admin");
+    await changeUpdateChannel(env, { channel: "stable", revision: setting().revision }, "admin");
+    const second = await prepareWebUpdate(env, "admin");
+    assert.equal(second.activeRequest?.state, "prepared"); assert.notEqual(second.activeRequest?.requestId, first.id);
+    // Another mode is another preparation: module changes are not held by a cancelled release update. This installation
+    // has no selection token, so that preparation stops at its own check instead.
+    assert.equal((await cancelWebUpdate(env, { requestId: second.activeRequest!.requestId }, "admin")).cancelled, true);
+    await assert.rejects(prepareWebUpdate(env, "admin", { mode: "modules" }), { code: "selection_credential_required" });
+    // The track changes came before this request was prepared (in the same millisecond they would count as after it), so
+    // the same release preparation again is held.
+    database.sqlite.exec("UPDATE audit_log SET created_at = '2020-01-01' WHERE action = 'update_channel.changed'");
+    await assert.rejects(prepareWebUpdate(env, "admin"), { code: "cooldown" });
+  });
+});
+test("Cancel and its audit record are one batch, and a status read failing after it still reports the cancel", async () => {
+  const database = new D1(); const env = environment(database);
+  const batches: string[][] = []; let failRead = false;
+  env.DB = {
+    prepare: (sql: string) => { if (failRead && sql.includes("ORDER BY created_at DESC")) throw new Error("synthetic read failure"); return database.prepare(sql); },
+    batch: async (statements: Array<{ sql: string; all(): Promise<unknown>; run(): Promise<unknown> }>) => { batches.push(statements.map((statement) => statement.sql)); return database.batch(statements); },
+  } as unknown as Env["DB"];
+  await withGitHub(async () => {
+    const row = await prepared(env);
+    failRead = true;
+    const view = await cancelWebUpdate(env, { requestId: row.id }, "admin");
+    assert.equal(view.cancelled, true); assert.deepEqual([view.request?.state, view.request?.errorCode, view.activeRequest], ["expired", "cancelled", null]);
+    assert.equal(batches.length, 1);
+    assert.ok(batches[0]!.some((sql) => sql.includes("web_update.cancelled")) && batches[0]!.some((sql) => sql.startsWith("UPDATE web_update_requests")));
+    assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'web_update.cancelled'").get()?.n, 1);
+  });
 });

@@ -1,4 +1,4 @@
-// Module lifecycle, retention and cleanup that need no plugin, run without composing one. The Outreach-dependent cases are in outreach/module-lifecycle.ts (outreach-module-lifecycle.test.ts).
+// Module lifecycle, retention and cleanup that need no plugin, run without composing one. The Outreach-dependent cases are the Outreach plugin's own, in its core-tests/tests-ts/outreach/module-lifecycle.ts, overlaid when it is composed (scripts/plugin-core-tests.mjs).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Database, request } from "./fixtures/lifecycle-database.ts";
@@ -64,7 +64,7 @@ test("Attendance disablement revokes captured authority, supports recovery, and 
         VALUES('event','primary','member','meeting','kiosk','2026-09-28T12:00:00Z','event-key','admin','check_in');
       INSERT INTO pairing_codes(id,installation_id,code_hash,expires_at,redeemed_at,created_by,created_at,purpose)
         VALUES('pair','primary','pair-hash','2026-09-29','2026-09-28','admin','2026-09-28','hardware');
-      INSERT INTO kiosks(id,installation_id,pairing_code_id,name,token_hash,created_at) VALUES('kiosk','primary','pair','Synthetic kiosk','token-hash','2026-09-28');
+      INSERT INTO kiosks(id,installation_id,pairing_code_id,name,token_hash,created_at,fingerprint_link_review) VALUES('kiosk','primary','pair','Synthetic kiosk','token-hash','2026-09-28','[{"slot":1,"memberId":"SYN-001","rosterId":"member","reason":"not_on_roster"}]');
       INSERT INTO kiosk_commands(id,installation_id,kiosk_id,command_type,created_by,created_at) VALUES('command','primary','kiosk','reload_display','admin','2026-09-28');
       INSERT INTO platform_module_setup_progress VALUES('primary','attendance','rules',2,'completed','2026-09-28','admin');`);
 
@@ -74,6 +74,7 @@ test("Attendance disablement revokes captured authority, supports recovery, and 
     assert.equal(snapshot.modules[0]?.phase, "retained");
     assert.equal(snapshot.modules[0]?.generation, 2);
     assert.equal(database.sqlite.prepare("SELECT active FROM kiosks WHERE id='kiosk'").get()?.active, 0);
+    assert.equal(database.sqlite.prepare("SELECT fingerprint_link_review AS links FROM kiosks WHERE id='kiosk'").get()?.links, null, "held fingerprint links go with the kiosk's authority");
     assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS count FROM kiosk_commands").get()?.count, 0);
     await assert.rejects(captured.prepare("SELECT title FROM meetings").all(), (error: unknown) => Boolean(error && typeof error === "object" && "status" in error && error.status === 403));
 

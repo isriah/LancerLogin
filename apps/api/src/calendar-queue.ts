@@ -72,6 +72,13 @@ export const calendarTargets = {
   deletedButMapped: (provider: CalendarProvider): CalendarTarget => ({ sql: `SELECT x.meeting_id FROM ${provider === "discord" ? "discord" : "google"}_calendar_event_mappings x JOIN meetings xm ON xm.installation_id = x.installation_id AND xm.id = x.meeting_id WHERE x.installation_id = 'primary' AND x.active = 1 AND xm.deleted_at IS NOT NULL`, values: [] }),
 };
 
+/**
+ * What a Google mapping's last_error holds once a create of its event failed with an error that is retried (ledger N13):
+ * Google may have made the event. The operation row cannot keep that, because a meeting edit, Retry failed delivery or
+ * Sync all queues the create again over it; the mapping keeps it until Google confirms the event (synced_at) or the
+ * meeting gets a new event id. last_error on a Google mapping is read nowhere else, so no column is needed.
+ */
+export const GOOGLE_EVENT_MAYBE_CREATED = "A create of this event failed after it may have reached Google, so the event may exist.";
 const googleReady = "EXISTS (SELECT 1 FROM installations rx JOIN google_calendar_authorizations ra ON ra.installation_id = rx.id WHERE rx.id = 'primary' AND rx.google_calendar_enabled = 1 AND ra.verified_at IS NOT NULL)";
 const discordReady = "EXISTS (SELECT 1 FROM encrypted_integrations ri JOIN installations rx ON rx.id = ri.installation_id WHERE ri.installation_id = 'primary' AND ri.provider = 'discord' AND rx.discord_enabled = 1 AND ri.verified_at IS NOT NULL)";
 /** A new Google event id: `ll` and 48 hex digits, the shape googleCalendarEventId gives, valid as a Google event id. */
@@ -113,9 +120,10 @@ export function googleCalendarSyncStatements(db: D1Database, target: CalendarTar
 
 /**
  * Delete the Google event of each target meeting that may exist, and mark the mapping inactive. An event may exist when
- * Google confirmed it (synced_at), or when its create last failed with an error that is retried (status failed with a
- * next attempt: a 5xx, a network error or 429, after which Google may have made the event anyway); a 404 on the delete
- * then counts as done. Any other meeting whose event was never created (its create is still queued, or Google refused
+ * Google confirmed it (synced_at), or when a create of it failed with an error that is retried (a 5xx, a network error
+ * or 429, after which Google may have made the event anyway): the mapping records that (GOOGLE_EVENT_MAYBE_CREATED)
+ * whatever operation was queued over the failed one since, and so does a failed operation with a next attempt, for
+ * rows written before the mapping recorded it. A 404 on the delete then counts as done. Any other meeting whose event was never created (its create is still queued, or Google refused
  * it for good, as with an expired authorization) queues no delete, which could only fail while the create's problem
  * lasts and then wait for an Admin; its undelivered upsert is marked delivered instead, so it never creates an event for
  * a deleted meeting. An upsert already in flight queues the delete itself when it finishes, or fails in a way that is
@@ -126,7 +134,7 @@ export function googleCalendarDeleteStatements(db: D1Database, target: CalendarT
   const at = bound(now);
   const statements = [
     statement(db, `INSERT INTO google_calendar_operations (installation_id, meeting_id, event_id, action, starts_at, ends_at, status, attempts, next_attempt_at, updated_at) SELECT 'primary', g.meeting_id, g.event_id, 'delete', NULL, NULL, 'pending', 0, '${CALENDAR_DUE_NOW}', `, at,
-      " FROM google_calendar_event_mappings g WHERE g.installation_id = 'primary' AND (g.synced_at IS NOT NULL OR EXISTS (SELECT 1 FROM google_calendar_operations fo WHERE fo.installation_id = 'primary' AND fo.event_id = g.event_id AND fo.action = 'upsert' AND fo.status = 'failed' AND fo.next_attempt_at IS NOT NULL)) AND g.meeting_id IN (", target,
+      " FROM google_calendar_event_mappings g WHERE g.installation_id = 'primary' AND (g.synced_at IS NOT NULL OR g.last_error = ", bound(GOOGLE_EVENT_MAYBE_CREATED), " OR EXISTS (SELECT 1 FROM google_calendar_operations fo WHERE fo.installation_id = 'primary' AND fo.event_id = g.event_id AND fo.action = 'upsert' AND fo.status = 'failed' AND fo.next_attempt_at IS NOT NULL)) AND g.meeting_id IN (", target,
       `) AND ${googleReady} ON CONFLICT(installation_id, event_id) DO UPDATE SET action = 'delete', starts_at = NULL, ends_at = NULL, status = 'pending', attempts = 0, next_attempt_at = excluded.next_attempt_at, last_error = NULL, updated_at = excluded.updated_at`),
     // Runs after the insert above, which has already turned a retried create into its delete (action is no longer upsert).
     statement(db, "UPDATE google_calendar_operations SET status = 'delivered', next_attempt_at = NULL, last_error = NULL, updated_at = ", at,
@@ -271,8 +279,10 @@ export function discordCalendarLeftPruning(db: D1Database, now: string, when: Ca
  * 3. The mappings, operations and `calendar:%` state go.
  *
  * `guildId` is the server being left when the caller could read it from the credentials; when it could not (null), the
- * server the last save recorded is used, and when there is none either, nothing can be recorded or remembered: the
- * events stay on a server nobody can name. `when` is discordCredentialsStill for a save and omitted for a removal. `recorded` counts
+ * server the last save recorded is used, and when there is none either, nothing can be recorded or remembered, so
+ * nothing goes either (ledger N15 a): the mappings, operations and `calendar:%` state stay, the events stay linked to
+ * their meetings, and setting the same server up again updates them where they are instead of creating them twice
+ * (discordCalendarUnnamedEvents counts them for the caller to report). `when` is discordCredentialsStill for a save and omitted for a removal. `recorded` counts
  * the events recorded in step 1. Run before the statement that stores or removes the credentials, in the same batch.
  */
 export function discordCalendarLeave(db: D1Database, now: string, guildId: string | null, when: CalendarTarget = always): { statements: D1Statement[]; recorded: (results: readonly D1Result[], offset: number) => number } {
@@ -285,12 +295,20 @@ export function discordCalendarLeave(db: D1Database, now: string, guildId: strin
       removal("discord_calendar_operations x WHERE x.installation_id = 'primary' AND x.action = 'delete' AND x.status != 'delivered' AND x.event_id IS NOT NULL"),
       statement(db, "UPDATE calendar_event_removals SET target = ", server, " WHERE installation_id = 'primary' AND provider = 'discord' AND target IS NULL AND ", server, " IS NOT NULL AND ", when),
       statement(db, `INSERT OR REPLACE INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) SELECT 'primary', 'discord', '${LEFT_PREFIX}' || `, server, ` || ':' || x.meeting_id, COALESCE(x.event_id, ''), CAST(x.generation AS TEXT), ? FROM ${live} AND x.active = 1 AND `, { sql: "", values: [now, now] }, server, " IS NOT NULL AND ", when),
-      statement(db, "DELETE FROM discord_calendar_operations WHERE installation_id = 'primary' AND ", when),
-      statement(db, "DELETE FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND ", when),
-      statement(db, `DELETE FROM ${discordState}state_key LIKE 'calendar:%' AND `, when),
+      statement(db, "DELETE FROM discord_calendar_operations WHERE installation_id = 'primary' AND ", server, " IS NOT NULL AND ", when),
+      statement(db, "DELETE FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND ", server, " IS NOT NULL AND ", when),
+      statement(db, `DELETE FROM ${discordState}state_key LIKE 'calendar:%' AND `, server, " IS NOT NULL AND ", when),
     ],
     recorded: (results, offset) => (results[offset]?.meta?.changes ?? 0) + (results[offset + 1]?.meta?.changes ?? 0),
   };
+}
+/**
+ * A statement for the batch that removes the Discord connection, run before discordCalendarLeave: when no server can be
+ * named (`guildId` null and none recorded), how many events of meetings that have not ended stay on Discord, still
+ * linked to their meetings (ledger N15 a). Returns one row, `kept`: 0 whenever the server is known.
+ */
+export function discordCalendarUnnamedEvents(db: D1Database, now: string, guildId: string | null, when: CalendarTarget = always): D1Statement {
+  return statement(db, `SELECT CASE WHEN COALESCE(?, ${discordCalendarServerSql}) IS NULL AND `, { sql: "", values: [guildId] }, when, ` THEN (SELECT COUNT(*) FROM discord_calendar_event_mappings x JOIN meetings xm ON xm.installation_id = x.installation_id AND xm.id = x.meeting_id WHERE x.installation_id = 'primary' AND x.event_id IS NOT NULL AND ${notEnded("xm")}) ELSE 0 END AS kept`, { sql: "", values: [now] });
 }
 /**
  * Statements for connecting a Discord server (`guildId`) that was not the connected one: after discordCalendarLeave
@@ -381,12 +399,16 @@ export async function dueCalendarWork<T extends { eventId?: string | null }>(db:
   const combined = `SELECT * FROM (${operationsSql}) UNION ALL SELECT * FROM (SELECT ${removalColumns}, r.attempts, r.target FROM calendar_event_removals r WHERE r.installation_id = 'primary' AND r.provider = '${provider}' AND r.next_attempt_at IS NOT NULL AND r.next_attempt_at <= ? ORDER BY r.next_attempt_at LIMIT ${limit})`;
   const rows = (await db.prepare(combined).bind(...values, now).all<Row>()).results ?? [];
   const operations = rows.filter((row) => row.removalAttempts == null);
-  const removals = rows.filter((row) => row.removalAttempts != null).slice(0, Math.max(0, limit - operations.length)).map((row) => ({ eventId: String(row.eventId), attempts: Number(row.removalAttempts), target: row.removalTarget ?? null }));
+  // Discord's orphan checks come back as operation rows with action 'orphan' (processDiscordCalendarOperations); they
+  // send no event change, so they take nothing from the removals' share of the limit.
+  const sending = operations.filter((row) => (row as { action?: unknown }).action !== "orphan").length;
+  const removals = rows.filter((row) => row.removalAttempts != null).slice(0, Math.max(0, limit - sending)).map((row) => ({ eventId: String(row.eventId), attempts: Number(row.removalAttempts), target: row.removalTarget ?? null }));
   return { operations, removals };
 }
-/** The remote event is gone (deleted now, or already missing). */
-export async function completeCalendarRemoval(db: D1Database, provider: CalendarProvider, removal: CalendarRemoval): Promise<void> {
-  await db.prepare("DELETE FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = ? AND event_id = ?").bind(provider, removal.eventId).run();
+/** The remote event is gone (deleted now, or already missing). `also` runs in the same batch. */
+export async function completeCalendarRemoval(db: D1Database, provider: CalendarProvider, removal: CalendarRemoval, also: D1Statement[] = []): Promise<void> {
+  const done = db.prepare("DELETE FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = ? AND event_id = ?").bind(provider, removal.eventId);
+  if (also.length) await db.batch([done, ...also]); else await done.run();
 }
 const removalAudit = (db: D1Database, action: string, provider: CalendarProvider, metadata: unknown, now: string) => db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', NULL, ?, 'integration', ?, ?, ?)").bind(crypto.randomUUID(), action, provider, JSON.stringify(metadata), now);
 /** When a refused removal is tried again: 15 minutes, doubling to a day at most, or later if the provider asks. */
@@ -411,7 +433,22 @@ export async function failCalendarRemoval(db: D1Database, provider: CalendarProv
  */
 export async function dropCalendarRemoval(db: D1Database, provider: CalendarProvider, removal: CalendarRemoval): Promise<void> {
   const now = new Date().toISOString();
-  await db.batch([db.prepare("DELETE FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = ? AND event_id = ?").bind(provider, removal.eventId), removalAudit(db, "calendar.event_removal_abandoned", provider, { eventId: removal.eventId, attempts: removal.attempts, ...(provider === "discord" && removal.target ? { serverId: removal.target } : {}), error: "The calendar or server this event is on is no longer the one configured" }, now)]);
+  await db.batch([
+    // The Discord card counts these (N15 d), as the dashboard has no view of the audit log. Counted only while the row is
+    // still there, so two deliveries dropping the same removal count it once.
+    ...(provider === "discord" ? [db.prepare(`INSERT INTO integration_state (installation_id, provider, state_key, external_id, updated_at) SELECT 'primary', 'discord', '${DISCORD_UNREMOVED_KEY}', '1', ? WHERE EXISTS (SELECT 1 FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = 'discord' AND event_id = ?) ON CONFLICT(installation_id, provider, state_key) DO UPDATE SET external_id = CAST(CAST(integration_state.external_id AS INTEGER) + 1 AS TEXT), updated_at = excluded.updated_at`).bind(now, removal.eventId)] : []),
+    db.prepare("DELETE FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = ? AND event_id = ?").bind(provider, removal.eventId), removalAudit(db, "calendar.event_removal_abandoned", provider, { eventId: removal.eventId, attempts: removal.attempts, ...(provider === "discord" && removal.target ? { serverId: removal.target } : {}), error: "The calendar or server this event is on is no longer the one configured" }, now)]);
+}
+/** The integration_state key counting Discord events dropped because their server is no longer the connected one. */
+const DISCORD_UNREMOVED_KEY = "calendar-unremoved";
+/** A column for the Discord card's status read: how many events on servers no longer connected could not be removed. */
+export const discordCalendarUnremovedSql = `COALESCE((SELECT CAST(external_id AS INTEGER) FROM ${discordState}state_key = '${DISCORD_UNREMOVED_KEY}'), 0) AS unremoved`;
+/**
+ * A statement that clears that count. It is history, not a queue: the Admin is told to delete those events by hand, so
+ * the count goes when they remove Discord or run its Sync all, both of which they do while looking at the calendar.
+ */
+export function discordCalendarUnremovedClear(db: D1Database, when: CalendarTarget = always): D1Statement {
+  return statement(db, `DELETE FROM ${discordState}state_key = '${DISCORD_UNREMOVED_KEY}' AND `, when);
 }
 /** A statement that makes every removal the card reports as needing another attempt due again, with a fresh allowance. */
 export function calendarRemovalRetry(db: D1Database, provider: CalendarProvider, now: string): D1Statement {
@@ -449,6 +486,51 @@ export function discordCalendarHold(db: D1Database, until: string, now: string, 
     ...(scope === "upsert" ? [] : [db.prepare("UPDATE calendar_event_removals SET next_attempt_at = ? WHERE installation_id = 'primary' AND provider = 'discord' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?").bind(until, now)]),
   ];
 }
+/**
+ * What a hold was for, when it is a refusal only an Admin can end (ledger N7): a rejected bot token, a server the bot is
+ * no longer in, a missing permission (either scope: a bot without Manage Events is refused both, in turns), or
+ * credentials that cannot be read. A rate limit ends by itself and is not counted.
+ */
+export type DiscordCalendarHoldKind = "token" | "server" | "permission" | "configuration";
+/** The integration_state row counting holds of one kind in a row: external_id the kind, content_hash the count, updated_at the first of them. */
+const HOLD_KEY = "calendar-hold";
+/** Holds of the same kind in a row after which the Discord card says delivery needs attention: 8 × 15 minutes, about two hours. */
+export const DISCORD_CALENDAR_ATTENTION_HOLDS = 8;
+/**
+ * Statements for the batch that starts a hold of `kind`: one more hold in a row (or the first, when the last was of
+ * another kind), and the audit entry when the count reaches DISCORD_CALENDAR_ATTENTION_HOLDS (once: later holds go past it).
+ */
+export function discordCalendarHoldCount(db: D1Database, kind: DiscordCalendarHoldKind, now: string): D1Statement[] {
+  return [
+    db.prepare(`INSERT INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) VALUES ('primary', 'discord', '${HOLD_KEY}', ?, '1', ?) ON CONFLICT(installation_id, provider, state_key) DO UPDATE SET content_hash = CASE WHEN integration_state.external_id = excluded.external_id THEN CAST(CAST(integration_state.content_hash AS INTEGER) + 1 AS TEXT) ELSE '1' END, updated_at = CASE WHEN integration_state.external_id = excluded.external_id THEN integration_state.updated_at ELSE excluded.updated_at END, external_id = excluded.external_id`).bind(kind, now),
+    db.prepare(`INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', NULL, 'discord.calendar_hold_escalated', 'integration', 'discord', json_object('reason', external_id, 'holds', CAST(content_hash AS INTEGER), 'since', updated_at), ? FROM ${discordState}state_key = '${HOLD_KEY}' AND CAST(content_hash AS INTEGER) = ${DISCORD_CALENDAR_ATTENTION_HOLDS}`).bind(crypto.randomUUID(), now),
+  ];
+}
+/** A statement that starts the count again: a delivery went through, or an Admin chose Retry, Sync all or verified Discord. */
+export function discordCalendarHoldCountClear(db: D1Database): D1Statement {
+  return db.prepare(`DELETE FROM ${discordState}state_key = '${HOLD_KEY}'`);
+}
+/** Columns for the Discord card's status read: the kind of the holds in a row, how many, and since when. */
+export const discordCalendarHoldStatusSql = `(SELECT external_id FROM ${discordState}state_key = '${HOLD_KEY}') AS holdKind, (SELECT CAST(content_hash AS INTEGER) FROM ${discordState}state_key = '${HOLD_KEY}') AS holds, (SELECT updated_at FROM ${discordState}state_key = '${HOLD_KEY}') AS holdSince`;
+
+/**
+ * Discord creates that may have gone through but were never linked, whose meetings are being deleted outright (ledger
+ * N7): an upsert not yet delivered that a delivery claimed (its lease token is still on the row: the delivery died
+ * before its closing batch) or that failed after an attempt, while its mapping has no event. An upsert marked delivered
+ * counts too when it has no event_id: a meeting deletion settles a superseded upsert as delivered without its closing
+ * batch. One the closing batch completed carries its event_id, so whatever it created is linked or recorded already. Deleting the meetings takes the operation and
+ * the mapping, so nothing would name such an event again. Each is remembered as `calendar-orphan:<meeting>:<generation>`
+ * in integration_state (external_id the server, content_hash the checks made), and the Discord delivery later looks for
+ * an event at exactly that meeting's correlation location and queues its removal (processDiscordCalendarOperations).
+ * Only a location LancerLogin computed from this installation's own meeting id and generation ever matches, so no event
+ * of another installation or a person is touched. `keep` is restore's JSON array of meeting ids that stay. Run in the
+ * batch that deletes the meetings, before that statement, beside calendarRemovalStatements.
+ */
+export const DISCORD_ORPHAN_PREFIX = "calendar-orphan:";
+export function discordCalendarOrphanChecks(db: D1Database, now: string, guildId: string | null, keep?: string): D1Statement {
+  return db.prepare(`INSERT OR IGNORE INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) SELECT 'primary', 'discord', '${DISCORD_ORPHAN_PREFIX}' || o.meeting_id || ':' || o.generation, COALESCE(?, ${discordCalendarServerSql}), '0', ? FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.action = 'upsert' AND (o.status != 'delivered' OR o.event_id IS NULL) AND (o.lease_token IS NOT NULL OR o.attempts > 0) AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings x WHERE x.installation_id = 'primary' AND x.meeting_id = o.meeting_id AND x.generation = o.generation AND x.event_id IS NOT NULL)${keep === undefined ? "" : " AND o.meeting_id NOT IN (SELECT value FROM json_each(?))"}`).bind(guildId, now, ...(keep === undefined ? [] : [keep]));
+}
+
 /**
  * Statements that end a hold, for the Discord card's retry: held operations become due as when they were queued and
  * held removals due now. Attempts are kept. Only rows whose time changes are written, so each statement's `changes` is

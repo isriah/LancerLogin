@@ -50,28 +50,39 @@ test("member history applies meeting status actions and refreshes outcomes and p
   await expect(row.getByRole("button", { name: "Absent", exact: true })).toBeDisabled();
   await expect(page.locator(".member-profile-details")).toContainText("50%");
   const initialReads = state.reads;
-  page.once("dialog", dialog => dialog.accept(""));
+  // One click saves with no prompt (N47); a browser dialog here would fail the test.
+  const prompts: string[] = []; const noPrompt = (dialog: { message(): string; dismiss(): Promise<void> }) => { prompts.push(dialog.message()); void dialog.dismiss(); };
+  page.on("dialog", noPrompt);
   await row.getByRole("button", { name: "Present", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("Marked present.");
+  await expect(row.getByRole("status")).toHaveText("Marked present. Add a note");
   await expect(row.getByRole("button", { name: "Present", exact: true })).toBeDisabled();
   await expect(page.locator(".member-profile-details")).toContainText("100%");
 
-  page.once("dialog", dialog => dialog.dismiss());
-  await row.getByRole("button", { name: "Excuse", exact: true }).click();
   expect(state.writes).toHaveLength(1);
-  page.once("dialog", dialog => dialog.accept("School event"));
   await row.getByRole("button", { name: "Excuse", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("Marked excused.");
+  await expect(row.getByRole("status")).toHaveText("Marked excused. Add a note");
+  expect(state.writes).toHaveLength(2);
+  // The note is added afterwards: Escape leaves it out, Enter saves it as the reason.
+  await row.getByRole("button", { name: "Add a note" }).click();
+  const note = row.getByRole("textbox", { name: "Note for marking Avery excused in Completed build session" });
+  await expect(note).toBeFocused();
+  await note.fill("Not saved"); await note.press("Escape");
+  await expect(note).toHaveCount(0);
+  expect(state.writes).toHaveLength(2);
+  await row.getByRole("button", { name: "Add a note" }).click();
+  await note.fill("School event"); await note.press("Enter");
+  await expect(row.getByRole("status")).toHaveText("Marked excused. Edit note");
+  expect(state.writes).toHaveLength(3);
   await expect(row.locator(".member-history-outcome")).toContainText("School event");
   await expect(row.getByRole("button", { name: "Excuse", exact: true })).toBeDisabled();
-  // The note is optional: accepting an empty prompt still marks the member absent.
-  page.once("dialog", dialog => { expect(dialog.message()).toBe("Optional note for marking Avery absent:"); return dialog.accept(""); });
   await row.getByRole("button", { name: "Absent", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("Marked absent.");
+  await expect(row.getByRole("status")).toHaveText("Marked absent. Add a note");
+  expect(prompts).toEqual([]);
+  page.off("dialog", noPrompt);
 
   page.once("dialog", dialog => { expect(dialog.message()).toContain("Completed build session"); return dialog.dismiss(); });
   await row.getByRole("button", { name: "Clear", exact: true }).click();
-  expect(state.writes).toHaveLength(3);
+  expect(state.writes).toHaveLength(4);
   page.once("dialog", dialog => dialog.accept());
   await row.getByRole("button", { name: "Clear", exact: true }).click();
   await expect(row.getByRole("status")).toHaveText("Attendance records cleared.");
@@ -80,11 +91,12 @@ test("member history applies meeting status actions and refreshes outcomes and p
   await expect(historyRow(page, "Another completed meeting").locator(".attendance-state")).toHaveText("present");
   expect(state.writes).toEqual([
     { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "present", reason: "" } },
+    { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "excused", reason: "" } },
     { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "excused", reason: "School event" } },
     { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-one", disposition: "absent", reason: "" } },
     { path: "/attendance/cleanup", body: { memberId: "member-1", meetingId: "meeting-one", confirmation: "CLEAR ATTENDANCE" } },
   ]);
-  expect(state.reads).toBe(initialReads + 4);
+  expect(state.reads).toBe(initialReads + 5);
 });
 
 test("meeting titles on the member page link to their meeting pages", async ({ page }) => {
@@ -123,10 +135,16 @@ test("Operators can correct member history but cannot clear attendance or edit t
   await expect(page.getByRole("button", { name: "Clear", exact: true })).toHaveCount(0);
   const row = historyRow(page, "Another completed meeting");
   await row.locator("summary").click();
-  page.once("dialog", dialog => dialog.accept("Approved absence"));
   await row.getByRole("button", { name: "Excuse", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("Marked excused.");
-  expect(state.writes).toEqual([{ path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-two", disposition: "excused", reason: "Approved absence" } }]);
+  await expect(row.getByRole("status")).toHaveText("Marked excused. Add a note");
+  await row.getByRole("button", { name: "Add a note" }).click();
+  await row.getByRole("textbox").fill("Approved absence");
+  await row.getByRole("button", { name: "Save note" }).click();
+  await expect(row.getByRole("status")).toHaveText("Marked excused. Edit note");
+  expect(state.writes).toEqual([
+    { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-two", disposition: "excused", reason: "" } },
+    { path: "/attendance/corrections", body: { memberId: "member-1", meetingId: "meeting-two", disposition: "excused", reason: "Approved absence" } },
+  ]);
 });
 
 test("a Re-enroll suggested badge shows for Admins and Operators, and only Admins can dismiss it", async ({ page }) => {
@@ -163,7 +181,6 @@ test("member attendance shows pending and failed saves without changing the disp
   await page.goto("/roster/A-101");
   const row = historyRow(page);
   await row.locator("summary").click();
-  page.once("dialog", dialog => dialog.accept(""));
   await row.getByRole("button", { name: "Present", exact: true }).click();
   await expect(row.getByRole("status")).toHaveText("Saving attendance…");
   for (const button of await page.locator(".member-attendance-actions button").all()) await expect(button).toBeDisabled();
@@ -173,9 +190,8 @@ test("member attendance shows pending and failed saves without changing the disp
   await expect(row.getByRole("button", { name: "Present", exact: true })).toBeEnabled();
   expect(state.writes).toHaveLength(0);
   fail = false;
-  page.once("dialog", dialog => dialog.accept("Confirmed with member"));
   await row.getByRole("button", { name: "Present", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("Marked present.");
+  await expect(row.getByRole("status")).toHaveText("Marked present. Add a note");
 });
 
 for (const theme of ["light", "dark"] as const) {
@@ -258,3 +274,37 @@ for (const theme of ["light", "dark"] as const) {
     });
   }
 }
+
+// N34: an Admin changes the member ID in the edit dialog. It asks first, asks again for an ID that used to be someone
+// else's, and the page moves to the new ID's address.
+test("an Admin changes a member's ID from the edit dialog, and the page follows the new ID", async ({ page }) => {
+  await memberFixture(page);
+  const patches: Record<string, unknown>[] = [];
+  await page.route("**/admin/members/member-1", async route => {
+    const body = route.request().postDataJSON() as Record<string, unknown>; patches.push(body);
+    if (body.memberId === "B-202" && !body.takeFormerId) return route.fulfill({ status: 409, json: { error: "B-202 used to be Test Student B's member ID. Scans and roster files that still use it count for them.", code: "member_id_was_anothers" } });
+    return route.fulfill({ json: { member: { id: "member-1", memberId: body.memberId } } });
+  });
+  await page.route("**/admin/members/B-202/history", route => route.fulfill({ json: { member: { id: "member-1", memberId: "B-202", firstName: "Avery", lastName: "Stone", email: "avery@example.test", active: 1, attendanceRequiredFrom: "2026-01-01" }, labels: [], labelHistory: [], meanAnomalyMinutes: null, attendancePolicy: { currentLabelIds: [], currentCompliances: [], regularAttendance: { rate: 50, from: "2026-01-01", to: "2026-09-25" }, belowTargetWeeks: [], historySummaries: [] }, history: [] } }));
+  await page.goto("/roster/A-101");
+  await page.getByRole("button", { name: "Edit Avery Stone", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "Edit roster member" });
+  const field = editor.getByLabel("Member ID");
+  await expect(field).toHaveValue("A-101");
+  await expect(editor.locator("#edit-member-id-note")).toHaveCount(0);
+  await field.fill("B-202");
+  await expect(editor.locator("#edit-member-id-note")).toHaveText("Kiosks use the new ID after their next sync. A-101 keeps working for scans and roster files until you give it to someone else.");
+  // Declining the first question sends nothing.
+  const asked: string[] = [];
+  page.once("dialog", dialog => { asked.push(dialog.message()); return dialog.dismiss(); });
+  await editor.getByRole("button", { name: "Save member" }).click();
+  expect(patches).toEqual([]);
+  await expect(editor).toBeVisible();
+  page.on("dialog", dialog => { asked.push(dialog.message()); return dialog.accept(); });
+  await editor.getByRole("button", { name: "Save member" }).click();
+  await expect(page).toHaveURL(/\/roster\/B-202$/);
+  await expect(editor).toHaveCount(0);
+  expect(asked[0]).toContain("Change Avery Stone's member ID from A-101 to B-202?");
+  expect(asked[2]).toBe("B-202 used to be Test Student B's member ID. Scans and roster files that still use it count for them. Give B-202 to Avery Stone anyway?");
+  expect(patches.map(body => [body.memberId, body.takeFormerId])).toEqual([["B-202", undefined], ["B-202", true]]);
+});

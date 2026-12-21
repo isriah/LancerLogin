@@ -1,10 +1,10 @@
-import { calendarTargets, completeCalendarRemoval, dueCalendarWork, failCalendarRemoval, CALENDAR_DUE_NOW, calendarCatchUp, calendarFailedRetry, calendarRemovalDisconnectStatements, calendarRemovalRetry, calendarWaitingCount, dropCalendarRemoval, type CalendarQueueSummary } from "../calendar-queue.ts";
+import { calendarTargets, completeCalendarRemoval, dueCalendarWork, failCalendarRemoval, CALENDAR_DUE_NOW, GOOGLE_EVENT_MAYBE_CREATED, calendarCatchUp, calendarFailedRetry, calendarRemovalDisconnectStatements, calendarRemovalRetry, calendarWaitingCount, dropCalendarRemoval, type CalendarQueueSummary } from "../calendar-queue.ts";
 import { createSignedStateCodec } from "../runtime-security.ts";
 import { decryptIntegration, encryptIntegration } from "../integration-crypto.ts";
 import { type D1Database, type D1Result } from "../d1-usage.ts";
 import { SchedulerBudgetError, type PassCost } from "../scheduler-budget.ts";
 import { HttpError } from "../http-error.ts";
-import { type Env, GoogleCalendarProviderError, type GoogleCalendarSecret, type ModuleProviderAuthority, type Role, cookie, googleCalendarReauthorizationRequired, googleRefreshTokenExpiresAt, parseJson, passAllows, passMore, readIntegrationSecret, requireDatabase, requireProviderAuthority, requireRole, response, sealIntegrationSecret, sha256Hex, writeAudit } from "./core.ts";
+import { type Env, GoogleCalendarProviderError, type GoogleCalendarSecret, IntegrationUnreadableError, type ModuleProviderAuthority, type Role, cookie, googleCalendarReauthorizationRequired, googleRefreshTokenExpiresAt, parseJson, passAllows, passMore, readIntegrationSecret, requireDatabase, requireProviderAuthority, requireRole, response, sealIntegrationSecret, sha256Hex, writeAudit } from "./core.ts";
 import { deliveryPausedUntil, durableScheduler } from "./delivery.ts";
 import { discordConfiguration } from "./discord-core.ts";
 import { type GoogleCalendarAuthorizationRecord, googleCalendarAuthorizationRecord, googleCalendarRedirectUri, integrationErrorRedirect } from "./integration-support.ts";
@@ -168,7 +168,9 @@ function googleCalendarRetryAt(attempts: number, error: GoogleCalendarProviderEr
   const backoff = Math.min(3_600_000, Math.max(60_000, 2 ** Math.min(attempts, 12) * 1_000, error.retryAfterMs ?? 0));
   return new Date(Date.now() + backoff).toISOString();
 }
-const googleCalendarFailure = (error: unknown) => error instanceof GoogleCalendarProviderError ? error : new GoogleCalendarProviderError(503, "Google Calendar is temporarily unavailable. LancerLogin will retry automatically.", true);
+// Credentials that cannot be read keep their own reason, as the Discord queue stores it, so the card says what to do;
+// the work is still retried with the queue's backoff, and goes out once an Admin saves the credentials again.
+const googleCalendarFailure = (error: unknown) => error instanceof GoogleCalendarProviderError ? error : error instanceof IntegrationUnreadableError ? new GoogleCalendarProviderError(503, error.message, true) : new GoogleCalendarProviderError(503, "Google Calendar is temporarily unavailable. LancerLogin will retry automatically.", true);
 // Operations are queued by meeting routes (calendar-queue.ts) while a delivery may be in flight. Every write that settles
 // an operation names the updated_at the delivery read: a meeting change queued since then keeps its pending operation.
 /**
@@ -181,7 +183,9 @@ async function markGoogleCalendarOperationFailure(db: D1Database, operation: Goo
   const maybeCreated = sent && operation.action !== "delete" && nextAttemptAt !== null;
   const results = await db.batch([
     db.prepare("UPDATE google_calendar_operations SET status = 'failed', attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE installation_id = 'primary' AND event_id = ? AND updated_at = ?").bind(attempts, nextAttemptAt, providerError.message.slice(0, 300), now, operation.eventId, operation.updatedAt),
-    db.prepare("UPDATE google_calendar_event_mappings SET last_error = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND event_id = ?").bind(providerError.message.slice(0, 300), now, operation.meetingId, operation.eventId),
+    // The mapping keeps that the event may exist (GOOGLE_EVENT_MAYBE_CREATED) through any later operation and failure, so
+    // deleting the meeting still deletes the event after an edit, Retry or Sync all has queued the create again (N13).
+    db.prepare("UPDATE google_calendar_event_mappings SET last_error = CASE WHEN ?1 = 1 OR last_error = ?2 THEN ?2 ELSE ?3 END, updated_at = ?4 WHERE installation_id = 'primary' AND meeting_id = ?5 AND event_id = ?6").bind(maybeCreated ? 1 : 0, GOOGLE_EVENT_MAYBE_CREATED, providerError.message.slice(0, 300), now, operation.meetingId, operation.eventId),
     ...(maybeCreated ? [googleCalendarInFlightDelete(db, operation, now)] : []),
   ]);
   return maybeCreated && (results[2]?.meta?.changes ?? 0) > 0;

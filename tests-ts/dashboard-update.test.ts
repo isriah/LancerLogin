@@ -488,4 +488,6 @@ test("a prepared update's status says nothing changes until its backup is saved 
   const request = { state: "prepared", targetTag: "v1.0.0", maintenance: false, errorCode: null, mode: "release" } as WebUpdateRequest;
   assert.equal(webUpdateStatus(request), "Update to v1.0.0. Update prepared. Nothing changes until you confirm that you saved its backup.");
   assert.match(webUpdateStatus({ ...request, mode: "modules" }), /^Module changes for v1\.0\.0\. Update prepared\./);
+  // Withdrawn with Cancel: recorded as expired with the code cancelled.
+  assert.equal(webUpdateStatus({ ...request, state: "expired", errorCode: "cancelled" }), "Update to v1.0.0. Cancelled before it started; nothing changed.");
 });

@@ -1,4 +1,4 @@
-// Module catalog reconciliation cases that need no plugin, run without composing one. The Outreach-dependent cases are in outreach/module-catalog.ts (outreach-module-catalog.test.ts).
+// Module catalog reconciliation cases that need no plugin, run without composing one. The Outreach-dependent cases are the Outreach plugin's own, in its core-tests/tests-ts/outreach/module-catalog.ts, overlaid when it is composed (scripts/plugin-core-tests.mjs).
 // quick-check: covers apps/api/migrations/**
 import test from "node:test";
 import assert from "node:assert/strict";

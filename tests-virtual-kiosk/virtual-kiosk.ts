@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { expect, type APIRequestContext, type Page } from "@playwright/test";
 import { passwordProof } from "../packages/shared/src/password-key.mjs";
 import { scanDebounceMs as productionScanDebounceMs } from "../apps/kiosk/src/scanner.mjs";
@@ -85,6 +87,34 @@ export async function adminApi(request: APIRequestContext, options: { signIn?: b
 }
 
 /** Sets the kiosk's identification method and waits until the kiosk uses it. */
+/**
+ * Runs one SQL statement on the local stack's D1 database directly, for state no API can set. The running Worker holds
+ * the same database, so a write can meet SQLITE_BUSY: it is tried again, waiting a little longer each time.
+ */
+export async function executeLocalD1(request: APIRequestContext, sql: string) {
+  const preview = join(dirname((await status(request)).adminFile), "preview");
+  const run = () => spawnSync(process.execPath, [resolve("node_modules/wrangler/bin/wrangler.js"), "d1", "execute", "lancerlogin-plugin-dev", "--local", "--config", join(preview, "wrangler.json"), "--persist-to", join(preview, "state"), "--command", sql], { encoding: "utf8", env: { ...process.env, CI: "true" } });
+  let result = run();
+  for (let attempt = 1; attempt < 6 && result.status !== 0 && /SQLITE_BUSY|database is locked/.test(`${result.stdout}${result.stderr}`); attempt++) {
+    await new Promise((done) => setTimeout(done, 500 * attempt));
+    result = run();
+  }
+  expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+}
+
+/**
+ * Waits until the Worker, not only the kiosk, has the kiosk online with its fingerprint reader ready, as dashboard
+ * enrollment requires. The Worker holds what the last heartbeat said (every 5 s on the virtual kiosk), so after a reader
+ * fault it can still say offline for a moment after the kiosk itself has recovered.
+ */
+export async function workerReaderReady(request: APIRequestContext, index = 0) {
+  const api = await adminApi(request), { kioskId } = await kiosk(request, index);
+  await expect.poll(async () => {
+    const listed = (await api.get("/admin/kiosks")).kiosks.find((item: { id: string }) => item.id === kioskId) as { readerOnline?: number; authenticationMethod?: string; lastSeenAt?: string } | undefined;
+    return Boolean(listed?.readerOnline === 1 && listed.authenticationMethod === "fingerprint" && listed.lastSeenAt && Date.now() - Date.parse(listed.lastSeenAt) < 60_000);
+  }, { timeout: 30_000 }).toBe(true);
+}
+
 export async function useAuthenticationMethod(request: APIRequestContext, method: "fingerprint" | "member_id") {
   const api = await adminApi(request);
   const { kioskId, url } = await kiosk(request);

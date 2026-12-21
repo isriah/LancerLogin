@@ -6,7 +6,7 @@ import { completeOfficialRelease, compareReleaseVersions, parseReleaseVersion, t
 import { readUpdateChannel } from "./update-channel.ts";
 import { resolveOfficialRelease } from "./release-discovery.ts";
 import { contentsAccess, credentialExpiry, credentialStatus, credentialUsable, observeCredentialResponse, type CredentialStatus } from "./github-credential.ts";
-import type { CredentialOrigin } from "./github-credential-store.ts";
+import { contentsWithEarlierWorkflowCode, type CredentialOrigin } from "./github-credential-store.ts";
 import { latestRefreshRun, proposeRepositoryFiles, repositoryFilesStatus, unknownRefreshRun, unknownRepositoryFiles, type GitHubCall, type RefreshRun, type RepositoryFiles, type RepositoryFilesProposal } from "./repository-files.ts";
 type Result<T = unknown> = { results?: T[]; meta?: { changes?: number } };
 interface Statement { bind(...values: unknown[]): Statement; first<T = unknown>(): Promise<T | null>; all<T = unknown>(): Promise<Result<T>>; run(): Promise<Result>; }
@@ -193,6 +193,9 @@ export async function prepareWebUpdate(env: WebUpdateEnv, actorId?: string, opti
   const prior = await latestUpdate(env);
   if (prior && !terminal.has(prior.state)) return updateView(prior, env);
   if (prior?.started_at && Date.now() - Date.parse(prior.started_at) < 120_000) fail(429, "cooldown", "Wait two minutes before preparing another update.");
+  // A prepared request is reused without asking GitHub again. Once cancelled it is not, so it holds the same preparation
+  // until two minutes after it was prepared: cancel and prepare cannot ask GitHub for the same thing more often than that.
+  if (prior?.error_code === cancelledCode && Date.now() - Date.parse(prior.created_at) < 120_000 && await samePreparation(env, prior, mode)) fail(429, "cooldown", "Wait two minutes after preparing an update before preparing it again.");
   await options.guard?.();
   const metadata = await github(`/repos/${repo}`, env, {}, "private");
   if (!metadata.ok || (await metadata.json() as { private?: boolean }).private !== true) fail(503, "not_private", "Web updates require the configured private deployment repository.");
@@ -243,6 +246,19 @@ export async function prepareWebUpdate(env: WebUpdateEnv, actorId?: string, opti
   // too long to read here): they keep the release they run. Said once, in the answer to the preparation that skipped them.
   const deferred = prepared!.id === id ? (followed?.deferred ?? []).slice(0, maximumReleasePins).map((moduleId) => ({ id: moduleId })) : [];
   return { ...updateView(prepared, env), ...(deferred.length ? { deferredModules: deferred } : {}) };
+}
+/**
+ * Whether a preparation now asks for what a cancelled request did, as far as D1 can tell without GitHub: the same mode,
+ * the same update track, and no module selection commit or track change recorded since it was prepared. Each of those
+ * expires a prepared request, so after one the next preparation is new, not a repeat. Only the newest 200 audit records
+ * are read, which bounds the cost; a change older than those (more than 200 records in two minutes) is not seen and the
+ * preparation waits out the two minutes instead. A newer release published meanwhile is also not seen: only GitHub knows it.
+ */
+async function samePreparation(env: WebUpdateEnv, row: UpdateRow, mode: WebUpdateMode): Promise<boolean> {
+  if ((row.mode ?? "release") !== mode) return false;
+  const found = await db(env).prepare("SELECT (SELECT update_channel FROM installation_update_settings WHERE installation_id = 'primary') AS channel, EXISTS (SELECT 1 FROM (SELECT installation_id, action, created_at FROM audit_log ORDER BY rowid DESC LIMIT 200) WHERE installation_id = 'primary' AND action IN ('module_selection.changed', 'update_channel.changed') AND created_at >= ?) AS changed")
+    .bind(row.created_at).first<{ channel: string; changed: number }>();
+  return found?.channel === (row.update_channel ?? "stable") && !found.changed;
 }
 /** Active requests that are past preparation: plugin selection changes are refused until they finish. */
 export async function startedUpdate(env: WebUpdateEnv): Promise<UpdateRow | null> {
@@ -295,6 +311,31 @@ export async function startWebUpdate(env: WebUpdateEnv, input: Record<string, un
     await db(env).prepare("UPDATE web_update_requests SET state = ?, error_code = ?, updated_at = ? WHERE installation_id = 'primary' AND id = ? AND state = 'dispatching'").bind(definiteRejection ? "failed" : "dispatching", code, now, row.id).run();
   }
   return updateView(await requestRow(env, row.id), env);
+}
+/** The error_code of a prepared request an Admin cancelled; its state is expired, like any other withdrawn preparation. */
+export const cancelledCode = "cancelled";
+/**
+ * Cancel on the update card: withdraws a prepared request so the next press prepares afresh. Only a request still in
+ * state 'prepared' can change, in the same single conditional UPDATE that startWebUpdate's claim uses in reverse: start
+ * moves 'prepared' to 'dispatching' before it sends anything to GitHub, so whichever statement D1 runs first wins, and a
+ * cancel that loses the race to a start changes nothing. The audit record is written in the same batch, only while the
+ * request is still prepared, with a fixed id so it can never be written twice. Cancelling nothing (an unknown, started or
+ * finished request) is not an error: it answers with cancelled: false and the current status. A cancel answers from the
+ * row it changed, so nothing read after it can turn a committed cancel into a failure. Makes no GitHub request.
+ */
+export async function cancelWebUpdate(env: WebUpdateEnv, input: Record<string, unknown>, actorId?: string) {
+  if (Object.keys(input).some((key) => key !== "requestId")) fail(400, "invalid_request", "Only the prepared request is accepted.");
+  if (typeof input.requestId !== "string" || !uuid.test(input.requestId)) fail(400, "invalid_request", "Choose the prepared update request.");
+  const id = input.requestId as string; const now = new Date().toISOString(); const database = db(env);
+  const statements = [
+    database.prepare("INSERT OR IGNORE INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT 'web-update-cancelled:' || id, 'primary', ?, 'web_update.cancelled', 'web_update', id, json_object('release', release_tag, 'mode', mode), ? FROM web_update_requests WHERE installation_id = 'primary' AND id = ? AND state = 'prepared'").bind(actorId ?? null, now, id),
+    database.prepare(`UPDATE web_update_requests SET state = 'expired', error_code = '${cancelledCode}', updated_at = ? WHERE installation_id = 'primary' AND id = ? AND state = 'prepared' RETURNING *`).bind(now, id),
+  ];
+  // One batch is one transaction in D1. Without batch support (never in a Worker) the record is written first.
+  const results: Array<Result<UpdateRow>> = database.batch ? await database.batch(statements) as Array<Result<UpdateRow>> : [await statements[0]!.run() as Result<UpdateRow>, await statements[1]!.all<UpdateRow>()];
+  const withdrawn = results[1]?.results?.[0];
+  if (withdrawn?.id === id) return { ...updateView(withdrawn, env), cancelled: true };
+  return { ...updateView(await latestUpdate(env), env), cancelled: false };
 }
 /** Any row means an update has suspended writes. */
 export const maintenanceSql = "SELECT id FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1 LIMIT 1";
@@ -369,10 +410,24 @@ ${env.WEB_UPDATE_TOKEN}`;
 /**
  * Settings > Updates: proposes the installed release's workflow files in a pull request in the deployment repository.
  * The installer reviews and merges it on GitHub; nothing is merged here.
+ *
+ * The transition guard (github-credential-store.ts) and this pull request. Opening it needs Contents, Pull requests and
+ * Workflows on the token, so with a pasted token and upgrade-web.yml in the repository it is exactly the combination the
+ * guard refuses everywhere else. The guard exists so that a token that can change the repository's files is not used
+ * while upgrade-web.yml, which runs those files beside the Cloudflare credential, is there. One pull request is the
+ * sanctioned exception: the launcher's transition, which deletes upgrade-web.yml. It is the only way out from the
+ * dashboard (the guard's own message points to it), it writes only to its own branch, and merging it is what ends the
+ * exposure. Every other proposal made with a pasted token that would leave upgrade-web.yml in the repository is refused
+ * before anything is written, so the exposure never outlasts that one pull request. The pull request asks for a prompt
+ * merge and for Pull requests and Workflows to be taken off the token afterwards. Module commits and the contents re-check
+ * keep the guard until the file is gone. The earlier Worker secrets were never under the guard and are not here either.
  */
 export async function updateRepositoryFiles(env: WebUpdateEnv): Promise<RepositoryFilesProposal> {
   const repo = repository(env); credential(env);
-  try { return await proposeRepositoryFiles(probe(env), fail, repo, env.RELEASE_VERSION, repositoryFileOptions(env)); }
+  const guard = env.githubCredential?.source === "stored" ? ({ leavesEarlierWorkflow }: { leavesEarlierWorkflow: boolean }) => {
+    if (leavesEarlierWorkflow) fail(409, contentsWithEarlierWorkflowCode, `${repo} still has the earlier update workflow, upgrade-web.yml, and this pull request would leave it there. That workflow runs the repository's own scripts in a job that receives the Cloudflare credential, so the pasted GitHub token is not used to change the repository's files while it exists. The only exception is the pull request that removes it. No change was made. Update the files on GitHub instead.`);
+  } : undefined;
+  try { return await proposeRepositoryFiles(probe(env), fail, repo, env.RELEASE_VERSION, repositoryFileOptions(env), guard); }
   finally { filesCache = undefined; }
 }
 function configuredRepository(env: WebUpdateEnv): string | null {
@@ -430,6 +485,8 @@ export async function updateSetup(env: WebUpdateEnv): Promise<UpdateSetup> {
     controller: controller.state, workflow, repositoryFiles, ...(reportRefresh ? { refreshRun } : {}),
   };
 }
+/** When Check again may next skip the caches in this isolate; 0 when it may now. */
+export function setupRecheckAvailableAt(): number { return lastRecheck ? lastRecheck + recheckIntervalMs : 0; }
 /**
  * Settings > Updates > Setup status > Check again: reads the controller, repository files and latest refresh run from
  * GitHub instead of the cache. Within the 30-second recheck interval it answers from the cache, which the last recheck refreshed.

@@ -43,20 +43,26 @@ const reviewFor = (body: ChangeBody, overrides: Record<string, unknown> = {}) =>
   // Whether the entry would follow its releases, and that this source's releases can be followed.
   ...(body.action === "remove" ? {} : { following: body.follow === "stable", follow: { available: true }, followStatement }), ...overrides });
 
+/** The selection's SHA after a commit: "1…" becomes "2…", then "3…". */
+const nextSha = (sha: string) => (Number.parseInt(sha[0]!, 16) % 15 + 1).toString(16).repeat(40);
 async function setup(page: Page, initial = pluginState(), snapshot = attendanceSnapshot({ enabled: true, selectionCompleted: true, setupReady: true })) {
   let state = initial; let update: WebUpdateRequest | null = null; let completed: WebUpdateRequest | null = null; let prepares = 0; let statusFailure = false;
+  // The cancelled request that holds the next preparation, as the Worker's two-minute rule does.
+  let cancelHold: WebUpdateRequest | undefined;
   const posts: Array<{ path: string; body: unknown }> = [];
   await page.route("**/platform/modules", (route) => route.fulfill({ json: snapshot }));
   await page.route("**/admin/update-info", (route) => route.fulfill({ json: { releaseVersion: version, workflowUrl } }));
   await page.route("**/__lancerlogin-release", (route) => route.fulfill({ json: { releaseVersion: version } }));
   await page.route("**/admin/plugins", (route) => route.fulfill({ json: state }));
-  await page.route("**/admin/plugins/review", (route) => { const body = route.request().postDataJSON() as ChangeBody; posts.push({ path: "review", body }); return route.fulfill({ json: reviewFor(body) }); });
+  // As the Worker does, a review is of the selection it read, and a commit made against another selection is refused.
+  await page.route("**/admin/plugins/review", (route) => { const body = route.request().postDataJSON() as ChangeBody; posts.push({ path: "review", body }); return route.fulfill({ json: reviewFor(body, state.selection ? { selectionSha: state.selection.sha } : {}) }); });
   await page.route("**/admin/plugins/release", (route) => {
     posts.push({ path: "release", body: route.request().postDataJSON() });
     return route.fulfill({ json: { release: stableRelease } });
   });
   await page.route("**/admin/plugins/change", (route) => {
-    const body = route.request().postDataJSON() as Required<ChangeBody>; posts.push({ path: "change", body });
+    const body = route.request().postDataJSON() as Required<ChangeBody> & { selectionSha?: string }; posts.push({ path: "change", body });
+    if (state.selection && body.selectionSha !== state.selection.sha) return route.fulfill({ status: 409, json: { error: "The module selection changed since you reviewed it. Review the change again.", code: "selection_changed" } });
     const previous = state.selection!.modules.find((entry) => entry.id === body.id);
     // As the Worker does: an update that names no choice keeps what the entry says.
     const follow = body.follow ? body.follow === "stable" ? "stable" as const : null : previous?.follow ?? null;
@@ -64,15 +70,20 @@ async function setup(page: Page, initial = pluginState(), snapshot = attendanceS
     const installed = state.installed.find((item) => item.id === body.id);
     // Switching between following and held at the commit the build runs changes nothing to deploy.
     const nothingToDeploy = body.action === "upgrade" && installed?.commit === body.commit;
-    state = { ...state, selection: { ...state.selection!, sha: "2".repeat(40), modules }, pending: nothingToDeploy ? state.pending.filter((change) => change.id !== body.id) : [...state.pending.filter((change) => change.id !== body.id), body.action === "add" ? { kind: "add", id: body.id, source: body.source, commit: body.commit } : body.action === "upgrade" ? { kind: "upgrade", id: body.id, source: body.source, commit: body.commit, installedCommit: installed?.commit ?? commit } : { kind: "remove", id: body.id, installedCommit: installed?.commit ?? commit }] };
-    // As the Worker does, a commit expires a prepared update: its backup and confirmation no longer apply.
+    state = { ...state, selection: { ...state.selection!, sha: nextSha(state.selection!.sha), modules }, pending: nothingToDeploy ? state.pending.filter((change) => change.id !== body.id) : [...state.pending.filter((change) => change.id !== body.id), body.action === "add" ? { kind: "add", id: body.id, source: body.source, commit: body.commit } : body.action === "upgrade" ? { kind: "upgrade", id: body.id, source: body.source, commit: body.commit, installedCommit: installed?.commit ?? commit } : { kind: "remove", id: body.id, installedCommit: installed?.commit ?? commit }] };
+    // As the Worker does, a commit expires a prepared update: its backup and confirmation no longer apply. It also ends
+    // the hold a cancelled request puts on preparing the same thing again.
     if (update?.state === "prepared") update = { ...update, state: "expired" };
+    cancelHold = undefined;
     return route.fulfill({ status: 201, json: { committed: { action: body.action, id: body.id, commit: body.commit ?? null } } });
   });
   const result = () => ({ releaseVersion: version, workflowUrl, request: update, activeRequest: update && !["succeeded", "failed", "expired"].includes(update.state) ? update : null, latestCompletedRequest: completed });
   await page.route("**/admin/web-updates/status", (route) => statusFailure ? route.fulfill({ status: 503, json: { code: "provider_unavailable" } }) : route.fulfill({ json: result() }));
   await page.route("**/admin/web-updates/prepare", (route) => {
     posts.push({ path: "prepare", body: route.request().postDataJSON() });
+    // As the Worker does: a cancelled request holds the same preparation until two minutes after it was prepared, unless
+    // a module change was committed since (which changes what is prepared).
+    if (cancelHold && Date.now() - Date.parse(cancelHold.createdAt) < 120_000) return route.fulfill({ status: 429, json: { code: "cooldown" } });
     update = { requestId: prepares++ ? `${requestId.slice(0, -1)}${prepares}` : requestId, mode: "modules", targetTag: `v${version}`, targetCommit: "b".repeat(40), releaseNotes: "Apply plugin changes.", releaseUrl: "", previousVersion: version, state: "prepared", stage: "prepared", createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 1_800_000).toISOString(), updatedAt: new Date().toISOString(), backupExported: false, maintenance: false, errorCode: null, runUrl: null, reloadReady: false };
     return route.fulfill({ json: result() });
   });
@@ -80,6 +91,13 @@ async function setup(page: Page, initial = pluginState(), snapshot = attendanceS
     // The backup of an expired request is refused, as the Worker refuses it.
     if (update?.state !== "prepared" || new URL(route.request().url()).searchParams.get("updateRequestId") !== update.requestId) return route.fulfill({ status: 409, json: { error: "This update is no longer prepared.", code: "request_expired" } });
     update = { ...update!, backupExported: true }; return route.fulfill({ body: "{}", headers: { "content-disposition": 'attachment; filename="plugin-backup.json"', "access-control-expose-headers": "content-disposition" } }); });
+  await page.route("**/admin/web-updates/cancel", (route) => {
+    const body = route.request().postDataJSON() as { requestId: string }; posts.push({ path: "cancel", body });
+    // As the Worker does: only a request still prepared is withdrawn.
+    const cancelled = update?.state === "prepared" && update.requestId === body.requestId;
+    if (cancelled) { completed = { ...update!, state: "expired", errorCode: "cancelled" }; update = completed; cancelHold = completed; }
+    return route.fulfill({ json: { ...result(), cancelled } });
+  });
   await page.route("**/admin/web-updates/start", (route) => {
     posts.push({ path: "start", body: route.request().postDataJSON() });
     update = { ...update!, state: "awaiting_approval", stage: "dispatch" }; state = { ...state, activeUpdate: { requestId: update.requestId, mode: "modules", state: "awaiting_approval" } };
@@ -217,6 +235,35 @@ test("a repository that declares more than one module, or an invalid module ID, 
   await dialog.getByRole("button", { name: "Check this commit" }).click();
   await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
   expect(posted(mock, "review").at(-1)).toEqual({ action: "add", id: "carpool", source, commit: stableRelease.commit, follow: "stable" });
+});
+
+test("a repository that uses a known module's ID but is not its repository is flagged in the review, as text, and not named as that module", async ({ page }) => {
+  const mock = await setup(page);
+  // The Worker's review says the source is not Carpool's own. The names below stand in for remote text with markup in it.
+  const hostileSource = `https://github.com/evil/<img src=x onerror="window.__pwned=1">.git`;
+  const known = { label: `Carpool <b>bold</b>`, source: "https://github.com/isriah/<script>window.__pwned=1</script>.git", matches: false };
+  await page.route("**/admin/plugins/review", (route) => { const body = route.request().postDataJSON() as ChangeBody; mock.posts.push({ path: "review", body }); return route.fulfill({ json: reviewFor(body, { label: "carpool", source: hostileSource, knownSource: known }) }); });
+  await page.goto("/settings/modules");
+  await page.locator(".module-card").getByRole("button", { name: "Add module" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add module" });
+  await dialog.getByLabel("Git repository URL").fill(source);
+  // Named by its ID only, never as the known module.
+  await expect(dialog.getByRole("heading", { name: "carpool", exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Add carpool", exact: true })).toBeDisabled();
+  const warning = dialog.locator(".plugin-source-mismatch");
+  await expect(warning).toHaveText(`This repository uses the ID of Carpool <b>bold</b>, but it is not Carpool <b>bold</b>'s repository (github.com/isriah/<script>window.__pwned=1</script>).`);
+  await expect(warning).toHaveAttribute("data-tone", "warning");
+  // The Source row and the trust tick are still there; nothing in the remote text became markup.
+  await expect(dialog.locator(".plugin-review-details")).toContainText(`Source${hostileSource}`);
+  await expect(dialog.getByRole("checkbox", { name: /I trust this source/ })).toBeVisible();
+  await expect(dialog.locator(".plugin-review img, .plugin-review b, .plugin-review script")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  // The known module's own repository gets no warning and keeps its name.
+  await page.unroute("**/admin/plugins/review");
+  await page.route("**/admin/plugins/review", (route) => route.fulfill({ json: reviewFor(route.request().postDataJSON() as ChangeBody, { knownSource: { label: "Carpool", source: "https://github.com/isriah/lancerlogin-carpool.git", matches: true } }) }));
+  await dialog.getByLabel("Git repository URL").fill("https://github.com/isriah/lancerlogin-carpool.git");
+  await expect(dialog.getByRole("heading", { name: "Carpool (carpool)" })).toBeVisible();
+  await expect(dialog.locator(".plugin-source-mismatch")).toHaveCount(0);
 });
 
 test("a commit the Worker refuses as incompatible shows its reason in the dialog and commits nothing", async ({ page }) => {
@@ -748,7 +795,7 @@ test("an added module is turned on once after the reload that installs it, and a
   const seed = (key: string) => page.addInitScript(([entryKey, moduleId, id, seedKey]) => {
     if (sessionStorage.getItem(seedKey)) return;
     sessionStorage.setItem(seedKey, "1");
-    localStorage.setItem(entryKey, JSON.stringify([{ moduleId, commit: "c".repeat(40), requestId: id, savedAt: Date.now() }]));
+    localStorage.setItem(entryKey, JSON.stringify([{ moduleId, commit: "c".repeat(40), requestId: id, savedAt: Date.now(), userId: "admin-1" }]));
   }, ["lancerlogin-pending-module-enable", added, requestId, key] as const);
   await seed("seeded-success");
   await page.goto("/settings/modules");
@@ -763,7 +810,7 @@ test("an added module is turned on once after the reload that installs it, and a
   expect(puts).toHaveLength(1);
   // A refused enable leaves the module off, says so, and is not retried.
   refuse = true;
-  await page.evaluate(([entryKey, moduleId, id]) => localStorage.setItem(entryKey, JSON.stringify([{ moduleId, commit: "c".repeat(40), requestId: id, savedAt: Date.now() }])), ["lancerlogin-pending-module-enable", added, requestId] as const);
+  await page.evaluate(([entryKey, moduleId, id]) => localStorage.setItem(entryKey, JSON.stringify([{ moduleId, commit: "c".repeat(40), requestId: id, savedAt: Date.now(), userId: "admin-1" }])), ["lancerlogin-pending-module-enable", added, requestId] as const);
   await page.reload();
   await expect(card.getByRole("alert").filter({ hasText: "Attendance was added, but turning it on failed: Module settings changed elsewhere. Turn it on below and select Save modules." })).toBeVisible();
   await expect(moduleRow(page, added).getByRole("switch", { name: "Attendance", exact: true })).not.toBeChecked();
@@ -774,7 +821,7 @@ test("an added module is turned on once after the reload that installs it, and a
   expect(puts).toHaveLength(2);
   // A request that failed turns nothing on; the addition is no longer pending here, so the wish is forgotten.
   mock.completed = { ...completed, state: "failed", stage: "failed" };
-  await page.evaluate(([entryKey, moduleId, id]) => localStorage.setItem(entryKey, JSON.stringify([{ moduleId, commit: "c".repeat(40), requestId: id, savedAt: Date.now() }])), ["lancerlogin-pending-module-enable", added, requestId] as const);
+  await page.evaluate(([entryKey, moduleId, id]) => localStorage.setItem(entryKey, JSON.stringify([{ moduleId, commit: "c".repeat(40), requestId: id, savedAt: Date.now(), userId: "admin-1" }])), ["lancerlogin-pending-module-enable", added, requestId] as const);
   await page.reload();
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("lancerlogin-pending-module-enable") ?? "[]")[0]?.requestId ?? null)).not.toBe(requestId);
   expect(puts).toHaveLength(2);
@@ -782,6 +829,25 @@ test("an added module is turned on once after the reload that installs it, and a
   await page.reload();
   await expect.poll(() => page.evaluate(() => localStorage.getItem("lancerlogin-pending-module-enable"))).toBe("[]");
   expect(puts).toHaveLength(2);
+});
+
+test("on a shared browser profile, another Admin's wish to turn an added module on is neither acted on nor deleted, and an old unowned wish is dropped", async ({ page }) => {
+  const added = "attendance";
+  const mock = await setup(page, pluginState(), attendanceSnapshot({ enabled: false, selectionCompleted: true, setupReady: true }));
+  mock.completed = modulesRequest({ requestId, state: "succeeded", stage: "succeeded", reloadReady: true, updatedAt: "2026-01-01T00:00:00.000Z" });
+  const puts: unknown[] = [];
+  await page.route("**/admin/modules", (route) => { if (route.request().method() !== "PUT") return route.fallback(); puts.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true } }); });
+  // The signed-in Admin is admin-1. admin-2 added the module in this browser profile; an entry from the previous version names nobody.
+  const other = { moduleId: added, commit: "c".repeat(40), requestId, savedAt: Date.now(), userId: "admin-2" };
+  const unowned = { moduleId: "carpool", commit: "c".repeat(40), requestId, savedAt: Date.now() };
+  await page.addInitScript(([key, entries]) => { if (!sessionStorage.getItem("seeded")) { sessionStorage.setItem("seeded", "1"); localStorage.setItem(key, entries); } }, ["lancerlogin-pending-module-enable", JSON.stringify([other, unowned])] as const);
+  await page.goto("/settings/modules");
+  await expect(moduleRow(page, added).getByRole("switch", { name: "Attendance", exact: true })).not.toBeChecked();
+  // The selection read prunes this Admin's wishes only: admin-2's stays as it was, and the unowned one is dropped.
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("lancerlogin-pending-module-enable"))).toBe(JSON.stringify([other]));
+  await page.waitForTimeout(500);
+  expect(puts).toEqual([]);
+  await expect(page.locator(".module-controls").getByText("was added and turned on")).toHaveCount(0);
 });
 
 const outreachUpdate = { ...official, version: "v0.2.0", latest: { tag: "v0.2.1", kind: "stable" as const, commit: "7".repeat(40) }, latestUnavailable: false, updateAvailable: true };
@@ -821,7 +887,8 @@ test("an official module follows its own releases: Update installs a newer one w
 
 // These run with and without plugins composed: a module is named by its ID when it is not installed here and by its
 // label, which may be several words ("Outreach Participation"), when it is.
-test("Update all commits each update through its own review, then starts one update with one backup and one confirmation", async ({ page }, testInfo) => {
+const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+test("Update all lists each module's version change before anything is committed, then commits exactly those and starts one update", async ({ page }, testInfo) => {
   const mock = await setup(page, twoUpdates());
   await dark(page);
   await page.goto("/settings/modules");
@@ -829,15 +896,30 @@ test("Update all commits each update through its own review, then starts one upd
   const all = card.getByRole("button", { name: "Update all (2)" });
   await expect(all).toBeEnabled();
   await page.screenshot({ path: testInfo.outputPath("plugin-update-all-button.png") });
-  const download = page.waitForEvent("download");
   await all.click();
-  await download;
+  // Every module was looked up and reviewed, and nothing was committed: the dialog lists the change first.
+  const dialog = page.getByRole("dialog", { name: "Update 2 modules" });
+  await expect(dialog).toContainText("The changes are committed to lancerlogin.modules.json in the private deployment repository, then installed by one update with one backup and one confirmation.");
+  await expect(dialog).toContainText("Versions checked just now. If the module selection changes before you confirm, the list is checked again and shown before anything is committed.");
   expect(posted(mock, "release")).toEqual([{ id: "hour-tracking", source: official.source }, { id: "carpool", source }]);
   expect(posted(mock, "review").map((body) => (body as ChangeBody).id)).toEqual(["hour-tracking", "carpool"]);
-  // Two commits, each the change its review answered, without the trust flag (same source); then one prepare.
+  expect(posted(mock, "change")).toEqual([]);
+  const rows = dialog.locator(".update-all-list .plugin-row");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText(/^.+ v0\.2\.0 → v1\.0\.0/);
+  await expect(rows.nth(0)).toContainText(`${official.source} · commit ${stableRelease.commit.slice(0, 12)}`);
+  await expect(rows.nth(1)).toContainText(/^carpool v0\.9\.0 → v1\.0\.0/i);
+  await expect(dialog.getByText("Not updated", { exact: true })).toHaveCount(0);
+  const download = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "Update 2 modules" }).click();
+  await download;
+  await expect(dialog).toHaveCount(0);
+  // Two commits, each the change its review answered, without the trust flag (same source). The second module was
+  // reviewed again at the same commit, against the selection the first commit made; then one prepare.
+  expect(posted(mock, "review").map((body) => (body as ChangeBody).id)).toEqual(["hour-tracking", "carpool", "carpool"]);
   expect(posted(mock, "change")).toEqual([
     { action: "upgrade", id: "hour-tracking", source: official.source, commit: stableRelease.commit, selectionSha, reviewToken },
-    { action: "upgrade", id: "carpool", source, commit: stableRelease.commit, selectionSha, reviewToken },
+    { action: "upgrade", id: "carpool", source, commit: stableRelease.commit, selectionSha: "2".repeat(40), reviewToken },
   ]);
   expect(posted(mock, "prepare")).toEqual([{ mode: "modules" }]);
   await expect(card.getByRole("status").filter({ hasText: /^Updating .+? v1\.0\.0 and carpool v1\.0\.0\. Save the backup below, then confirm to install them\.$/i })).toBeVisible();
@@ -852,6 +934,91 @@ test("Update all commits each update through its own review, then starts one upd
   expect(posted(mock, "prepare")).toHaveLength(1);
 });
 
+test("Update all lists the modules it does not update with the reason, and commits only the ones it listed", async ({ page }, testInfo) => {
+  const refusal = "The module supports LancerLogin >=3.0.0; this installation runs 2.1.0-beta.10.";
+  // A module the page already knows has a newer release that is not offered: listed without a lookup.
+  const notOffered = { ...carpoolUpdate, id: "skipper", source: "https://github.com/example/skipper.git", version: "v2.0.0", latest: { tag: "v2.0.0", kind: "stable" as const, commit: "f".repeat(40) }, updateAvailable: false, skipped: { tag: "v3.0.0", reason: "It needs LancerLogin 3.0.0 or later." } };
+  const state = twoUpdates();
+  const mock = await setup(page, { ...state, installed: [...state.installed, notOffered], selection: { ...state.selection!, modules: [...state.selection!.modules, { id: "skipper", source: notOffered.source, commit, phase: "enabled" }] } });
+  await page.route("**/admin/plugins/review", (route) => {
+    const body = route.request().postDataJSON() as ChangeBody; mock.posts.push({ path: "review", body });
+    return route.fulfill({ json: reviewFor(body, { selectionSha: mock.state.selection!.sha, ...(body.id === "carpool" ? { metadata: { ...review.metadata, state: "incompatible", reason: refusal } } : {}) }) });
+  });
+  await dark(page);
+  await page.goto("/settings/modules");
+  await page.locator(".module-card").getByRole("button", { name: "Update all (2)" }).click();
+  const dialog = page.getByRole("dialog", { name: "Update 1 module" });
+  await expect(dialog.locator(".update-all-list .plugin-row")).toHaveCount(1);
+  await expect(dialog.locator(".update-all-list")).toContainText(/v0\.2\.0 → v1\.0\.0/);
+  const skipped = dialog.locator(".update-all-skipped");
+  await expect(skipped).toHaveCount(2);
+  await expect(skipped.nth(0)).toContainText(new RegExp(`^carpool v1\\.0\\.0 can't run on this LancerLogin; stays on v0\\.9\\.0\\.${escaped(refusal)} Update LancerLogin under Settings > Updates, then update carpool on its own\\.$`, "i"));
+  await expect(skipped.nth(1)).toHaveText("skipper v3.0.0 is not offered yet; stays on v2.0.0.It needs LancerLogin 3.0.0 or later.");
+  // Only the two modules with a newer release were looked up.
+  expect(posted(mock, "release").map((body) => (body as ChangeBody).id)).toEqual(["hour-tracking", "carpool"]);
+  await page.screenshot({ path: testInfo.outputPath("plugin-update-all-dialog.png") });
+  const download = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "Update 1 module" }).click();
+  await download;
+  expect(posted(mock, "change").map((body) => (body as ChangeBody).id)).toEqual(["hour-tracking"]);
+  expect(posted(mock, "prepare")).toEqual([{ mode: "modules" }]);
+});
+
+test("Update all with nothing that can be updated says so and offers only Close", async ({ page }) => {
+  const mock = await setup(page, twoUpdates());
+  await page.route("**/admin/plugins/review", (route) => {
+    const body = route.request().postDataJSON() as ChangeBody;
+    return route.fulfill({ json: reviewFor(body, { selectionSha, metadata: { ...review.metadata, state: "incompatible", reason: "Not for this installation." } }) });
+  });
+  await page.goto("/settings/modules");
+  await page.locator(".module-card").getByRole("button", { name: "Update all (2)" }).click();
+  const dialog = page.getByRole("dialog", { name: "Nothing to update" });
+  await expect(dialog).toContainText("None of these modules can be updated now. Nothing is committed.");
+  await expect(dialog.locator(".update-all-skipped")).toHaveCount(2);
+  await expect(dialog.getByRole("button", { name: /^Update / })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(posted(mock, "change")).toEqual([]);
+});
+
+test("cancelling Update all commits nothing", async ({ page }) => {
+  const mock = await setup(page, twoUpdates());
+  await page.goto("/settings/modules");
+  const card = page.locator(".module-card");
+  await card.getByRole("button", { name: "Update all (2)" }).click();
+  const dialog = page.getByRole("dialog", { name: "Update 2 modules" });
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(posted(mock, "change")).toEqual([]);
+  expect(posted(mock, "prepare")).toEqual([]);
+  await expect(card.locator(".plugin-pending")).toBeHidden();
+  await expect(card.getByRole("button", { name: "Update all (2)" })).toBeEnabled();
+});
+
+test("Update all checks the list again and shows it again when the selection changed after it was checked", async ({ page }) => {
+  const mock = await setup(page, twoUpdates());
+  await page.goto("/settings/modules");
+  await page.locator(".module-card").getByRole("button", { name: "Update all (2)" }).click();
+  const dialog = page.getByRole("dialog", { name: "Update 2 modules" });
+  await expect(dialog.locator(".update-all-list .plugin-row")).toHaveCount(2);
+  // Someone else commits to the selection before the Admin confirms; the release the lookup offers moves on too.
+  mock.state = { ...mock.state, selection: { ...mock.state.selection!, sha: "9".repeat(40) } };
+  await page.route("**/admin/plugins/release", (route) => { mock.posts.push({ path: "release", body: route.request().postDataJSON() }); return route.fulfill({ json: { release: newerRelease } }); });
+  await dialog.getByRole("button", { name: "Update 2 modules" }).click();
+  await expect(dialog.getByRole("status").filter({ hasText: "The list changed since it was checked, so it was checked again. Review it before you confirm." })).toBeVisible();
+  await expect(dialog.locator(".update-all-list")).toContainText(/v0\.2\.0 → v1\.0\.1/);
+  // The refused commit is the only one so far: nothing unseen was committed.
+  expect(posted(mock, "change").map((body) => (body as { selectionSha: string }).selectionSha)).toEqual([selectionSha]);
+  expect(posted(mock, "prepare")).toEqual([]);
+  const download = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "Update 2 modules" }).click();
+  await download;
+  expect(posted(mock, "change").slice(1)).toEqual([
+    { action: "upgrade", id: "hour-tracking", source: official.source, commit: newerRelease.commit, selectionSha: "9".repeat(40), reviewToken },
+    { action: "upgrade", id: "carpool", source, commit: newerRelease.commit, selectionSha: "a".repeat(40), reviewToken },
+  ]);
+});
+
 test("Update all stops cleanly when an update is refused, leaving the earlier commit under Pending changes", async ({ page }) => {
   const mock = await setup(page, twoUpdates());
   const refusal = "The module supports LancerLogin >=3.0.0; this installation runs 2.1.0-beta.10.";
@@ -864,7 +1031,9 @@ test("Update all stops cleanly when an update is refused, leaving the earlier co
   await page.goto("/settings/modules");
   const card = page.locator(".module-card");
   await card.getByRole("button", { name: "Update all (2)" }).click();
-  await expect(card.getByRole("alert").filter({ hasText: /^Update all stopped: carpool could not be updated\./i })).toContainText(new RegExp(`${refusal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} Committed .+? v1\\.0\\.0; it is listed under Pending changes, and Apply changes installs it\\.`));
+  await page.getByRole("dialog", { name: "Update 2 modules" }).getByRole("button", { name: "Update 2 modules" }).click();
+  await expect(card.getByRole("alert").filter({ hasText: /^Update all stopped: carpool could not be updated\./i })).toContainText(new RegExp(`${escaped(refusal)} Committed .+? v1\\.0\\.0; it is listed under Pending changes, and Apply changes installs it\\.`));
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(posted(mock, "change").map((body) => (body as ChangeBody).id)).toEqual(["hour-tracking", "carpool"]);
   // Nothing is started: the committed update waits under Pending changes with its Apply changes button.
   expect(posted(mock, "prepare")).toEqual([]);
@@ -918,6 +1087,8 @@ for (const step of ["cancelled at the backup step", "backed up but not confirmed
   if (step === "cancelled at the backup step") {
     await card.locator(".web-update-backup").getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(confirmation).toHaveCount(0);
+    // Cancel withdraws the prepared request on the server.
+    expect(posted(mock, "cancel")).toEqual([{ requestId }]);
   }
   // Updating another module commits, which expires the first prepared request; the card reads its status again before
   // starting, so it prepares a new request and downloads its backup rather than resuming the expired one.
@@ -1121,7 +1292,8 @@ test("a held module can follow its releases and a followed one can be held at it
   await expect(dialog.getByRole("checkbox")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Hold at v0.9.0", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  expect(posted(mock, "change").at(-1)).toEqual({ action: "upgrade", id: "carpool", source, commit, follow: "hold", selectionSha, reviewToken });
+  // Reviewed and committed against the selection the first commit made.
+  expect(posted(mock, "change").at(-1)).toEqual({ action: "upgrade", id: "carpool", source, commit, follow: "hold", selectionSha: "2".repeat(40), reviewToken });
   await expect(card.getByRole("status").filter({ hasText: /is held at v0\.9\.0\. It stays there until you update it or follow its releases again\.$/ })).toBeVisible();
   await expect(row.getByRole("button", { name: /^Follow releases of/ })).toBeVisible();
   expect(posted(mock, "prepare")).toEqual([]);
@@ -1146,8 +1318,11 @@ test("Update all handles followed and held modules together: only the held one i
   const mock = await setup(page, state);
   await page.goto("/settings/modules");
   const card = page.locator(".module-card");
-  const download = page.waitForEvent("download");
   await card.getByRole("button", { name: "Update all (2)" }).click();
+  const dialog = page.getByRole("dialog", { name: "Update 2 modules" });
+  await expect(dialog.locator(".update-all-list .plugin-row").filter({ hasText: /^carpool v0\.9\.0 → v1\.0\.0/i })).toContainText("Follows its own releases");
+  const download = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: "Update 2 modules" }).click();
   await download;
   // The followed module needs no lookup, review or commit; the held one gets each, and keeps being held.
   expect(posted(mock, "release")).toEqual([{ id: "held-module", source: "https://github.com/example/held.git" }]);
@@ -1178,8 +1353,9 @@ test("modules a prepared update did not look up are named, and are not reported 
   });
   await page.goto("/settings/modules");
   const card = page.locator(".module-card");
-  const download = page.waitForEvent("download");
   await card.getByRole("button", { name: "Update all (2)" }).click();
+  const download = page.waitForEvent("download");
+  await page.getByRole("dialog", { name: "Update 2 modules" }).getByRole("button", { name: "Update 2 modules" }).click();
   await download;
   const text = "This update does not update Second Module: LancerLogin could not look up its releases in time, so it keeps the installed version. Update it again after this update finishes. If it is skipped again, choose Hold at this version on its row, update it there, then choose Follow releases.";
   // The notice no longer claims both are being updated, and the card says the same beside what it does install.

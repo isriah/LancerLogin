@@ -97,7 +97,7 @@ header #exit-desktop{border-color:var(--line)}
 
 ` + fingerprintSyncStyles;
 
-export const maintenanceLayoutStyles = `${clockSetupStyles}header p.set-aside-notice{margin-top:4px;color:var(--notice);font-size:14px;font-weight:700;line-height:1.3}.member-pin-card{display:grid;gap:12px;align-content:start}.member-pin-card p{font-size:16px}.member-pin-card label{display:grid;gap:6px}.member-pin-actions{display:flex;gap:10px}.member-pin-actions button{flex:1;min-height:52px}#member-pin-detail{overflow-wrap:anywhere}.form-row{grid-template-columns:minmax(0,1fr)}.form-row>*{min-width:0}.form-row input,.form-row select{width:100%;min-width:0}.pin-keypad button{width:100%;min-width:0}.number-sheet{padding:8px;overflow:hidden}.sheet-panel.small{width:min(310px,calc(100vw - 16px));max-width:100%;overflow:auto}`;
+export const maintenanceLayoutStyles = `${clockSetupStyles}header p.set-aside-notice{margin-top:4px;color:var(--notice);font-size:14px;font-weight:700;line-height:1.3}.mapping-reason{display:block;margin-top:2px;color:var(--notice);font-size:14px;font-weight:700;line-height:1.3}.member-pin-card{display:grid;gap:12px;align-content:start}.member-pin-card p{font-size:16px}.member-pin-card label{display:grid;gap:6px}.member-pin-actions{display:flex;gap:10px}.member-pin-actions button{flex:1;min-height:52px}#member-pin-detail{overflow-wrap:anywhere}.form-row{grid-template-columns:minmax(0,1fr)}.form-row>*{min-width:0}.form-row input,.form-row select{width:100%;min-width:0}.pin-keypad button{width:100%;min-width:0}.number-sheet{padding:8px;overflow:hidden}.sheet-panel.small{width:min(310px,calc(100vw - 16px));max-width:100%;overflow:auto}`;
 
 import { fingerprintSyncApp, fingerprintSyncStyles } from "./fingerprint-sync-ui.mjs";
 export { fingerprintSyncStyles };
@@ -111,6 +111,8 @@ const byId = (id) => document.getElementById(id);
 ${clockSetupApp}
 let members = [];
 let mappings = {};
+// Why a fingerprint mapping is held for review, by slot (ledger N34 f): id_reassigned or not_on_roster.
+let mappingHolds = {};
 let sensorSlots = [];
 // The capacity the reader reports with its occupied slots; a standard R503 has 200.
 let sensorCapacity = 200;
@@ -293,6 +295,29 @@ function mappingValue(value) {
   return typeof value === "string" ? { memberId: value, finger: "unspecified" } : value;
 }
 
+// Why the kiosk refuses a held link's scans, as the kiosk screen says it. id_reassigned: the member's ID is on the roster
+// under another record, which may be someone else or the same person deleted and added again.
+function heldReasonText(reason, memberId, thing) {
+  const action = thing === "fingerprint" ? "Remove the link and re-enroll." : "Link the " + thing + " again.";
+  if (reason === "id_reassigned") return "Held: this " + thing + "'s member (ID " + memberId + ") is no longer on the roster under the same record. Scans are refused. " + action;
+  if (reason === "not_on_roster") return "Held: member ID " + memberId + " is no longer on the roster. Scans are refused.";
+  return "";
+}
+
+// The roster member a mapping links: by roster identity when both sides have one, which follows a changed member ID.
+function linkedMember(mapping) {
+  return members.find((item) => mapping.rosterId && item.rosterId ? item.rosterId === mapping.rosterId : item.memberId === mapping.memberId);
+}
+
+// The member cell of a mapping row. A held link shows its member ID, never the name of whoever holds that ID now.
+function memberCell(name, reason, memberId, thing) {
+  const cell = document.createElement("td");
+  cell.textContent = reason ? memberId : name;
+  const text = heldReasonText(reason, memberId, thing);
+  if (text) { const note = document.createElement("small"); note.className = "mapping-reason"; note.textContent = text; cell.append(note); }
+  return cell;
+}
+
 function appendPin(digit) {
   const input = byId("pin");
   input.value = (input.value + digit).replace(/\\D/g, "").slice(0, 12);
@@ -362,7 +387,7 @@ function lockWorkspace() {
   confirmResolve?.(false);
   confirmResolve = undefined;
   confirmReturnFocus = undefined;
-  members = []; mappings = {}; credentialMappings = []; selectedMember = undefined;
+  members = []; mappings = {}; mappingHolds = {}; credentialMappings = []; selectedMember = undefined;
   byId("member-options").replaceChildren(); byId("mappings").replaceChildren(); byId("credential-mappings").replaceChildren();
   byId("member").value = ""; byId("credential-member").value = ""; byId("pin-member").value = ""; byId("member-pin-display").value = ""; memberPinFirst = ""; byId("credential-value").value = ""; byId("credential-label").value = ""; byId("member-search").value = ""; byId("pin").value = "";
   byId("maintenance-main").classList.add("locked");
@@ -450,6 +475,7 @@ async function workspace() {
   if (revision !== workspaceRevision) return;
   members = results[0].status === "fulfilled" ? results[0].value.members : [];
   mappings = results[1].status === "fulfilled" ? results[1].value.mappings : {};
+  mappingHolds = results[1].status === "fulfilled" ? results[1].value.holds || {} : {};
   credentialMappings = results[2].status === "fulfilled" ? results[2].value.mappings : [];
   renderMemberOptions(); renderMappings(); renderCredentialMappings();
   await hardware;
@@ -508,8 +534,9 @@ function renderCredentialMappings() {
   const body = byId("credential-mappings"); body.replaceChildren();
   const visible = credentialMappings.filter((mapping) => mapping.method === authenticationMethod);
   for (const mapping of visible) {
-    const member = members.find((item) => item.memberId === mapping.memberId); const row = document.createElement("tr");
-    for (const text of [mapping.label, member ? member.firstName + " " + member.lastName : mapping.memberId]) { const cell = document.createElement("td"); cell.textContent = text; row.append(cell); }
+    const member = linkedMember(mapping); const row = document.createElement("tr");
+    const label = document.createElement("td"); label.textContent = mapping.label; row.append(label);
+    row.append(memberCell(member ? member.firstName + " " + member.lastName : mapping.memberId, mapping.reason, mapping.memberId, mapping.method === "qr" ? "QR code" : "badge"));
     const actions = document.createElement("td"); const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Remove"; remove.addEventListener("click", () => removeCredentialMapping(mapping)); actions.append(remove); row.append(actions); body.append(row);
   }
   if (!visible.length) { const row = document.createElement("tr"); const cell = document.createElement("td"); cell.colSpan = 3; cell.textContent = "No local credential mappings."; row.append(cell); body.append(row); }
@@ -553,13 +580,11 @@ function renderMappings() {
   body.replaceChildren();
   for (const [slot, raw] of Object.entries(mappings).sort((a, b) => Number(a[0]) - Number(b[0]))) {
     const value = mappingValue(raw);
-    const member = members.find((item) => item.memberId === value.memberId);
+    const member = linkedMember(value);
     const row = document.createElement("tr");
-    for (const text of [slot, member ? member.firstName + " " + member.lastName : value.memberId]) {
-      const cell = document.createElement("td");
-      cell.textContent = text;
-      row.append(cell);
-    }
+    const slotCell = document.createElement("td");
+    slotCell.textContent = slot;
+    row.append(slotCell, memberCell(member ? member.firstName + " " + member.lastName : value.memberId, mappingHolds[slot], value.memberId, "fingerprint"));
     const actions = document.createElement("td");
     const remove = document.createElement("button");
     remove.type = "button";
@@ -686,6 +711,7 @@ byId("enroll-form").addEventListener("submit", async (event) => {
     const local = await call("/mappings");
     if (byId("workspace").hidden) return;
     mappings = local.mappings;
+    mappingHolds = local.holds || {};
     renderMappings();
     await suggestSlot();
     byId("replace").checked = false;

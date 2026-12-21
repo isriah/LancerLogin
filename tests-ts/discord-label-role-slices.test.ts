@@ -12,6 +12,8 @@ import { InstallationSeed, TestD1Database, attendanceWithOutreachDisabled } from
 import { sessionSecret } from "./fixtures/worker-fake-database.ts";
 import { countingDatabase } from "./fixtures/counting-database.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
+import { markIntegrationVerified } from "../apps/api/src/worker/integration-support.ts";
+import { DISCORD_LABEL_ROLE_HOLD_LIMIT } from "../apps/api/src/worker/discord-label-jobs.ts";
 
 const guildId = "123456789012345678", botId = "523456789012345678", botRoleId = "623456789012345678";
 const job = "attendance.discord-label-roles";
@@ -76,12 +78,12 @@ const listedJobs = async (env: Env) => Object.fromEntries(((await call(env, "/ad
  * Queues label A's ten additions through Sync to Discord, so the job carries the fingerprint the Worker checks again,
  * then puts them back to pending as the team's job was: queued, with nobody changed yet.
  */
-async function queueLabelA(env: Env, fetchStub: typeof fetch, added: string[]) {
+async function queueLabelA(env: Env, fetchStub: typeof fetch, added: string[], labelId = "label-a") {
   const db = (env.DB as unknown as TestD1Database).sqlite; const original = globalThis.fetch; globalThis.fetch = fetchStub;
   try {
-    db.exec("UPDATE discord_label_role_mappings SET sync_direction = 'to_discord' WHERE label_id = 'label-a'");
+    db.prepare("UPDATE discord_label_role_mappings SET sync_direction = 'to_discord' WHERE label_id = ?").run(labelId);
     const passes: Promise<unknown>[] = [];
-    const preview = await call(env, "/admin/integrations/discord/label-roles/preview", { labelId: "label-a" }, passes);
+    const preview = await call(env, "/admin/integrations/discord/label-roles/preview", { labelId }, passes);
     await call(env, "/admin/integrations/discord/label-roles/apply", { previewId: preview.previewId }, passes);
     await Promise.allSettled(passes);
   } finally { globalThis.fetch = original; }
@@ -168,5 +170,103 @@ test("turning on two-way sync leaves its role changes to the scheduler and stays
     const now = Date.now(); quietOtherJobs(db, now);
     const report = await runSchedulerSlice(env, { [job]: now }, now);
     assert.deepEqual(report.attempted, [job]); assert.ok(added.length > 0, "the scheduler's slice changes the first members");
+  } finally { globalThis.fetch = original; }
+});
+
+// N19: a role job that cannot read the Discord configuration (credentials that can't be read, or a failed read) marked
+// every pending member failed, so the label showed a partial sync an Admin had to retry by hand. Nothing was wrong
+// with those members: they stay pending with the reason, the job waits out a hold instead of being claimed again at
+// once, verifying Discord ends the hold, and the changes then go out.
+const jobRow = (db: TestD1Database, label = "label-a") => ({ ...db.sqlite.prepare("SELECT status, lease_token AS lease, next_attempt_at AS nextAttemptAt, completed_at AS completedAt FROM discord_label_role_jobs WHERE label_id = ?").get(label) as { status: string; lease: string | null; nextAttemptAt: string; completedAt: string | null } });
+const itemStates = (db: TestD1Database, label = "label-a") => (db.sqlite.prepare("SELECT i.status, COUNT(*) AS n, MAX(i.last_error) AS lastError, MAX(i.attempts) AS attempts FROM discord_label_role_job_items i JOIN discord_label_role_jobs j ON j.id = i.job_id WHERE j.label_id = ? GROUP BY i.status").all(label) as { status: string; n: number; lastError: string | null; attempts: number }[]).map((row) => ({ ...row }));
+const unreadableKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+const unreadableReason = "The saved Discord credentials can't be read. Enter them again under Settings > Integrations.";
+/** A database whose read of the integration settings fails, as a D1 outage would. */
+const failingSettingsRead = (db: TestD1Database) => new Proxy(db, { get(target, property) {
+  if (property === "prepare") return (sql: string) => { if (sql.includes("FROM encrypted_integrations i JOIN installations")) throw new Error("D1_ERROR: synthetic failure"); return target.prepare(sql); };
+  const value = (target as unknown as Record<PropertyKey, unknown>)[property]; return typeof value === "function" ? value.bind(target) : value;
+} });
+const unreadable = (env: Env) => ({ ...env, INTEGRATION_KEY: unreadableKey }) as Env;
+/** One slice of the label job alone, at `now`. */
+async function labelSlice(env: Env, db: TestD1Database, now = Date.now()) { quietOtherJobs(db, now); return runSchedulerSlice(env, { [job]: now }, now); }
+const makeDue = (db: TestD1Database) => db.sqlite.exec("UPDATE discord_label_role_jobs SET next_attempt_at = '1970-01-01T00:00:00.000Z' WHERE status = 'pending'");
+
+for (const [name, broken, reason, holdMs] of [
+  ["credentials that can't be read", unreadable, unreadableReason, 15 * 60_000],
+  ["a failed read of the Discord settings", (env: Env) => ({ ...env, DB: failingSettingsRead(env.DB as unknown as TestD1Database) }) as unknown as Env, "LancerLogin could not read the Discord settings. It will try again in a minute.", 60_000],
+] as const) test(`a role job that cannot read the Discord configuration leaves its members pending, says why and holds: ${name}`, async () => {
+  const { db, env, requests, added, fetchStub } = await installation();
+  await queueLabelA(env, fetchStub, added); requests.length = 0;
+  const original = globalThis.fetch; globalThis.fetch = fetchStub;
+  try {
+    const before = Date.now();
+    const report = await labelSlice(broken(env), db, before);
+    assert.deepEqual(report.attempted, [job]);
+    assert.deepEqual(requests, [], "nothing is sent to Discord");
+    assert.deepEqual(itemStates(db), [{ status: "pending", n: membersPerLabel, lastError: reason, attempts: 1 }], "members stay pending, with the reason, one hold counted");
+    const held = jobRow(db);
+    assert.deepEqual([held.status, held.lease, held.completedAt], ["pending", null, null], "the job is released, still pending");
+    const wait = Date.parse(held.nextAttemptAt) - before;
+    assert.ok(wait >= holdMs - 5_000 && wait <= holdMs + 5_000, `it waits about ${holdMs / 60_000} min: ${wait} ms`);
+    assert.equal(report.more, false, "the slice does not ask to run again at once");
+    // Poked again straight away (the next slice, the dashboard's polling): the held job is not claimed, so nothing spins.
+    await labelSlice(broken(env), db, before);
+    assert.deepEqual(jobRow(db), held, "a held job is left alone until its hold ends");
+    const jobId = (db.sqlite.prepare("SELECT id FROM discord_label_role_jobs").get() as { id: string }).id;
+    const status = await call(broken(env), `/admin/integrations/discord/label-role-jobs/${jobId}/advance`, {});
+    assert.equal(status.status, "pending", "the dashboard's advance shows it still syncing");
+    assert.ok((status.items as { status: string; lastError?: string }[]).every((item) => item.status === "pending" && item.lastError === reason), "View sync can say why it waits");
+    assert.deepEqual(jobRow(db), held, "and does not claim it either");
+    // Verifying Discord again ends the hold at once, and the same members' roles change.
+    await markIntegrationVerified(db as never, "discord", "admin");
+    assert.ok(Date.parse(jobRow(db).nextAttemptAt) <= Date.now(), "verifying makes the held job due at once");
+    let now = Date.now();
+    for (let slice = 0; slice < 6 && completedItems(db) < membersPerLabel; slice += 1) { const next = await labelSlice(env, db, now); now = next.nextWake; }
+    assert.equal(completedItems(db), membersPerLabel, "every held member's role is changed");
+    assert.equal(jobRow(db).status, "completed");
+  } finally { globalThis.fetch = original; }
+});
+
+test("a role job with Discord turned off ends as before, with the reason on each member", async () => {
+  const { db, env, requests, added, fetchStub } = await installation();
+  await queueLabelA(env, fetchStub, added); requests.length = 0;
+  db.sqlite.exec("UPDATE installations SET discord_enabled = 0");
+  await labelSlice(env, db);
+  assert.equal(jobRow(db).status, "partial");
+  assert.deepEqual(itemStates(db), [{ status: "failed", n: membersPerLabel, lastError: "Discord is not enabled", attempts: 0 }]);
+  assert.deepEqual(requests, []);
+});
+
+test("a held role job ends as partial after its last hold, and keeps waiting while Discord is saved again but not verified", async () => {
+  const { db, env, added, fetchStub } = await installation();
+  await queueLabelA(env, fetchStub, added);
+  const original = globalThis.fetch; globalThis.fetch = fetchStub;
+  try {
+    await labelSlice(unreadable(env), db); makeDue(db);
+    // The Admin saved the credentials again: readable, not yet verified. The job keeps waiting instead of ending.
+    db.sqlite.exec("UPDATE encrypted_integrations SET verified_at = NULL");
+    await labelSlice(env, db);
+    assert.deepEqual([jobRow(db).status, itemStates(db)[0]!.status, itemStates(db)[0]!.attempts], ["pending", "pending", 2]);
+    db.sqlite.exec("UPDATE encrypted_integrations SET verified_at = '2026-09-01'");
+    for (let hold = 3; hold <= DISCORD_LABEL_ROLE_HOLD_LIMIT; hold += 1) { makeDue(db); await labelSlice(unreadable(env), db); assert.equal(jobRow(db).status, "pending", `hold ${hold}`); }
+    makeDue(db); await labelSlice(unreadable(env), db);
+    assert.equal(jobRow(db).status, "partial", "after the last hold the job ends, so it never waits for ever");
+    assert.deepEqual(itemStates(db).map((row) => [row.status, row.n, row.lastError]), [["failed", membersPerLabel, unreadableReason]]);
+  } finally { globalThis.fetch = original; }
+});
+
+test("a held role job does not hold back another label's job once the configuration can be read", async () => {
+  const { db, env, added, fetchStub } = await installation();
+  await queueLabelA(env, fetchStub, added); await queueLabelA(env, fetchStub, added, "label-b");
+  const original = globalThis.fetch; globalThis.fetch = fetchStub;
+  try {
+    const dueB = jobRow(db, "label-b").nextAttemptAt;
+    await labelSlice(unreadable(env), db);
+    assert.equal(itemStates(db, "label-a")[0]!.lastError, unreadableReason, "the oldest job, label A's, is held");
+    assert.deepEqual([jobRow(db, "label-b").nextAttemptAt, itemStates(db, "label-b")[0]!.attempts], [dueB, 0], "label B's job is not held with it");
+    const report = await labelSlice(env, db);
+    assert.deepEqual(report.attempted, [job]);
+    assert.ok(itemStates(db, "label-b").some((row) => row.status === "completed"), "label B's job runs in the next slice");
+    assert.equal(jobRow(db, "label-a").status, "pending", "label A's job still waits out its hold");
   } finally { globalThis.fetch = original; }
 });

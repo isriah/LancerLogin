@@ -201,8 +201,13 @@ test("durable fingerprint catalog revision covers uploads, grants, member revoca
   assert.deepEqual((await (await f.call("/kiosk/fingerprint-vault/templates", undefined, "destination-token")).json() as any).fingerprints, []);
   await advances(() => f.db.sqlite.exec("UPDATE kiosk_fingerprint_retired_review_grants SET grant_id='other-grant'"));
   await advances(() => f.db.sqlite.exec("DELETE FROM kiosk_fingerprint_retired_review_grants"));
+  // An ID change is the same member under a new ID (migration 0120): the catalog revision advances so kiosks read the
+  // catalog again, and the member's templates stay.
+  const templatesBefore = f.db.sqlite.prepare("SELECT count(*) AS total FROM kiosk_fingerprint_vault_templates").get()?.total;
   await advances(() => f.db.sqlite.exec("UPDATE members SET external_id='SYN-RENAMED' WHERE id='member'"));
-  assert.equal(f.db.sqlite.prepare("SELECT count(*) AS total FROM kiosk_fingerprint_vault_templates").get()?.total, 0);
+  assert.equal(f.db.sqlite.prepare("SELECT count(*) AS total FROM kiosk_fingerprint_vault_templates").get()?.total, templatesBefore);
+  await advances(() => f.db.sqlite.exec("UPDATE members SET active=0 WHERE id='member'"));
+  assert.equal(f.db.sqlite.prepare("SELECT count(*) AS total FROM kiosk_fingerprint_vault_templates WHERE member_id='member'").get()?.total, 0);
   await advances(() => f.db.sqlite.exec("UPDATE kiosk_fingerprint_vault_settings SET enabled=0"));
   const poll = await (await f.call("/kiosk/poll?v=1&fingerprints=1", undefined, "source-token")).json() as any;
   assert.deepEqual(poll.fingerprints.vault, { status: "ok", enabled: false, vaultId: null, catalogRevision: null });
@@ -285,7 +290,13 @@ test("vault rechecks receiving authority after decryption and never releases a r
 });
 
 test("vault cloud revocation is destructive only to cloud operational state and cannot revive old authority", async context => {
-  for (const change of ["UPDATE members SET external_id='SYN-CHANGED' WHERE id='member'", "UPDATE platform_modules SET phase='retained',disabled_at='2026-01-01',delete_after='2026-01-08' WHERE module_id='attendance'", "DELETE FROM kiosk_fingerprint_vault_settings", "UPDATE kiosk_fingerprint_vault_settings SET enabled=0"]) {
+  // Changing the member's ID, even in capitals alone, keeps their template (migration 0120); deactivating them removes it.
+  for (const change of ["UPDATE members SET external_id='SYN-CHANGED' WHERE id='member'", "UPDATE members SET external_id=lower(external_id) WHERE id='member'"]) {
+    const { db, enable, upload } = await fixture(context), vaultId = await enable();
+    assert.equal((await upload(vaultId)).status, 200); db.sqlite.exec(change);
+    assert.equal(db.sqlite.prepare("SELECT count(*) AS n FROM kiosk_fingerprint_vault_templates").get()?.n, 1, change);
+  }
+  for (const change of ["UPDATE members SET active=0 WHERE id='member'", "UPDATE platform_modules SET phase='retained',disabled_at='2026-01-01',delete_after='2026-01-08' WHERE module_id='attendance'", "DELETE FROM kiosk_fingerprint_vault_settings", "UPDATE kiosk_fingerprint_vault_settings SET enabled=0"]) {
     const { db, enable, upload } = await fixture(context), vaultId = await enable();
     assert.equal((await upload(vaultId)).status, 200); db.sqlite.exec(change);
     assert.equal(db.sqlite.prepare("SELECT count(*) AS n FROM kiosk_fingerprint_vault_templates").get()?.n, 0, change);

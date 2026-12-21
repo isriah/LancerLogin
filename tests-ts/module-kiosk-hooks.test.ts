@@ -52,7 +52,20 @@ test("check-in hooks run for enabled, set-up modules in module order, with their
   assert.deepEqual(await kioskCheckOutDecision(unusedDatabase, [hooks("plain", { checkIn: async () => undefined })], input), { notices: [], woken: [] });
 });
 
-test("a hook that throws, hangs or answers badly counts as no notice or allow, and is logged without member data", async () => {
+test("a hook that throws, hangs or answers badly counts as no notice or allow, and is logged without member data", async (t: TestContext) => {
+  // A fake clock for the time limits: time moves only when the test moves it, so a loaded machine cannot run a hook
+  // past its limit or the total early (this once failed under load with real timers).
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const settle = async <T>(work: Promise<T>): Promise<T> => {
+    let done = false;
+    work.then(() => { done = true; }, () => { done = true; });
+    // Let every pending step run, then move the clock 10 ms; bounded, so a hang fails the test instead of stalling it.
+    for (let step = 0; !done && step < 100; step++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (!done) t.mock.timers.tick(10);
+    }
+    return work;
+  };
   const logs: unknown[] = [];
   const started: string[] = [];
   const modules = [
@@ -63,7 +76,7 @@ test("a hook that throws, hangs or answers badly counts as no notice or allow, a
     hooks("skipped", { checkIn: async () => { started.push("skipped"); return { title: "Too late", lines: [] }; }, checkOut: async () => ({ outcome: "block", notice: { title: "Too late", lines: [] } }) }),
   ];
   const generations = { throws: 1, malformed: 1, hangs: 1, late: 1, skipped: 1 };
-  assert.deepEqual(await kioskCheckInNotices(unusedDatabase, modules, input, options(generations, logs)), []);
+  assert.deepEqual(await settle(kioskCheckInNotices(unusedDatabase, modules, input, options(generations, logs))), []);
   // Each call has its own limit (40 ms here) and all of them the total (70 ms): the module after the time is used up is not called.
   assert.deepEqual(started, ["throws", "malformed", "hangs", "late"]);
   assert.deepEqual(logs, [
@@ -75,10 +88,10 @@ test("a hook that throws, hangs or answers badly counts as no notice or allow, a
   ]);
   assert.doesNotMatch(JSON.stringify(logs), /Test Student|member-a/);
   logs.length = 0;
-  assert.deepEqual(await kioskCheckOutDecision(unusedDatabase, modules, input, options(generations, logs)), { notices: [], woken: [] });
+  assert.deepEqual(await settle(kioskCheckOutDecision(unusedDatabase, modules, input, options(generations, logs))), { notices: [], woken: [] });
   assert.deepEqual(logs.map((entry) => (entry as { code: string }).code), ["error", "malformed", "timeout", "timeout", "time_budget"]);
   // Even a logger that fails never reaches attendance.
-  assert.deepEqual(await kioskCheckInNotices(unusedDatabase, modules.slice(0, 1), input, { ...options(generations), log: () => { throw new Error("log down"); } }), []);
+  assert.deepEqual(await settle(kioskCheckInNotices(unusedDatabase, modules.slice(0, 1), input, { ...options(generations), log: () => { throw new Error("log down"); } })), []);
   // A failed read of which modules are enabled calls no module.
   const broken = { prepare: () => ({ bind: () => ({ all: async () => { throw new Error("D1 down"); } }) }) } as unknown as D1Database;
   assert.deepEqual(await kioskCheckInNotices(broken, [hooks("alpha", { checkIn: async () => assert.fail("not called") })], input, { log: () => undefined }), []);

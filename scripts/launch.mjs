@@ -34,6 +34,14 @@ export const launcherSecrets = Object.freeze(["CLOUDFLARE_API_TOKEN", "CLOUDFLAR
 export const pluginTokenVariable = "LANCERLOGIN_PLUGIN_TOKEN";
 export const statePath = ".provision/launch-state.json";
 export const workerConfigPath = ".provision/wrangler.json";
+/**
+ * Where the build phase's API bundle check writes. Wrangler resolves a relative --outdir from the --config file's folder,
+ * not the working directory, so the path is passed absolute: a relative .provision/api-build would land in
+ * .provision/.provision/api-build.
+ */
+export const apiBuildDirectory = ".provision/api-build";
+/** The one line printed instead of a spawn error: npm.cmd cannot be spawned without a shell, and the launcher never needs one. */
+export const windowsRefusal = "scripts/launch.mjs runs only on GitHub's Linux runners, from .github/workflows/lancerlogin.yml; it cannot run on Windows.";
 /** The private repository's checkout of lancerlogin.modules.json and lancerlogin.plugin-sources.json, beside this one. */
 export const controllerDirectory = "../deployment-control";
 
@@ -110,7 +118,8 @@ export function runChild(program, args, { env, cwd = ".", input, quiet = input !
     if (input !== undefined) { child.stdin.on("error", () => { child.kill(); failed(); }); child.stdin.end(input); }
   });
 }
-export const npmProgram = process.platform === "win32" ? "npm.cmd" : "npm";
+/** The launcher runs only on GitHub's Linux runners, so npm is started by its plain name (see windowsRefusal). */
+export const npmProgram = "npm";
 export const wranglerScript = "node_modules/wrangler/bin/wrangler.js";
 
 export async function readState(path = statePath) {
@@ -223,7 +232,7 @@ export async function buildPhase(env, request, deps = {}) {
     await run(process.execPath, ["scripts/compose-modules.mjs", ...(resolved ? ["--official-list", official, "--followed-list", followed] : ["--follow-releases"]), ...(selected ? ["--selection", selection] : [])], { env: withPluginToken, cwd, label: "module_composition" });
   }
   await run(npmProgram, ["--workspace", "@lancerlogin/dashboard", "run", "build"], { env: { ...clean, VITE_API_BASE_URL: "/api" }, cwd, label: "dashboard_build" });
-  await run(process.execPath, [wranglerScript, "deploy", "--dry-run", "--outdir", ".provision/api-build", "--config", workerConfigPath], { env: clean, cwd, label: "api_build" });
+  await run(process.execPath, [wranglerScript, "deploy", "--dry-run", "--outdir", resolve(cwd, apiBuildDirectory), "--config", workerConfigPath], { env: clean, cwd, label: "api_build" });
   return built;
 }
 
@@ -262,6 +271,7 @@ export async function launch(phase, rawEnv = process.env, deps = {}) {
 }
 
 async function main() {
+  if (process.platform === "win32") { console.error(windowsRefusal); process.exitCode = 1; return; }
   const phase = process.argv[2];
   try { await launch(phase); }
   catch (error) {

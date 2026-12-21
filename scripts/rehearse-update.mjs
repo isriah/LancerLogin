@@ -248,6 +248,9 @@ export const expectedRemovals = Object.freeze({
   simulated_kiosk_sessions: "0092 drops the browser simulator",
   pairing_codes: "0092 deletes browser simulator codes",
   user_walkthroughs: "0092 deletes Simulator page walkthrough progress",
+  kiosk_fingerprint_sync: "0122 drops the unused fingerprint relay",
+  kiosk_fingerprint_keys: "0122 drops the unused fingerprint relay",
+  kiosk_fingerprint_deliveries: "0122 drops the unused fingerprint relay",
 });
 
 /** Rows present before the update that are missing or changed afterwards, and tables whose row count fell. */

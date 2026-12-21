@@ -1,5 +1,5 @@
 // Each module's reporting start date (operational baseline) in Core: migration 0096, backups and restores, without plugins.
-// tests-ts/outreach/report-baselines.ts covers the Outreach date's endpoint, catalog and reports with the plugin composed.
+// The Outreach plugin's core-tests/tests-ts/outreach/report-baselines.ts covers the Outreach date's endpoint, catalog and reports with the plugin composed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";

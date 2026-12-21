@@ -10,6 +10,7 @@ import { AppShell } from "./app-shell";
 import { AdaptiveBrandLogo } from "./adaptive-brand-logo";
 import { brandTheme } from "./theme";
 import { loadDashboardSession, startDashboardEntry, type DashboardSession } from "./dashboard-startup";
+import { api } from "./dashboard-api";
 import type { ModuleNavigationResult } from "./module-navigation";
 import { installedDashboardModules } from "./installed-dashboard-modules";
 import { resolveDashboardPublicPage } from "./module-contributions.ts";
@@ -180,6 +181,7 @@ function ConfiguredInstallation({ initialSession, initialModules, status, onStat
   const [debugPreference, setDebugPreference] = useState(() => readStorage("local", debugModeStorageKey) === "true");
   const [passwordChanged, setPasswordChanged] = useState(false);
   const mounted = useRef(true);
+  const currentSession = useRef<DashboardSession>(undefined); currentSession.current = session;
   function endSession(userId: string) { clearWalkthroughSession(userId); setModuleRequest(undefined); setSession(undefined); }
   function checkSession(request: Promise<DashboardSession | undefined>) {
     setChecking(true); setSessionUnavailable(false);
@@ -200,7 +202,9 @@ function ConfiguredInstallation({ initialSession, initialModules, status, onStat
   }, []);
   if (checking) return <section className="centered-state auth-check" aria-live="polite" aria-busy="true"><p className="kicker">Secure sign-in</p><h1>Checking your session…</h1><p>Confirming whether this browser already has an active dashboard session.</p></section>;
   if (sessionUnavailable) return <section className="centered-state auth-check" aria-live="polite"><p className="kicker">Secure sign-in</p><h1>Session check unavailable</h1><p>LancerLogin could not confirm your session. Check your connection and try again.</p><button className="primary-button" type="button" onClick={() => checkSession(loadDashboardSession())}>Try again</button></section>;
-  if (session) return <WalkthroughSessionProvider userId={session.id}><AppShell initialModules={moduleRequest} themeControl={<ThemeToggle theme={theme} onTheme={onTheme} />} role={session.role} userId={session.id} passwordSignIn={status.installation?.authMode !== "google"} debugMode={session.role === "admin" && debugPreference} onDebugModeChanged={(debugMode) => { writeStorage("local", debugModeStorageKey, String(debugMode)); setDebugPreference(debugMode); }} branding={status.settings ?? { organizationName: "LancerLogin", subtitle: "", logoData: "", primaryColor: startingTheme(status).primary, secondaryColor: startingTheme(status).secondary, appearance: "dark", logoBackdrop: "auto", lateScanMinutes: 30, earlyScanMinutes: 15, discordContestWindowHours: 24 }} onBrandingChanged={(settings) => onStatusChange({ ...status, settings })} onSessionExpired={() => { setModuleRequest(undefined); setSession(undefined); }} onSignedOut={() => { void fetch(`${apiBaseUrl}/auth/logout`, { method: "POST", credentials: "include" }).finally(() => endSession(session.id)); }} onOwnPasswordChanged={() => {
+  if (session) return <WalkthroughSessionProvider userId={session.id}><AppShell initialModules={moduleRequest} themeControl={<ThemeToggle theme={theme} onTheme={onTheme} />} role={session.role} userId={session.id} passwordSignIn={status.installation?.authMode !== "google"} debugMode={session.role === "admin" && debugPreference} onDebugModeChanged={(debugMode) => { writeStorage("local", debugModeStorageKey, String(debugMode)); setDebugPreference(debugMode); }} branding={status.settings ?? { organizationName: "LancerLogin", subtitle: "", logoData: "", primaryColor: startingTheme(status).primary, secondaryColor: startingTheme(status).secondary, appearance: "dark", logoBackdrop: "auto", lateScanMinutes: 30, earlyScanMinutes: 15, discordContestWindowHours: 24 }} onBrandingChanged={(settings) => onStatusChange({ ...status, settings })} onSessionExpired={() => { setModuleRequest(undefined); setSession(undefined); }} onSignedOut={() => { void fetch(`${apiBaseUrl}/auth/logout`, { method: "POST", credentials: "include" }).finally(() => endSession(session.id)); }} onSignInChanged={() => { void api<SetupStatus>("/setup/status").then(onStatusChange, () => undefined); }} onOwnPasswordChanged={() => {
+    // A late answer must not end a session signed in after this one, or replace its page.
+    if (currentSession.current && currentSession.current !== session) return;
     // The server has already ended this session. A logout request could arrive late and end the next sign-in instead.
     setPasswordChanged(true); endSession(session.id);
   }} /></WalkthroughSessionProvider>;

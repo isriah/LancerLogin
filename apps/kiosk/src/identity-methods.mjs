@@ -45,6 +45,24 @@ export function identityReadyState(method, { memberLookup = "entry", discordCode
   return { message: `Present ${normalized.toUpperCase()} badge`, detail: "Hold a registered badge near the reader" };
 }
 
+const linkedThing = (method) => method === "fingerprint" ? "fingerprint" : method === "qr" ? "QR code" : "badge";
+/**
+ * A scan of a link held for review (ledger N30, N34 f). The link's member is not on the active roster under the record
+ * it was linked to, and its member ID now belongs to an active record: someone else, or the same person deleted and added
+ * again (a new record), which the kiosk cannot tell apart. It signs nobody in, so the screen says what to do without
+ * guessing who it is.
+ */
+export function identityHeldState(method) {
+  const normalized = normalizeIdentityMethod(method), thing = linkedThing(normalized);
+  const action = normalized === "fingerprint" ? "Ask an Admin to remove the link, then re-enroll the fingerprint." : `Link the ${thing} again.`;
+  return { message: "Link held for review", detail: `This ${thing}'s member is no longer on the roster under the same record. ${action}` };
+}
+/** A scan of a badge or code whose member is not on the active roster (or, for a badge linked before roster IDs, whose typed ID no active member holds). */
+export function identityNotOnRosterState(method) {
+  const thing = linkedThing(normalizeIdentityMethod(method));
+  return { message: `${thing[0].toUpperCase()}${thing.slice(1)} not active`, detail: `This ${thing} isn't linked to an active member. Ask an Admin for help.` };
+}
+
 export function identityUnknownState(method) {
   const normalized = normalizeIdentityMethod(method);
   if (normalized === "fingerprint") return { message: "Fingerprint not recognized", detail: "Try the same finger again, or ask an operator for help" };

@@ -2,8 +2,8 @@ import { attendanceDisableCalendar, attendanceDisableCalendarStatement, type Att
 import { createSessionCodec, passwordHashFromCredential } from "../runtime-security.ts";
 import { bootstrapClaimKey, clearFailedLogins, lockActive, recordFailedLogin, setupResetCookie, setupResetGrantKey } from "../auth-protection.ts";
 import { encryptIntegration } from "../integration-crypto.ts";
-import { WebUpdateError, prepareWebUpdate, startWebUpdate, webUpdateStatus, webUpdateMaintenance, updateRepositoryFiles, recheckUpdateSetup, updateWorkflowUrl } from "../web-updates.ts";
-import { CredentialSaveError, refreshContentsAccess, removeGitHubCredential, saveGitHubCredential, withGitHubCredentials } from "../github-credential-store.ts";
+import { WebUpdateError, cancelWebUpdate, prepareWebUpdate, startWebUpdate, webUpdateStatus, webUpdateMaintenance, updateRepositoryFiles, recheckUpdateSetup, setupRecheckAvailableAt, updateSetup, updateWorkflowUrl } from "../web-updates.ts";
+import { CredentialSaveError, contentsRecheckAvailableAt, refreshContentsAccess, removeGitHubCredential, saveGitHubCredential, withGitHubCredentials } from "../github-credential-store.ts";
 import { credentialRejected } from "../github-credential.ts";
 import { commitPluginChange, currentSelectionSha, freshUntil, lookupPluginRelease, pluginManagementState, requireNoModuleMigration, readSelection, resolveReleasePins, reviewPluginChange, selectionCredentialState, type SelectionSnapshot } from "../plugin-selection.ts";
 import { discoveryForChannel } from "../release-discovery.ts";
@@ -235,6 +235,17 @@ export async function webUpdates(request: Request, bare: Env): Promise<Response>
   return response(withModuleLabels(await startWebUpdate(env, input, principal.userId)), 202);
 }
 /**
+ * Cancel on the update card: an Admin on the dashboard origin withdraws a prepared request that has not been started
+ * (see cancelWebUpdate). It reads no GitHub credential and makes no GitHub request.
+ */
+export async function cancelWebUpdateRoute(request: Request, env: Env): Promise<Response> {
+  const principal = await requireRole(request, env, ["admin"]);
+  if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Web updates require the dashboard origin");
+  const input = await parseJson<Record<string, unknown>>(request, 1_024);
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new HttpError(400, "Invalid web update request");
+  return response(withModuleLabels(await cancelWebUpdate(env, input, principal.userId)));
+}
+/**
  * Settings > Updates > Setup status: proposes the installed release's workflow files in a pull request in the deployment
  * repository. Like preparing a web update it needs an Admin and the dashboard origin. It needs no fresh re-authentication:
  * nothing changes until the installer reviews and merges the pull request on GitHub, which GitHub authenticates itself.
@@ -246,18 +257,37 @@ export async function repositoryFiles(request: Request, bare: Env): Promise<Resp
   const input = await parseJson<Record<string, unknown>>(request, 1_024);
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length) throw new HttpError(400, "Repository file updates accept no parameters");
   const result = await updateRepositoryFiles(env);
-  if (result.created) await writeAudit(requireDatabase(env), principal, "web_update.repository_files_proposed", "repository", env.UPDATE_REPOSITORY ?? null, { release: result.release, files: result.files, pullRequest: result.pullRequest.number });
+  if (result.created) {
+    // The files the pull request adds or changes, and apart from them the ones it removes (the launcher's transition removes the earlier workflows).
+    const removed = result.removed ?? [];
+    await writeAudit(requireDatabase(env), principal, "web_update.repository_files_proposed", "repository", env.UPDATE_REPOSITORY ?? null, { release: result.release, changed: result.files.filter((path) => !removed.includes(path)), removed, pullRequest: result.pullRequest.number });
+  }
   return response(result, result.created ? 201 : 200);
 }
-/** Settings > Updates > Setup status > Check again: an Admin on the dashboard origin rereads the GitHub setup checks, rate limited in web-updates.ts. */
+/**
+ * Settings > Updates > Setup status > Check again: an Admin on the dashboard origin rereads the GitHub setup checks. Each
+ * part keeps the limit its automatic check has, per Worker isolate, and runs when its own limit allows: the setup checks
+ * (controller, repository files, refresh run) at most once every 30 seconds (web-updates.ts), and the contents re-check
+ * of a token saved without Contents at most once a minute, a limit it shares with the re-check before a module change
+ * (which therefore delays only that part). The answer says when anything can be read again, as retryAfterMs, a delay
+ * rather than a time so that the browser's clock does not matter, and throttled: true when this click read nothing.
+ */
 export async function recheckSetup(request: Request, env: Env): Promise<Response> {
-  await requireRole(request, env, ["admin"]);
+  const principal = await requireRole(request, env, ["admin"]);
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Setup checks require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 1_024);
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length) throw new HttpError(400, "Setup checks accept no parameters");
+  const now = Date.now();
+  const setupDue = setupRecheckAvailableAt() <= now; const contentsAt = await contentsRecheckAvailableAt(env);
+  const contentsDue = contentsAt !== null && contentsAt <= now;
   // A token saved without Contents may have been given it on GitHub since: ask again, so nothing needs pasting again.
-  await refreshContentsAccess(env, { force: true });
-  return response({ setup: await recheckUpdateSetup(await withGitHubCredentials(env, { fresh: true })) });
+  if (contentsDue) await refreshContentsAccess(env, { actorId: principal.userId });
+  const resolved = await withGitHubCredentials(env, { fresh: true });
+  const setup = setupDue ? await recheckUpdateSetup(resolved) : await updateSetup(resolved);
+  // The earliest part that can be read again; a contents re-check that is no longer needed (recorded just now) does not count.
+  const next = Math.min(setupRecheckAvailableAt(), (await contentsRecheckAvailableAt(env)) ?? Infinity);
+  const retryAfterMs = Math.max(0, Math.ceil(next - Date.now()));
+  return response({ setup, ...(retryAfterMs > 0 ? { retryAfterMs } : {}), ...(!setupDue && !contentsDue ? { throttled: true } : {}) });
 }
 /**
  * Settings > Updates > Setup: PUT saves the pasted GitHub token, DELETE removes it. A signed-in Admin on the exact
@@ -284,7 +314,7 @@ export async function pluginManagement(request: Request, bare: Env, action: "sta
   // A pasted token saved without Contents leaves module changes with the earlier module token. Before that token's
   // absence, expiry or rejection fails a request, ask GitHub whether the pasted token has been given Contents since.
   const unusable = (code?: string) => ["selection_credential_required", "selection_credential_expired", "selection_credential_rejected", "selection_credential_permission"].includes(code ?? "");
-  const pastedMayServe = async () => env.githubCredential?.source === "stored" && env.githubCredential.savedWithoutContents && await refreshContentsAccess(bare) ? (env = await withGitHubCredentials(bare, { fresh: true }), true) : false;
+  const pastedMayServe = async () => env.githubCredential?.source === "stored" && env.githubCredential.savedWithoutContents && await refreshContentsAccess(bare, { actorId: principal.userId }) ? (env = await withGitHubCredentials(bare, { fresh: true }), true) : false;
   if (["state", "review", "change"].includes(action) && env.githubCredential?.savedWithoutContents && (env.githubCredential.selection !== "legacy" || selectionCredentialState(env).state !== "ready" || Boolean(env.MODULE_SELECTION_TOKEN && credentialRejected("selection", env.MODULE_SELECTION_TOKEN)))) await pastedMayServe();
   const retried = async <T>(run: () => Promise<T>): Promise<T> => {
     try { return await run(); }

@@ -1,4 +1,4 @@
-// Worker runtime routes, settings, Discord, kiosks, calendars and backups that need no plugin, run without composing one. The Outreach-dependent cases are in outreach/worker-runtime.ts (outreach-worker-runtime.test.ts).
+// Worker runtime routes, settings, Discord, kiosks, calendars and backups that need no plugin, run without composing one. The Outreach-dependent cases are the Outreach plugin's own, in its core-tests/tests-ts/outreach/worker-runtime.ts, overlaid when it is composed (scripts/plugin-core-tests.mjs).
 import { defaultDiscordReportOptions } from "../apps/api/src/discord-attendance-report.ts";
 import { omitContestResubmissionFields } from "./fixtures/backup-versions.ts";
 import test, { type TestContext } from "node:test";
@@ -464,7 +464,7 @@ test("a name in use offers Retire and replace only for a kiosk that stopped chec
     assert.equal(replaced.status, 201, await replaced.clone().text());
     const batch = stale.database.batches.at(-1) ?? [];
     // The old kiosk is retired as Retire kiosk does, in the same batch, and only while it is still silent.
-    assert.match(batch[0]!.sql, /^UPDATE kiosks SET active = 0 WHERE installation_id = 'primary' AND id = \? AND active = 1 AND \(last_seen_at IS NULL OR last_seen_at < \?\)/); assert.equal(batch[0]!.values[0], "kiosk-old");
+    assert.match(batch[0]!.sql, /^UPDATE kiosks SET active = 0, fingerprint_link_review = NULL WHERE installation_id = 'primary' AND id = \? AND active = 1 AND \(last_seen_at IS NULL OR last_seen_at < \?\)/); assert.equal(batch[0]!.values[0], "kiosk-old");
     assert.ok(batch[1]!.sql.includes("INSERT INTO audit_log") && batch[1]!.values.includes("kiosk.replaced") && batch[1]!.values.includes("kiosk-old"));
     assert.ok(batch.slice(2).every((statement) => statement.values.includes("kiosk-old") || statement.sql.includes("'pairing_code.created'")));
     assert.ok(batch.some((statement) => statement.sql.includes("INSERT INTO pairing_codes")));
@@ -525,7 +525,7 @@ test("kiosk authentication configuration is Admin-only, validated, audited, and 
   const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: database } as unknown as Env;
   const status = await worker.fetch(request("/admin/kiosks", undefined, { cookie: await sessionCookie("admin") }), env);
   assert.equal(status.status, 200);
-  assert.deepEqual(await status.json(), { kiosks: [{ id: "kiosk-1", name: "Front desk", active: 1, authenticationMethod: "fingerprint", configuredAuthenticationMethod: "qr", pairedAt: "2026-09-01T00:00:00.000Z", storageDiagnostics: null, requirePin: false, discordCode: false, discordCodeBackup: "offline" }] });
+  assert.deepEqual(await status.json(), { kiosks: [{ id: "kiosk-1", name: "Front desk", active: 1, authenticationMethod: "fingerprint", configuredAuthenticationMethod: "qr", pairedAt: "2026-09-01T00:00:00.000Z", storageDiagnostics: null, fingerprintLinkReview: null, requirePin: false, discordCode: false, discordCodeBackup: "offline" }] });
   assert.equal((await worker.fetch(request("/admin/kiosks/kiosk-1/authentication-method", { authenticationMethod: "nfc" }, { method: "PATCH", cookie: await sessionCookie("operator") }), env)).status, 403);
   assert.equal((await worker.fetch(request("/admin/kiosks/kiosk-1/authentication-method", { authenticationMethod: "camera" }, { method: "PATCH", cookie: await sessionCookie("admin") }), env)).status, 400);
   const updated = await worker.fetch(request("/admin/kiosks/kiosk-1/authentication-method", { authenticationMethod: "nfc" }, { method: "PATCH", cookie: await sessionCookie("admin") }), env);
@@ -1396,9 +1396,11 @@ test("first integration save encrypts secrets and requires verification", async 
 test("integration status exposes enablement without credentials and capabilities are role-safe", async () => {
   const database = new FakeDatabase();
   database.rows.set("google_enabled AS googleEnabled", { googleEnabled: 1, resendEnabled: 0, discordEnabled: 1 });
-  database.lists.set("SELECT i.provider", [{ provider: "google", updatedAt: "2026-09-03T00:00:00Z", verifiedAt: "2026-09-03T00:01:00Z", verificationPending: 0 }]);
-  database.lists.set("SELECT provider, verified_at AS verifiedAt", [{ provider: "google", verifiedAt: "2026-09-03T00:01:00Z" }]);
-  const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: database } as unknown as Env;
+  // Saved credentials the installation's key can read: capabilities count a provider as configured only then.
+  const google = await encryptIntegration({ clientId: "test-client-id", clientSecret: "test-client-secret" }, sessionSecret);
+  database.lists.set("SELECT i.provider", [{ provider: "google", ...google, updatedAt: "2026-09-03T00:00:00Z", verifiedAt: "2026-09-03T00:01:00Z", verificationPending: 0 }]);
+  database.lists.set("SELECT provider, verified_at AS verifiedAt", [{ provider: "google", verifiedAt: "2026-09-03T00:01:00Z", ...google }]);
+  const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, INTEGRATION_KEY: sessionSecret, DB: database } as unknown as Env;
   const status = await worker.fetch(request("/admin/integrations", undefined, { cookie: await sessionCookie("admin") }), env);
   assert.equal(status.status, 200);
   assert.deepEqual((await status.json() as { integrations: Array<{ provider: string; enabled: boolean; configured: boolean; state: string }> }).integrations.map(({ provider, enabled, configured, state }) => ({ provider, enabled, configured, state })), [
@@ -1410,7 +1412,9 @@ test("integration status exposes enablement without credentials and capabilities
   assert.equal((await worker.fetch(request("/integrations/capabilities"), env)).status, 401);
   const capabilities = await worker.fetch(request("/integrations/capabilities", undefined, { cookie: await sessionCookie("operator") }), env);
   assert.equal(capabilities.status, 200);
-  assert.deepEqual(await capabilities.json(), { integrations: { google: { enabled: true, configured: true }, resend: { enabled: false, configured: false }, discord: { enabled: true, configured: false }, google_calendar: { enabled: false, configured: false } } });
+  const text = await capabilities.text();
+  assert.deepEqual(JSON.parse(text), { integrations: { google: { enabled: true, configured: true }, resend: { enabled: false, configured: false }, discord: { enabled: true, configured: false }, google_calendar: { enabled: false, configured: false } } });
+  assert.equal(text.includes("test-client") || text.includes(google.ciphertext), false, "no credential material leaves capabilities");
 });
 
 test("Admins can persist enablement and disabled providers cannot start workflows", async () => {
@@ -2232,6 +2236,36 @@ test("Discord absence notice retries resume after the last successful chunk", as
     assert.equal(payloads[2].users.some((id) => payloads[0].users.includes(id)), false);
     assert.equal(new Set([...payloads[0].users, ...payloads[2].users]).size, members.length);
     assert.ok(database.calls.some((call) => call.sql.includes("status = 'delivered'") && call.values.includes(deliveryId)));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+// N35: sent by hand while attendance is still open, the notice is a check-in reminder that leaves the closing notice alone.
+test("a manual Discord notice during the meeting is a check-in reminder: no contest button, no notice record, and the close-time notice still posts", async () => {
+  const database = new FakeDatabase();
+  const encrypted = await encryptIntegration({ botToken: "discord-secret", guildId: "123456789012345678", channelId: "223456789012345678" }, sessionSecret);
+  database.rows.set("FROM encrypted_integrations", { id: "discord-1", ...encrypted, updatedAt: "2026-08-30T00:00:00Z", verifiedAt: "2026-08-30T00:01:00Z" });
+  const startsAt = new Date(Date.now() - 30 * 60_000).toISOString(); const endsAt = new Date(Date.now() + 60 * 60_000).toISOString();
+  database.rows.set("FROM meetings", { id: "meeting-1", title: "Studio", startsAt, endsAt, lateScanMinutes: 30 });
+  database.lists.set("SELECT id, discord_user_id AS discordUserId FROM members", [{ id: "member-1", discordUserId: "323456789012345678" }]);
+  seedPolicy(database, { members: [{ id: "member-1", memberId: "A-101", firstName: "Avery", lastName: "Stone", active: 1, attendanceRequiredFrom: "2026-01-01" }], meetings: [{ id: "meeting-1", title: "Studio", startsAt, endsAt, required: 1, attendanceWeight: 1, audienceMode: "all", isTest: 0 }] });
+  const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, INTEGRATION_KEY: sessionSecret, DB: database } as unknown as Env;
+  const originalFetch = globalThis.fetch; const outbound: Array<{ url: string; init?: RequestInit }> = [];
+  globalThis.fetch = async (input, init) => { outbound.push({ url: String(input), init }); return new Response(JSON.stringify({ id: "message-1" }), { headers: { "content-type": "application/json" } }); };
+  try {
+    const result = await worker.fetch(request("/discord/missing", { meetingId: "meeting-1" }, { cookie: await sessionCookie("operator") }), env);
+    assert.equal(result.status, 202);
+    assert.deepEqual(await result.json(), { posted: true, reminder: true, linkedMissingCount: 1, messageId: "message-1" });
+    const messages = outbound.filter((call) => call.url.endsWith("/messages"));
+    assert.equal(messages.length, 1);
+    const payload = JSON.parse(String(messages[0]!.init?.body));
+    assert.equal(payload.content, "These members haven't checked in yet for **Studio**: <@323456789012345678>\nIf you're here, check in at the kiosk.");
+    assert.deepEqual(payload.allowed_mentions, { parse: [], users: ["323456789012345678"] });
+    assert.equal(payload.components, undefined);
+    // No thread, and nothing that would make the scheduler skip the notice at the close.
+    assert.equal(outbound.some((call) => call.url.includes("/threads")), false);
+    const writes = [...database.calls, ...database.batches.flat()].filter((call) => /discord_attendance_(notifications|recipients)/.test(call.sql));
+    assert.deepEqual(writes.map((call) => call.sql), []);
+    assert.ok([...database.calls, ...database.batches.flat()].some((call) => call.sql.includes("audit_log") && call.values.includes("discord.check_in_reminder_sent")), "the reminder is audited");
   } finally { globalThis.fetch = originalFetch; }
 });
 

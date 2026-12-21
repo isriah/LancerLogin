@@ -28,6 +28,10 @@ export const STALE_EMAIL_DELIVERY_MINUTES = 15;
  *   0103 nothing removed these. The same batch settles operations waiting on an integration that is switched off and
  *   makes a Discord delivery that died due again (calendarQueueUpkeep).
  *
+ * - discord_check_in_codes and discord_check_in_failures (migration 0115): a meeting's Discord check-in code and its
+ *   wrong-code counts, 30 days after the meeting ended. They only matter while attendance is open; before this they
+ *   went only with their meeting or when Attendance was disabled.
+ *
  * - Finished rows of the tables in retainedRowPruning, below, a few a pass.
  *
  * The batch also removes used and expired Discord kiosk codes, which the pass removed in a query of its own before:
@@ -52,11 +56,15 @@ export async function pruneStaleRowsWith(db: D1Database, statements: D1Statement
   const remove = (table: string, column: string) => db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE installation_id = 'primary' AND ${column} < ? ORDER BY ${column} LIMIT ?)`).bind(before, limit);
   const failStaleDeliveries = db.prepare(`UPDATE integration_deliveries SET status = 'failed', updated_at = ? WHERE rowid IN (SELECT rowid FROM integration_deliveries
     WHERE installation_id = 'primary' AND status = 'pending' AND updated_at < ? ORDER BY updated_at LIMIT ?)`).bind(new Date(now).toISOString(), new Date(now - STALE_EMAIL_DELIVERY_MINUTES * 60_000).toISOString(), limit);
+  // Meeting times saved before they were stored canonically may hold an offset, so julianday compares them by time.
+  const removeForEndedMeetings = (table: string) => db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT c.rowid FROM ${table} c JOIN meetings m ON m.installation_id = c.installation_id AND m.id = c.meeting_id
+    WHERE c.installation_id = 'primary' AND julianday(m.ends_at) < julianday(?) ORDER BY m.ends_at LIMIT ?)`).bind(before, limit);
   const calendarBefore = new Date(now - CALENDAR_OPERATION_RETENTION_DAYS * 86_400_000).toISOString();
-  const results = await db.batch([remove("pin_setup_requests", "expires_at"), remove("discord_label_two_way_previews", "expires_at"), remove("kiosk_pin_failure_reports", "applied_at"), discordKioskCodePruning(db, now), failStaleDeliveries, ...calendarOperationPruning(db, calendarBefore, limit), ...calendarQueueUpkeep(db, new Date(now).toISOString()), dataTransferPruning(db, now), ...retainedRowPruning(db, now, retainedLimit), ...statements]);
+  const results = await db.batch([remove("pin_setup_requests", "expires_at"), remove("discord_label_two_way_previews", "expires_at"), remove("kiosk_pin_failure_reports", "applied_at"), discordKioskCodePruning(db, now), failStaleDeliveries, ...calendarOperationPruning(db, calendarBefore, limit), ...calendarQueueUpkeep(db, new Date(now).toISOString()), dataTransferPruning(db, now), removeForEndedMeetings("discord_check_in_codes"), removeForEndedMeetings("discord_check_in_failures"), ...retainedRowPruning(db, now, retainedLimit), ...statements]);
   const removed = (index: number) => results[index]?.meta?.changes ?? 0;
+  // Counted from the end: the two check-in prunes sit just before the retained-row statements.
   const retained = results.length - statements.length - RETAINED_ROW_STATEMENTS;
-  const counts = { pinSetupRequests: removed(0), discordLabelPreviews: removed(1), pinFailureReports: removed(2), discordKioskCodes: removed(3), staleEmailDeliveries: removed(4), googleCalendarOperations: removed(5) + removed(7), discordCalendarOperations: removed(6) + removed(8),
+  const counts = { pinSetupRequests: removed(0), discordLabelPreviews: removed(1), pinFailureReports: removed(2), discordKioskCodes: removed(3), staleEmailDeliveries: removed(4), googleCalendarOperations: removed(5) + removed(7), discordCalendarOperations: removed(6) + removed(8), discordCheckInCodes: removed(retained - 2), discordCheckInFailures: removed(retained - 1),
     discordAttendanceRecipients: removed(retained), emailDeliveries: removed(retained + 1), discordLabelRoleJobs: removed(retained + 2), discordLabelRolePreviews: removed(retained + 3), discordLabelRoleChallenges: removed(retained + 4), kioskCommands: removed(retained + 5) };
   return { removed: counts, alongside: results.slice(results.length - statements.length) };
 }

@@ -1,7 +1,7 @@
 // Core without the Outreach plugin, as an installation that opts out of official modules runs it: historical backups that
 // carry Outreach in Core's section stay restorable, retained Outreach data is never orphaned, and Outreach stays out of new
-// backups. The same archives restoring through the composed plugin are covered by tests-ts/outreach-catalogs.test.ts,
-// tests-ts/outreach-walkthrough.test.ts and tests-ts/outreach-platform.test.ts.
+// backups. The same archives restoring through the composed plugin are covered by the Outreach plugin's own Core-side tests,
+// core-tests/tests-ts/outreach-catalogs.test.ts, outreach-platform.test.ts and outreach-walkthrough.test.ts.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -16,7 +16,7 @@ import { walkthroughs } from "../packages/shared/src/walkthrough.ts";
 import { BackupDatabase, backupClient, sessionSecret } from "./fixtures/backup-database.ts";
 
 type Backup = Record<string, any>;
-// Exported by the Core Worker at e4a348ff while Outreach and Carpool were first-party (see tests-ts/carpool/worker.ts).
+// Exported by the Core Worker at e4a348ff while Outreach and Carpool were first-party (see the Carpool plugin's core-tests/tests-ts/carpool/worker.ts).
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/carpool-first-party-backup.json", import.meta.url), "utf8")) as Backup;
 const recordedCatalog = JSON.parse(readFileSync(new URL("./fixtures/outreach-first-party-catalog.json", import.meta.url), "utf8")) as { json: string; sha: string };
 const outreach = extractedModules.find((module) => module.id === "hour-tracking")!;

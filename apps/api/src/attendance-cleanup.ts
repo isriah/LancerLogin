@@ -37,9 +37,11 @@ export const attendanceCleanupSteps: readonly CleanupStep[] = [
       attendance_recent_days=30,attendance_policy_activated_on=NULL,kiosk_authentication_method='fingerprint'`, bindings: [] },
   // Appended so an in-progress retained-data cursor keeps its historical meaning.
   { kind: "delete", table: "label_weekly_targets" },
-  { kind: "delete", table: "kiosk_fingerprint_deliveries" },
-  { kind: "delete", table: "kiosk_fingerprint_keys" },
-  { kind: "delete", table: "kiosk_fingerprint_sync" },
+  // These three were the fingerprint relay tables, dropped in migration 0122. Repeats of label_weekly_targets, already
+  // empty here, keep a persisted cursor's meaning.
+  { kind: "delete", table: "label_weekly_targets" },
+  { kind: "delete", table: "label_weekly_targets" },
+  { kind: "delete", table: "label_weekly_targets" },
   { kind: "delete", table: "kiosk_fingerprint_vault_templates" },
   { kind: "delete", table: "kiosk_fingerprint_vault_settings" },
   // Slots have no installation_id. Delete scoped parents and cascade children,

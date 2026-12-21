@@ -10,7 +10,7 @@ import { minimumPasswordLength, newPasswordCredential } from "./password-hashing
 // Keeps password managers from filling the signed-in Admin's own sign-in details into fields for another account.
 const passwordManagerIgnore = { "data-1p-ignore": "", "data-lpignore": "true", "data-bwignore": "", "data-form-type": "other" } as const;
 
-export type RosterMember = { id: string; memberId: string; firstName: string; lastName: string; email?: string; discordUserId?: string; active: boolean | number; attendanceRequiredFrom?: string | null; rosterAddedAt?: string | null; hasDashboardAccess?: boolean | number };
+export type RosterMember = { id: string; memberId: string; firstName: string; lastName: string; email?: string; discordUserId?: string; active: boolean | number; attendanceRequiredFrom?: string | null; rosterAddedAt?: string | null; hasDashboardAccess?: boolean | number; /** The IDs the member had before an Admin changed theirs. */ formerIds?: string[] };
 type User = { id: string; email?: string | null; localUsername?: string | null; memberId?: string | null; memberExternalId?: string; memberFirstName?: string; memberLastName?: string; role: "admin" | "operator"; active: boolean | number; createdAt: string };
 type Assignments = { userId: string; revision: number; capabilities: string[] };
 /** Module grants for one account: loading, loaded, or unavailable. */
@@ -134,9 +134,12 @@ export function UserSettings({ members, currentUserId, passwordSignIn, onOwnPass
       if (editingRef.current !== user.id) { announce(passwordChangedMessage(user)); return; }
       setPasswordReset(undefined); setPasswordChanged(true); focusAfterRender(`access-password-changed-${user.id}`);
     } catch (caught) {
-      // A request that got no answer may still have been saved.
-      const unknown = sent && !(caught instanceof ApiError);
-      const message = unknown ? "The connection was lost, so the password may or may not have changed. Set it again to be sure." : (caught as Error).message;
+      // A request that got no answer may still have been saved, and so may one the server failed after writing (a read after
+      // the write that fails answers 500). Only the update maintenance pause refuses before anything is written.
+      const serverFailed = caught instanceof ApiError && caught.status >= 500 && caught.code !== "update_maintenance";
+      const unknown = sent && (serverFailed || !(caught instanceof ApiError));
+      // A changed password has already ended your own session, so setting it again could not succeed; a reload shows which.
+      const message = unknown ? `${serverFailed ? "The server did not confirm the change" : "The connection was lost"}, so the password may or may not have changed. ${user.id === currentUserId ? "Reload the page to check: if it changed, you need to sign in again." : "Set it again to be sure."}` : (caught as Error).message;
       if (editingRef.current !== user.id) { showError(unknown ? `${accountName(user)}: ${message}` : `The password for ${accountName(user)} was not changed. ${message}`); return; }
       setPasswordReset({ password, confirmation, error: message }); focusAfterRender(`access-password-error-${user.id}`);
     } finally { setSaving(false); }
@@ -167,7 +170,7 @@ export function UserSettings({ members, currentUserId, passwordSignIn, onOwnPass
     if (!user.localUsername || !user.active) return null;
     const own = user.id === currentUserId; const name = accountName(user); const id = user.id;
     if (!passwordReset) return <fieldset className="access-password-section"><legend>Password</legend><div className="access-password-row">{passwordChanged ? <p id={`access-password-changed-${id}`} className="ui-status" data-tone="success" role="status" tabIndex={-1}>{passwordChangedMessage(user)}</p> : <p className="field-help">{own ? "Change the password you use with your username." : "Set a new password if this person has lost theirs."}</p>}<button id={`access-reset-password-${id}`} type="button" aria-label={own ? undefined : `Reset password for ${name}`} disabled={saving} onClick={() => { setPasswordChanged(false); setPasswordReset({ password: "", confirmation: "" }); focusAfterRender(`access-password-${id}`); }}>{own ? "Change password" : "Reset password"}</button></div></fieldset>;
-    const effect = own ? `You will be signed out everywhere, including here. ${passwordSignIn ? "Sign in again with the new password." : "Password sign-in is off, so sign in again with Google."}`
+    const effect = own ? `You will be signed out everywhere, including here. ${passwordSignIn ? "Sign in again with the new password." : user.email ? "Password sign-in is off, so sign in again with Google." : "Password sign-in is off and this account has no Google email, so you could not sign in again. Cancel this reset and save a Google email first."}`
       : passwordSignIn ? `${name} will be signed out everywhere and needs the new password to sign in with their username.` : `${name} will be signed out everywhere. Password sign-in is off, so the new password cannot be used until it is turned on.`;
     const described = `access-password-help-${id}${passwordReset.error ? ` access-password-error-${id}` : ""}`;
     // Enter sets the password; the panel's Save is off while these fields are open. Only your own password belongs in your password manager.

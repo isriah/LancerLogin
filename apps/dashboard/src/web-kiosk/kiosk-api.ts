@@ -22,10 +22,16 @@ export type RosterMember = { rosterId?: string; memberId: string; firstName: str
 export type PairingResult = { kioskId: string; kioskToken: string; pairingId: string; name: string; kind?: "pi" | "web" };
 export type KioskCommand = { id: string; type: string; createdAt?: string };
 export type AttendanceResult = { accepted?: boolean; duplicate?: boolean; eventId?: string; action?: "check_in" | "check_out"; meeting?: { id: string; title: string }; member?: { id: string; externalId?: string; displayName?: string }; notices?: unknown };
-/** `pin` goes only with a scan sent straight away; a scan queued after the cached hash matched says `pinCheck: "offline"`. */
-export type AttendanceScan = { eventId: string; memberId: string; occurredAt: string; pairingId: string; rescanSupported: true; pin?: string; pinCheck?: "offline" };
+/**
+ * `pin` goes only with a scan sent straight away; a scan queued after the cached hash matched says `pinCheck: "offline"`.
+ * `moduleChecks` goes only with a scan whose answer the member is still waiting for on screen: it lets a module refuse
+ * the check-out (`moduleCheckOutRefusal`), and the kiosk shows why. A scan sent later never says it, as on a Pi kiosk.
+ */
+export type AttendanceScan = { eventId: string; memberId: string; occurredAt: string; pairingId: string; rescanSupported: true; pin?: string; pinCheck?: "offline"; moduleChecks?: true };
+/** The Worker's code when a module refused a check-out sent with `moduleChecks`: nothing was recorded, and nothing needs review. */
+export const moduleCheckOutRefusal = "module_check_out_refused";
 /** A Discord code in place of a member ID. Sent straight away only: it is never queued, and the server finds the member. */
-export type DiscordCodeScan = { eventId: string; discordCode: string; occurredAt: string; pairingId: string; rescanSupported: true };
+export type DiscordCodeScan = { eventId: string; discordCode: string; occurredAt: string; pairingId: string; rescanSupported: true; moduleChecks?: true };
 export type Heartbeat = { readerOnline: true; authenticationMethod: "member_id"; releaseVersion: string; pendingEvents: number; lastSyncAt?: string };
 export type HeartbeatReply = { ok?: boolean; kioskId?: string; receivedAt?: string };
 /** A refused scan as `POST /kiosk/scan-reviews` takes it: the same evidence a Pi kiosk uploads. */

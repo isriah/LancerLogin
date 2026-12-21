@@ -41,8 +41,9 @@ export async function kioskPoll(request: Request, { db, credentialHash, secret, 
       SELECT * FROM fingerprint_kiosk WHERE NOT EXISTS(SELECT 1 FROM pending_reset)
     )` : ""}
     SELECT k.id,k.name,k.pairingBound,
-      (SELECT json_object('id',c.id,'type',c.command_type,'createdAt',c.created_at,'targetTag',c.requested_release_version,
-        'targetCommit',c.requested_release_sha,'channel',c.update_channel) FROM kiosk_commands c
+      (SELECT json_patch(json_object('id',c.id,'type',c.command_type,'createdAt',c.created_at,'targetTag',c.requested_release_version,
+        'targetCommit',c.requested_release_sha,'channel',c.update_channel),
+        CASE WHEN c.command_arguments IS NULL THEN '{}' ELSE json_object('arguments',json(c.command_arguments)) END) FROM kiosk_commands c
         WHERE c.installation_id='primary' AND c.kiosk_id=k.id AND c.completed_at IS NULL AND c.created_at>=? ORDER BY c.created_at LIMIT 1) AS command
       ${configuration ? `,(SELECT json_object('organizationName',organization_name,'subtitle',subtitle,'logoData',logo_data,
         'primaryColor',primary_color,'secondaryColor',secondary_color,'logoBackdrop',logo_backdrop,'authenticationMethod',k.authenticationMethod,'kind',k.kind,'memberLookup',k.memberLookup,

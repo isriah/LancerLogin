@@ -2042,6 +2042,18 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .plugin-change-dialog { display: grid; gap: var(--space-4); width: min(42rem, 100%); max-height: calc(100vh - 2 * var(--space-4)); overflow: auto; padding: var(--space-5); }
 .plugin-change-dialog .dialog-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
 .plugin-change-form, .plugin-review, .plugin-reauth, .plugin-reauth form { display: grid; gap: var(--space-3); }
+/* Settings > Modules > Update all: each module's version change, then the modules that stay where they are and why. */
+.update-all-dialog .ui-status, .update-all-status { margin: 0; }
+.update-all-label { margin: 0 0 calc(-1 * var(--space-2)); color: var(--ui-text-muted); font-family: var(--font-body); font-size: var(--text-small); font-weight: 700; letter-spacing: normal; }
+.update-all-list { gap: var(--space-2); }
+.update-all-list .plugin-row { background: var(--ui-surface-subtle); }
+.update-all-version { font-variant-numeric: tabular-nums; }
+.update-all-arrow { color: var(--ui-text-muted); }
+.update-all-to { color: var(--ui-success); font-weight: 700; }
+.update-all-skipped-list { display: grid; gap: var(--space-2); }
+.update-all-skipped { display: grid; gap: var(--space-1); margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid color-mix(in srgb, var(--ui-warning) 38%, var(--ui-border)); border-radius: var(--radius-card); color: var(--ui-warning); background: var(--ui-warning-surface); font-size: var(--text-small); overflow-wrap: anywhere; }
+.update-all-reason { color: var(--ui-text-muted); }
+.update-all-actions, .app .module-controls .update-all-dialog .update-all-actions { justify-content: flex-end; }
 .plugin-review-details { display: grid; gap: var(--space-2); margin: 0; }
 .plugin-review-details > div { display: grid; gap: var(--space-1); }
 .plugin-review-details dt { font-weight: 700; }
@@ -2215,3 +2227,13 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .app .discord-report-label-chip button, .discord-report-label-chip button { min-height: 0; min-width: 0; padding: 0 var(--space-2); border: 0; background: transparent; color: inherit; font-size: 1rem; line-height: 1.4; }
 .dialog-backdrop > .discord-report-label-picker[role="dialog"] { width: min(28rem,100%); max-height: calc(100dvh - 2 * var(--space-6)); overflow: auto; padding: var(--space-4); }
 .discord-report-options label.ui-checkbox { display: flex; align-items: center; gap: var(--space-2); }
+
+/* Marking attendance by hand: "Marked present." with its note link, and the note field across the row (attendance-mark-note.tsx). */
+.app button.attendance-note-link { min-height: 0; padding: 0; border: 0; color: color-mix(in srgb,var(--primary) 55%,var(--ui-text)); background: none; border-radius: var(--radius-control); font: inherit; font-weight: 800; text-decoration: underline; }
+.attendance-mark-note { overflow-wrap: anywhere; }
+.attendance-note-form { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+.attendance-note-form input { flex: 1 1 14rem; width: auto; }
+.attendance-note-form .ui-status { flex-basis: 100%; }
+
+/* Edit roster member: what changing the member ID does, shown once the field differs from the saved ID. */
+.edit-member-id-note { margin: 0; color: var(--ui-text-muted); font-size: var(--text-small); }

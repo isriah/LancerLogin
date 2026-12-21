@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { browserGroups, defaultSpecSeconds, discoverBrowserSpecs, parsePart, partitionGroup, pluginDependency, readBrowserGroupManifest, refreshSpecSeconds, specSecondsFromReport, specsForGroup, validateBrowserGroups } from "../scripts/browser-groups.mjs";
@@ -10,7 +10,9 @@ import { browserGroups, defaultSpecSeconds, discoverBrowserSpecs, parsePart, par
 test("every browser spec file is assigned to exactly one valid group with a feature area", () => {
   assert.deepEqual(validateBrowserGroups(), []);
   const { specs } = readBrowserGroupManifest();
-  assert.deepEqual(Object.keys(specs).sort(), discoverBrowserSpecs());
+  // A spec a plugin carries in core-tests/ is on disk only while that plugin is composed and overlaid.
+  const present = Object.keys(specs).filter((file) => !specs[file].overlay || existsSync(join("tests-browser", file)));
+  assert.deepEqual(present.sort(), discoverBrowserSpecs());
 });
 
 test("plugin-only specs are in the plugin group and never in the plugin-free core run", () => {
@@ -35,8 +37,11 @@ test("the groups cover every spec: core runs core and integration files, the com
   assert.ok(plugin.every((file) => !core.includes(file)));
   assert.ok(integration.length && plugin.length);
   assert.deepEqual(Object.fromEntries(Object.entries(browserGroups).map(([name, value]) => [name, value.composed])), { core: false, plugin: true, integration: true });
-  // The Outreach and Carpool specs, and the Core areas that change with plugins, stay in their groups.
-  for (const file of ["outreach-workflow.spec.ts", "carpool-workflow.spec.ts", "modular-reporting.spec.ts"]) assert.ok(plugin.includes(`tests-browser/${file}`), file);
+  // The Outreach and Carpool specs, and the Core areas that change with plugins, stay in their groups. The Outreach
+  // specs come from the Outreach plugin's core-tests/, so they are on disk only in a composed run.
+  for (const file of ["carpool-workflow.spec.ts", "modular-reporting.spec.ts"]) assert.ok(plugin.includes(`tests-browser/${file}`), file);
+  const { specs } = readBrowserGroupManifest();
+  assert.deepEqual({ group: specs["outreach-workflow.spec.ts"].group, overlay: specs["outreach-workflow.spec.ts"].overlay }, { group: "plugin", overlay: "hour-tracking" });
   for (const file of ["settings-conformance.spec.ts", "plugin-management.spec.ts", "module-platform.spec.ts", "module-setup-finish-later.spec.ts", "dashboard-startup.spec.ts", "shell-conformance.spec.ts"])
     assert.ok(integration.includes(`tests-browser/${file}`), file);
 });
@@ -82,12 +87,42 @@ test("validation reports unassigned files, unknown files, invalid groups and mis
   assert.match(second, /outreach\.spec\.ts needs a feature area/);
 });
 
+test("a spec a plugin carries in core-tests/ is listed with its module and runs only when that plugin supplies it", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "browser-overlay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "tests-browser"));
+  const write = (file, source) => writeFileSync(join(root, "tests-browser", file), source);
+  write("core.spec.ts", 'test("core", () => {});\n');
+  write("carpool.spec.ts", "requireCarpoolPlugin();\n");
+  const manifest = (specs) => writeFileSync(join(root, "tests-browser", "groups.json"), JSON.stringify({ specs }));
+  const base = { "core.spec.ts": { group: "core", area: "A" }, "carpool.spec.ts": { group: "plugin", area: "B" } };
+  manifest({ ...base, "outreach.spec.ts": { group: "plugin", area: "C", overlay: "hour-tracking", seconds: 5 } });
+  // Absent: valid, and left out of the group, unless the run composed the plugin that should have supplied it.
+  assert.deepEqual(validateBrowserGroups(root), []);
+  assert.deepEqual(specsForGroup("plugin", root), ["tests-browser/carpool.spec.ts"]);
+  assert.deepEqual(specsForGroup("plugin", root, { composedModules: ["carpool"] }), ["tests-browser/carpool.spec.ts"]);
+  assert.throws(() => specsForGroup("plugin", root, { composedModules: ["hour-tracking", "carpool"] }), /expects tests-browser\/outreach\.spec\.ts from the hour-tracking plugin/);
+  // Overlaid: selected and checked like any other spec.
+  write("outreach.spec.ts", "requireOutreachPlugin();\n");
+  assert.deepEqual(specsForGroup("plugin", root, { composedModules: ["hour-tracking"] }), ["tests-browser/carpool.spec.ts", "tests-browser/outreach.spec.ts"]);
+  assert.deepEqual(partitionGroup("plugin", 2, root).flatMap((part) => part.files).sort(), ["tests-browser/carpool.spec.ts", "tests-browser/outreach.spec.ts"]);
+  write("outreach.spec.ts", 'test("x", () => {});\n');
+  assert.match(validateBrowserGroups(root).join("\n"), /outreach\.spec\.ts does not require a plugin/);
+  rmSync(join(root, "tests-browser", "outreach.spec.ts"));
+  // Only the plugin group runs composed-only files, and the module must be named.
+  manifest({ ...base, "outreach.spec.ts": { group: "integration", area: "C", overlay: "hour-tracking" }, "other.spec.ts": { group: "plugin", area: "D", overlay: "Hour Tracking" } });
+  const problems = validateBrowserGroups(root).join("\n");
+  assert.match(problems, /outreach\.spec\.ts is supplied by the hour-tracking plugin's core-tests\/, so it exists only when composed and belongs in the plugin group, not integration/);
+  assert.match(problems, /other\.spec\.ts has overlay "Hour Tracking"/);
+});
+
 test("the browser runner selects a group and refuses a group in the wrong composition mode", () => {
   const runner = readFileSync("scripts/run-browser-tests.mjs", "utf8");
   assert.match(runner, /takeOption\(composeOption\.args, "--group"\)/);
   assert.match(runner, /browserGroups\[group\]\.composed && !selection/);
   assert.match(runner, /!browserGroups\[group\]\.composed && selection/);
-  assert.match(runner, /specsForGroup\(group, workspace\)/);
+  assert.match(runner, /specsForGroup\(group, workspace, options\)/);
+  assert.match(runner, /composedModules: composedModules\(\)/);
 });
 
 test("parts split a group by whole files, cover it exactly once and balance measured seconds", (t) => {

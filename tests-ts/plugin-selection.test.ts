@@ -9,9 +9,9 @@ import worker, { type Env } from "../apps/api/src/index.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
 import { legacyPassword, reauthenticate, storedPassword } from "./fixtures/passwords.ts";
 import { latestUpdate, prepareWebUpdate, recordUpdateBackup, startWebUpdate } from "../apps/api/src/web-updates.ts";
-import { clearPluginReleaseCache, followAvailability, releasePinLookupBudget, resolveReleasePins, commitPluginChange as commitReviewedChange, freshUntil, pluginReviewToken, reviewValidityMs, lookupPluginRelease, newestStableRelease, parseAllowlist, pendingChanges, pluginManagementState, pluginVersionAt, pluginVersionInfo, readPluginMetadata, releaseIndexTtlMs, reauthenticationWindowMs, reviewPluginChange, selectionCredentialState, sourceAllowed, type InstalledPlugins } from "../apps/api/src/plugin-selection.ts";
+import { clearPluginReleaseCache, followAvailability, releasePinLookupBudget, resolveReleasePins, commitPluginChange as commitReviewedChange, freshUntil, pluginReviewToken, reviewValidityMs, lookupPluginRelease, newestStableRelease, parseAllowlist, pendingChanges, pluginLookupsPerRequest, pluginManagementState, pluginVersionAt, pluginVersionInfo, readPluginMetadata, releaseIndexTtlMs, reauthenticationWindowMs, reviewPluginChange, selectionCredentialState, sourceAllowed, type InstalledPlugins } from "../apps/api/src/plugin-selection.ts";
 import { credentialStatus, resetCredentialObservations } from "../apps/api/src/github-credential.ts";
-import { parseSelectionFile, serializeSelection } from "../packages/shared/src/module-selection.ts";
+import { parseSelectionFile, sameRepository, serializeSelection } from "../packages/shared/src/module-selection.ts";
 import { applyCoreMigrations } from "./fixtures/d1-database.ts";
 
 class D1 {
@@ -22,7 +22,7 @@ class D1 {
   }
   prepare(sql: string) {
     let params: unknown[] = []; const database = this;
-    return { bind(...values: unknown[]) { params = values; return this; },
+    return { sql, bind(...values: unknown[]) { params = values; return this; },
       async first<T>() { database.count(); return (database.sqlite.prepare(sql).get(...params as []) ?? null) as T | null; },
       async all<T>() { database.count(); return { results: database.sqlite.prepare(sql).all(...params as []) as T[] }; },
       async run() {
@@ -35,9 +35,10 @@ class D1 {
   /** D1 subrequests: each statement run on its own, and each batch, counts once. */
   subrequests = 0; private batching = false;
   count() { if (!this.batching) this.subrequests++; }
-  async batch(statements: Array<{ run(): Promise<unknown> }>) {
+  async batch(statements: Array<{ sql: string; all(): Promise<unknown>; run(): Promise<unknown> }>) {
     this.subrequests++; this.batching = true;
-    try { const results = []; for (const statement of statements) results.push(await statement.run()); return results; } finally { this.batching = false; }
+    // As D1 does, a statement with RETURNING gives its rows.
+    try { const results = []; for (const statement of statements) results.push(await (/\bRETURNING\b/i.test(statement.sql) ? statement.all() : statement.run())); return results; } finally { this.batching = false; }
   }
 }
 
@@ -432,6 +433,13 @@ test("plugin metadata for review is read from api.github.com with the stored cre
   }
 });
 
+/** The status once the dashboard's follow-up loads have looked up every plugin (see pluginLookupsPerRequest). */
+async function settledState(...[env, options]: Parameters<typeof pluginManagementState>) {
+  let state = await pluginManagementState(env, options);
+  for (let loads = 1; state.releasesPending; loads++) { assert.ok(loads < 10, "the follow-up loads finish"); state = await pluginManagementState(env, options); }
+  return state;
+}
+
 test("the plugin status carries versions per installed plugin, LancerLogin's pinned version and versioned pending changes", async () => {
   clearPluginReleaseCache();
   const env = environment();
@@ -442,7 +450,7 @@ test("the plugin status carries versions per installed plugin, LancerLogin's pin
   const plugins: InstalledPlugins = { "hour-tracking": { source: outreachSource, commit: pin.commit, official: true }, carpool: { source: carpoolSource, commit: "1".repeat(40), official: false, selected: true } };
   try {
     await withGitHub(async () => {
-      const state = await pluginManagementState(env, { installed: plugins });
+      const state = await settledState(env, { installed: plugins });
       const outreach = state.installed.find((item) => item.id === "hour-tracking")!; const carpool = state.installed.find((item) => item.id === "carpool")!;
       assert.deepEqual({ version: outreach.version, latest: outreach.latest?.tag, updateAvailable: outreach.updateAvailable, releasePinVersion: outreach.releasePinVersion }, { version: "v0.2.0", latest: "v0.2.1", updateAvailable: true, releasePinVersion: "v0.2.0" });
       assert.equal("track" in outreach, false, "the release track is always Stable, so it is not reported");
@@ -451,12 +459,100 @@ test("the plugin status carries versions per installed plugin, LancerLogin's pin
       assert.deepEqual(state.pending, [{ kind: "upgrade", id: "carpool", source: carpoolSource, commit: "3".repeat(40), installedCommit: "1".repeat(40), version: "v1.0.1", installedVersion: "v1.0.0" }]);
       // GitHub failures leave the status intact and mark the latest version unavailable.
       clearPluginReleaseCache(); github.releases = 503; github.outreach = 503;
-      const degraded = await pluginManagementState(env, { installed: plugins });
+      const degraded = await settledState(env, { installed: plugins });
       assert.equal(degraded.error, null);
       for (const item of degraded.installed) { assert.equal(item.latestUnavailable, true); assert.equal(item.latest, null); assert.equal(item.version, null); }
       assert.deepEqual(degraded.pending.map((change) => [change.version, change.installedVersion]), [[null, null]]);
     }, github);
   } finally { clearPluginReleaseCache(); }
+});
+
+/** Five plugins in their own repositories, each installed at v1.0.0 with v1.0.1 newer, for N54's per-request lookup limit. */
+const lookupIds = ["alpha", "bravo", "charlie", "delta", "echo"];
+const lookupSource = (id: string) => `https://github.com/example/lancerlogin-${id}.git`;
+const lookupPlugins: InstalledPlugins = Object.fromEntries(lookupIds.map((id) => [id, { source: lookupSource(id), commit: "1".repeat(40), selected: true }]));
+function lookupAnswer(path: string): Response {
+  const match = /^\/repos\/example\/lancerlogin-([a-z]+)\/(releases|tags|contents\/package\.json)$/.exec(path);
+  if (!match || !lookupIds.includes(match[1]!)) return new Response(null, { status: 404 });
+  if (match[2] === "releases") return Response.json([published("v1.0.1"), published("v1.0.0")]);
+  if (match[2] === "tags") return Response.json([{ name: "v1.0.1", commit: { sha: "3".repeat(40) } }, { name: "v1.0.0", commit: { sha: "1".repeat(40) } }]);
+  return Response.json({ name: match[1], version: "1.0.1", type: "module", lancerlogin: { moduleId: match[1], contract: 1, core: ">=2.0.0-beta.11 <3.0.0", tablePrefix: `${match[1]}_`, entries: { manifest: "./src/manifest.ts", api: "./src/api.ts" }, migrations: "./migrations" } });
+}
+/** Settings > Modules with no stored selection credential, so only the public release reads reach GitHub. */
+const lookupEnvironment = () => ({ ...environment(), MODULE_SELECTION_TOKEN: undefined, MODULE_SELECTION_TOKEN_EXPIRES_AT: undefined }) as unknown as ReturnType<typeof environment>;
+const repositoriesRead = (calls: LookupCall[]) => new Set(calls.map((call) => /lancerlogin-([a-z]+)/.exec(call.url)?.[1]));
+
+test("one Settings > Modules request looks up at most pluginLookupsPerRequest plugins, and follow-up requests complete the page (N54)", async () => {
+  clearPluginReleaseCache();
+  const env = lookupEnvironment();
+  try {
+    await withReleaseStub(lookupAnswer, async (calls) => {
+      // The complete page, as one request with no limit would build it.
+      const complete = await pluginManagementState(env, { installed: lookupPlugins, lookups: Infinity });
+      assert.equal(complete.releasesPending, false);
+      for (const row of complete.installed) assert.deepEqual([row.version, row.latest?.tag, row.latestUnavailable, row.updateAvailable, "latestPending" in row], ["v1.0.0", "v1.0.1", false, true, false], row.id);
+      clearPluginReleaseCache(); calls.length = 0;
+      let requests = 0; let state: Awaited<ReturnType<typeof pluginManagementState>>;
+      do {
+        state = await pluginManagementState(env, { installed: lookupPlugins }); requests++;
+        // Each request reads at most pluginLookupsPerRequest repositories: their releases, tags and the newer release's package.json.
+        const read = repositoriesRead(calls);
+        assert.ok(read.size <= pluginLookupsPerRequest, `request ${requests} read ${[...read].join(", ")}`);
+        assert.ok(calls.length <= pluginLookupsPerRequest * 3, `request ${requests} sent ${calls.length} GitHub requests`);
+        const waiting = state.installed.filter((row) => row.latestPending);
+        // A plugin still being looked up is never offered as an update; the page asks to be loaded again.
+        for (const row of waiting) assert.deepEqual([row.latest, row.latestUnavailable, row.updateAvailable], [null, true, false], row.id);
+        assert.equal(state.releasesPending, waiting.length > 0);
+        if (requests === 1) assert.deepEqual(waiting.map((row) => row.id), lookupIds.slice(pluginLookupsPerRequest));
+        calls.length = 0;
+      } while (state.releasesPending && requests < 10);
+      assert.equal(requests, Math.ceil(lookupIds.length / pluginLookupsPerRequest));
+      assert.deepEqual(state.installed, complete.installed, "after the follow-ups the page holds what one unlimited request returns");
+      // Everything is cached now: another load sends nothing.
+      assert.equal((await pluginManagementState(env, { installed: lookupPlugins })).releasesPending, false);
+      assert.equal(calls.length, 0);
+    });
+  } finally { clearPluginReleaseCache(); resetCredentialObservations(); }
+});
+
+test("an isolate's first Settings > Modules request looks up no plugin; its follow-ups do, one slot each (N54)", async () => {
+  clearPluginReleaseCache({ newIsolate: true });
+  const env = lookupEnvironment();
+  try {
+    await withReleaseStub(lookupAnswer, async (calls) => {
+      const first = await pluginManagementState(env, { installed: lookupPlugins });
+      assert.equal(calls.length, 0, "the first request sends nothing to GitHub");
+      assert.equal(first.releasesPending, true);
+      assert.deepEqual(first.installed.map((row) => row.latestPending), lookupIds.map(() => true));
+      let state = first; let requests = 1;
+      while (state.releasesPending && requests < 10) { calls.length = 0; state = await pluginManagementState(env, { installed: lookupPlugins }); requests++; assert.ok(repositoriesRead(calls).size <= pluginLookupsPerRequest); }
+      assert.equal(requests, 1 + Math.ceil(lookupIds.length / pluginLookupsPerRequest));
+      for (const row of state.installed) assert.deepEqual([row.latest?.tag, row.updateAvailable, row.latestPending], ["v1.0.1", true, undefined], row.id);
+    });
+  } finally { clearPluginReleaseCache(); resetCredentialObservations(); }
+});
+
+test("a plugin whose releases are cached but whose newer release's compatibility is not still takes a lookup slot (N54)", async () => {
+  clearPluginReleaseCache();
+  const env = lookupEnvironment();
+  try {
+    await withReleaseStub(lookupAnswer, async (calls) => {
+      // The release indexes are cached (pluginVersionAt reads no package.json).
+      for (const id of lookupIds) assert.equal(await pluginVersionAt(lookupSource(id), "1".repeat(40), env), "v1.0.0");
+      calls.length = 0;
+      const first = await pluginManagementState(env, { installed: lookupPlugins });
+      assert.equal(calls.length, pluginLookupsPerRequest, "one package.json for each admitted plugin, nothing else");
+      assert.ok(calls.every((call) => call.url.endsWith("/contents/package.json?ref=" + "3".repeat(40))));
+      const waiting = first.installed.filter((row) => row.latestPending);
+      assert.deepEqual(waiting.map((row) => row.id), lookupIds.slice(pluginLookupsPerRequest));
+      // The installed version is known from the cached index; only the latest waits.
+      for (const row of waiting) assert.deepEqual([row.version, row.latest, row.updateAvailable], ["v1.0.0", null, false]);
+      let state = first; let requests = 1;
+      while (state.releasesPending && requests < 10) { calls.length = 0; state = await pluginManagementState(env, { installed: lookupPlugins }); requests++; assert.ok(calls.length <= pluginLookupsPerRequest); }
+      assert.equal(requests, Math.ceil(lookupIds.length / pluginLookupsPerRequest));
+      for (const row of state.installed) assert.deepEqual([row.latest?.tag, row.updateAvailable, row.latestPending], ["v1.0.1", true, undefined], row.id);
+    });
+  } finally { clearPluginReleaseCache(); resetCredentialObservations(); }
 });
 
 test("a plugin a selection still records on the retired Nightly track is managed as Stable, and Nightly cannot be chosen", async () => {
@@ -797,7 +893,9 @@ test("routes require an active Admin and the exact dashboard Origin, need no re-
     // The session signed in twenty minutes ago commits a reviewed change: no password prompt. An Operator, or the same
     // Admin's reviewed request from another Origin, is still refused, and nothing is written.
     const reviewed = await (await call("/admin/plugins/review", admin, add)).json();
-    assert.equal(typeof reviewed.reviewToken, "string"); assert.equal(reviewed.trustRequired, true); assert.equal(reviewed.label, "Carpool");
+    assert.equal(typeof reviewed.reviewToken, "string"); assert.equal(reviewed.trustRequired, true);
+    // The fixture repository declares carpool but is not Carpool's: the route's review says so and names it by its ID.
+    assert.equal(reviewed.label, "carpool"); assert.equal(reviewed.knownSource.matches, false);
     const reviewedRequest = { ...add, selectionSha: reviewed.selectionSha, reviewToken: reviewed.reviewToken, trustConfirmed: true };
     assert.equal((await call("/admin/plugins/change", operator, reviewedRequest)).status, 403);
     assert.equal((await call("/admin/plugins/change", admin, reviewedRequest, "https://evil.example")).status, 403);
@@ -859,6 +957,29 @@ test("the apply-plugin-changes mode prepares the installed release, pins the sel
     assert.deepEqual(JSON.parse(dispatches[0]!.body!), { ref: "main", inputs: { request_id: again.request.requestId, release_tag: "v2.0.0-beta.11", release_sha: releaseSha } });
     // While that update runs, the selection cannot change.
     await assert.rejects(commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: pluginCommit, selectionSha: blob(github.files.get("lancerlogin.modules.json")!), trustConfirmed: true }, installed), { code: "update_active" });
+  });
+});
+
+test("Apply changes, Cancel at the backup step, then another module change: the next preparation is not held", async () => {
+  const env = environment();
+  const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+  const post = (path: string, body: unknown) => worker.fetch(new Request(`https://api.example.test${path}`, { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify(body) }), env);
+  await withGitHub(async (github) => {
+    github.files.set("lancerlogin.modules.json", serializeSelection({ modules: [{ id: "carpool", source: carpoolSource, commit: pluginCommit }] }));
+    const first = await (await post("/admin/web-updates/prepare", { mode: "modules" })).json();
+    const cancelled = await (await post("/admin/web-updates/cancel", { requestId: first.request.requestId })).json();
+    assert.equal(cancelled.cancelled, true);
+    // Preparing the same thing again within two minutes is held, and asks GitHub nothing.
+    const calls = github.calls.length;
+    const held = await post("/admin/web-updates/prepare", { mode: "modules" });
+    assert.equal(held.status, 429); assert.equal((await held.json()).code, "cooldown"); assert.equal(github.calls.length, calls);
+    // Another module change commits a new selection: the card's automatic preparation goes through, as it does without Cancel.
+    await commitPluginChange(env, fresh, { action: "upgrade", id: "carpool", source: carpoolSource, commit: nextCommit, selectionSha: blob(github.files.get("lancerlogin.modules.json")!), trustConfirmed: true }, installed);
+    const second = await post("/admin/web-updates/prepare", { mode: "modules" });
+    assert.equal(second.status, 200);
+    const view = await second.json();
+    assert.equal(view.activeRequest.state, "prepared"); assert.notEqual(view.activeRequest.requestId, first.request.requestId);
+    assert.equal((await latestUpdate(env))!.module_selection_sha, blob(github.files.get("lancerlogin.modules.json")!));
   });
 });
 
@@ -1064,12 +1185,44 @@ test("a same-source update commits without the trust acknowledgement or a recent
   });
 });
 
+test("repositories compare ignoring case, the protocol and a trailing .git or slash", () => {
+  const carpool = "https://github.com/isriah/lancerlogin-carpool.git";
+  for (const same of ["https://github.com/isriah/lancerlogin-carpool.git", "https://GitHub.com/Isriah/LancerLogin-Carpool.git", "https://github.com/isriah/lancerlogin-carpool", "http://github.com/isriah/lancerlogin-carpool/", "git://github.com/isriah/lancerlogin-carpool.git", "github.com/isriah/lancerlogin-carpool"]) assert.equal(sameRepository(same, carpool), true, same);
+  for (const other of ["https://github.com/example/lancerlogin-carpool.git", "https://github.com/isriah/lancerlogin-carpool-fork.git", "https://gitlab.com/isriah/lancerlogin-carpool.git", "https://github.com/isriah/lancerlogin-carpool.git.git", "https://github.com/isriah/lancerlogin-carpool/extra.git", ""]) assert.equal(sameRepository(other, carpool), false, other);
+});
+
+test("a repository that declares a known module's ID but is not that module's repository is flagged by the review, and not named as it", async () => {
+  const env = environment();
+  const carpoolHome = "https://github.com/isriah/lancerlogin-carpool.git";
+  await withGitHub(async () => {
+    // Another owner's repository that declares carpool: the Worker says the source is not Carpool's, with Carpool's own.
+    const imposter = await reviewPluginChange(env, { action: "add", source: carpoolSource, commit: pluginCommit }, installed, fresh);
+    assert.equal(imposter.id, "carpool"); assert.equal(imposter.label, "carpool");
+    assert.deepEqual(imposter.knownSource, { label: "Carpool", source: carpoolHome, matches: false });
+    assert.equal(imposter.trustRequired, true);
+    // Carpool's own repository, however its URL is cased, is Carpool.
+    for (const source of [carpoolHome, "https://github.com/Isriah/LancerLogin-Carpool.git"]) {
+      const own = await reviewPluginChange(env, { action: "add", id: "carpool", source, commit: pluginCommit }, installed, fresh);
+      assert.equal(own.label, "Carpool", source); assert.deepEqual(own.knownSource, { label: "Carpool", source: carpoolHome, matches: true }, source);
+    }
+    // An official module updated from another source is flagged too; from its own source it is not.
+    const outreachFork = await reviewPluginChange(env, { action: "upgrade", id: "hour-tracking", source: "https://github.com/example/lancerlogin-outreach.git", commit: pluginCommit }, installed, fresh);
+    assert.equal(outreachFork.label, "hour-tracking");
+    assert.deepEqual(outreachFork.knownSource, { label: "Outreach Participation", source: outreachSource, matches: false });
+    assert.equal((await reviewPluginChange(env, { action: "upgrade", id: "hour-tracking", source: outreachSource, commit: pluginCommit }, installed, fresh)).knownSource?.matches, true);
+    // A module ID LancerLogin does not know has nothing to compare with.
+    const unknown = await reviewPluginChange(env, { action: "add", id: "rideshare", source: "https://github.com/example/rideshare.git", commit: pluginCommit }, installed, fresh);
+    assert.equal(unknown.label, "rideshare"); assert.equal(unknown.knownSource, undefined);
+  });
+});
+
 test("Add reads the module ID from the repository and refuses a repository whose module ID is missing or invalid", async () => {
   const env = environment();
   await withGitHub(async (github) => {
     const byUrl = { action: "add", source: carpoolSource, commit: pluginCommit, track: "stable" };
     const review = await reviewPluginChange(env, byUrl, installed, fresh);
-    assert.equal(review.id, "carpool"); assert.equal(review.label, "Carpool"); assert.equal(review.trustRequired, true);
+    // The fixture's repository is not Carpool's own, so the review names the module by its ID and says so (see below).
+    assert.equal(review.id, "carpool"); assert.equal(review.label, "carpool"); assert.equal(review.trustRequired, true);
     assert.equal(review.metadata?.state, "compatible"); assert.deepEqual(review.metadata?.migrations, ["0001_carpool.sql"]);
     assert.equal(github.calls.filter((call) => call.url.includes("/contents/package.json")).length, 1, "package.json is read once");
     const pkg = github.pluginPackage as { lancerlogin: Record<string, unknown> };
@@ -1283,8 +1436,9 @@ test("before an expired earlier module token fails a module request, the pasted 
     const resolved = await withGitHubCredentials(env, { fresh: true });
     assert.equal(resolved.MODULE_SELECTION_TOKEN, selectionToken);
     assert.deepEqual(resolved.githubCredential && [resolved.githubCredential.selection, resolved.githubCredential.savedWithoutContents], ["stored", false]);
-    // Nothing was pasted again and no save was audited.
-    assert.equal(env.DB.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE target_type = 'github_credential'").get()?.n, 1);
+    // Nothing was pasted again and no save was audited; the re-seal is recorded once, for the Admin whose request asked.
+    assert.equal(env.DB.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE target_type = 'github_credential' AND action != 'web_update.credential_contents_recorded'").get()?.n, 1);
+    assert.deepEqual(env.DB.sqlite.prepare("SELECT actor_user_id AS actor FROM audit_log WHERE action = 'web_update.credential_contents_recorded'").all().map((row) => ({ ...row })), [{ actor: "admin" }]);
   });
   resetCredentialObservations(); resetContentsProbe();
 });
@@ -1664,15 +1818,44 @@ test("a lookup that breaks part-way for one plugin keeps that plugin where it is
   });
 });
 
-test("/health reports each composed plugin's commit beside the module IDs it already lists, and nothing else about it", async () => {
+test("/health reports each official plugin's commit beside the module IDs it already lists, and nothing else about it", async () => {
   const { externalModuleSources } = await import("../apps/api/src/generated/external-module-data.ts");
+  const { healthPluginCommits } = await import("../apps/api/src/plugin-commits.ts");
   const response = await worker.fetch(new Request("https://api.example.test/health"), environment());
-  const text = await response.text(); const health = JSON.parse(text) as { modules: string[]; pluginCommits: Record<string, { commit: string; sourceHash: string; floor?: string }> };
-  // The commit, the SHA-256 of the source it was composed from (so a change of source can be told without publishing a
-  // third-party repository), and the floor it was composed above when it follows its releases.
-  assert.deepEqual(health.pluginCommits, Object.fromEntries(Object.entries(externalModuleSources as InstalledPlugins).map(([id, plugin]) => [id, { commit: plugin.commit, sourceHash: createHash("sha256").update(plugin.source).digest("hex"), ...(plugin.floor ? { floor: plugin.floor } : {}) }])));
+  const text = await response.text(); const health = JSON.parse(text) as { modules: string[]; pluginCommits: Record<string, { commit: string; sourceHash: string; floor?: string }>; pluginCommitsRecorded: boolean };
+  // The commit, the SHA-256 of the source it was composed from (so a change of source can be told), and the floor it
+  // was composed above when it follows its releases.
+  assert.deepEqual({ pluginCommits: health.pluginCommits, pluginCommitsRecorded: health.pluginCommitsRecorded }, await healthPluginCommits(externalModuleSources as InstalledPlugins, environment() as unknown as Record<string, unknown>));
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const official = "https://github.com/isriah/lancerlogin-outreach.git"; const fork = "https://github.com/example/outreach-fork.git"; const third = "https://github.com/example/private-plugin.git";
+  const sources = {
+    "hour-tracking": { source: official, commit: "a".repeat(40), official: true, floor: "b".repeat(40) },
+    carpool: { source: fork, commit: "c".repeat(40), official: true, selected: true },
+    "private-plugin": { source: third, commit: "d".repeat(40), selected: true, floor: "e".repeat(40) },
+    "old-build-plugin": { source: third, commit: "f".repeat(40) },
+  };
+  const all = { "hour-tracking": { commit: "a".repeat(40), sourceHash: hash(official), floor: "b".repeat(40) }, carpool: { commit: "c".repeat(40), sourceHash: hash(fork) }, "private-plugin": { commit: "d".repeat(40), sourceHash: hash(third), floor: "e".repeat(40) }, "old-build-plugin": { commit: "f".repeat(40), sourceHash: hash(third) } };
+  // N53 (f): when the Worker's PLUGIN_COMMITS_* variables record exactly this build, the update reads every plugin from
+  // them, and /health lists only the official plugin: a third-party or followed plugin, or an official module taken
+  // from a fork, is never listed, so an unsalted hash of a guessed private repository address cannot confirm it.
+  const recordedVars = { PLUGIN_COMMITS_1: JSON.stringify(Object.fromEntries(Object.entries(all).slice(0, 2).map(([id, plugin]) => [id, { ...plugin, verified: true }]))), PLUGIN_COMMITS_2: JSON.stringify(Object.fromEntries(Object.entries(all).slice(2))), PLUGIN_COMMITS_3: "{}" };
+  assert.deepEqual(await healthPluginCommits(sources, recordedVars), { pluginCommits: { "hour-tracking": all["hour-tracking"] }, pluginCommitsRecorded: true });
+  // N53 review 1 and 4: a Worker of this release deployed without the variables (provision-template.yml), or whose
+  // variables disagree with what it was built with (left from another build, a plugin missing or extra, another
+  // commit, source or floor, or unreadable): /health lists every plugin, as before, so no reader loses one.
+  const disagreeing: Record<string, unknown>[] = [
+    {},
+    { PLUGIN_COMMITS_2: recordedVars.PLUGIN_COMMITS_2 },
+    { ...recordedVars, PLUGIN_COMMITS_2: JSON.stringify({ "private-plugin": all["private-plugin"] }) },
+    { ...recordedVars, PLUGIN_COMMITS_3: JSON.stringify({ stale: all.carpool }) },
+    { ...recordedVars, PLUGIN_COMMITS_2: JSON.stringify({ ...JSON.parse(recordedVars.PLUGIN_COMMITS_2), "private-plugin": { ...all["private-plugin"], commit: "9".repeat(40) } }) },
+    { ...recordedVars, PLUGIN_COMMITS_2: JSON.stringify({ ...JSON.parse(recordedVars.PLUGIN_COMMITS_2), "private-plugin": { ...all["private-plugin"], floor: "9".repeat(40) } }) },
+    { ...recordedVars, PLUGIN_COMMITS_2: JSON.stringify({ ...JSON.parse(recordedVars.PLUGIN_COMMITS_2), "private-plugin": { ...all["private-plugin"], sourceHash: hash(fork) } }) },
+    { ...recordedVars, PLUGIN_COMMITS_2: "{" },
+  ];
+  for (const env of disagreeing) assert.deepEqual(await healthPluginCommits(sources, env), { pluginCommits: all, pluginCommitsRecorded: false }, JSON.stringify(env));
   for (const [id, plugin] of Object.entries(health.pluginCommits)) { assert.ok(health.modules.includes(id)); assert.match(plugin.commit, /^[0-9a-f]{40}$/); assert.match(plugin.sourceHash, /^[0-9a-f]{64}$/); assert.deepEqual(Object.keys(plugin).filter((key) => !["commit", "sourceHash", "floor"].includes(key)), []); }
   // No source, floor or credential: only what an update needs to keep a plugin from going backwards.
-  assert.deepEqual(Object.keys(health).sort(), ["deployment", "mode", "modules", "ok", "pluginCommits", "releaseVersion", "service"]);
+  assert.deepEqual(Object.keys(health).sort(), ["deployment", "mode", "modules", "ok", "pluginCommits", "pluginCommitsRecorded", "releaseVersion", "service"]);
   assert.doesNotMatch(text, /https?:\/\/|\.git\b|token/i);
 });

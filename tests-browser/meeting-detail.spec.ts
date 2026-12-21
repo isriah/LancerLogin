@@ -58,7 +58,8 @@ test("meeting detail presents lifecycle and operational context", async ({ page 
     await expect(page.locator(".meeting-lifecycle")).toHaveText(label);
     await page.locator(".meeting-more-actions > summary").click();
     await expect(page.getByRole("button", { name: "Sync configured calendars" })).toBeEnabled();
-    await expect(page.getByRole("button", { name: "Send Discord absence notice" })).toBeEnabled({ enabled: id !== "upcoming" });
+    // Until attendance closes the Discord action is a check-in reminder; afterwards it is the absence notice (N35).
+    await expect(page.getByRole("button", { name: id === "past" ? "Send Discord absence notice" : "Send Discord check-in reminder" })).toBeEnabled({ enabled: id !== "upcoming" });
   }
   await page.goto("/meetings/progress");
   const summary = page.locator('[aria-label="Meeting summary"]');
@@ -148,7 +149,7 @@ test("meeting-local calendar and Discord actions retain their scoped outcomes", 
   const resolutionBodies: unknown[] = [];
   let contestLoads = 0;
   await page.route("**/calendars/sync", async (route) => { calendarBodies.push(route.request().postDataJSON()); await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ providers: [{ provider: "google_calendar", synced: 1, queued: 0, failed: 0 }, { provider: "discord", synced: 0, queued: 1, skipped: 0, failed: 0 }] }) }); });
-  await page.route("**/discord/missing", async (route) => { absenceBodies.push(route.request().postDataJSON()); await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ posted: true, linkedMissingCount: 1, messageId: "message-1" }) }); });
+  await page.route("**/discord/missing", async (route) => { absenceBodies.push(route.request().postDataJSON()); await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({ posted: true, reminder: true, linkedMissingCount: 1, messageId: "message-1" }) }); });
   await page.route("**/discord/contests/resolve", async (route) => { resolutionBodies.push(route.request().postDataJSON()); await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ resolved: true, attendanceChanged: true }) }); });
   await page.route(/\/discord\/contests(?:\?.*)?$/, async (route) => { contestLoads += 1; await route.continue(); });
 
@@ -161,8 +162,8 @@ test("meeting-local calendar and Discord actions retain their scoped outcomes", 
   await expect(page.getByRole("group", { name: "Meeting actions" })).toBeVisible();
   await page.getByRole("button", { name: "Sync configured calendars" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Google Calendar: 1 updated · Discord: 1 queued. Queued changes are sent in the background, soonest meetings first." })).toBeVisible();
-  await page.getByRole("button", { name: "Send Discord absence notice" }).click();
-  await expect(page.getByRole("status").filter({ hasText: "Discord absence notice sent to 1 linked member." })).toBeVisible();
+  await page.getByRole("button", { name: "Send Discord check-in reminder" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Reminder sent to 1 linked member who hasn't checked in. The absence notice still posts when attendance closes." })).toBeVisible();
   expect(calendarBodies).toEqual([{ meetingId: "active-meeting" }]);
   expect(absenceBodies).toEqual([{ meetingId: "active-meeting" }]);
 
@@ -267,18 +268,29 @@ test("meeting attendance preserves member-local corrections and Admin-only clear
   await page.goto("/meetings/active-meeting");
   const avery = page.locator(".attendance-row").filter({ hasText: "Avery Stone" });
   await avery.getByRole("button", { name: "Adjust attendance for Avery Stone" }).click();
-  page.once("dialog", (dialog) => dialog.accept(""));
+  // One click saves with no prompt (N47); the optional note is added from the row afterwards.
+  const prompts: string[] = []; const noPrompt = (dialog: { message(): string; dismiss(): Promise<void> }) => { prompts.push(dialog.message()); void dialog.dismiss(); };
+  page.on("dialog", noPrompt);
   await avery.getByRole("button", { name: "Present" }).click();
-  await expect(avery.getByRole("status")).toHaveText("Marked present.");
-  page.once("dialog", (dialog) => dialog.accept("Medical appointment"));
+  await expect(avery.getByRole("status")).toHaveText("Marked present. Add a note");
   await avery.getByRole("button", { name: "Excuse" }).click();
-  await expect(avery.getByRole("status")).toHaveText("Marked excused.");
-  // The note is optional: accepting an empty prompt still marks the member absent.
-  page.once("dialog", (dialog) => dialog.accept(""));
+  await expect(avery.getByRole("status")).toHaveText("Marked excused. Add a note");
+  await avery.getByRole("button", { name: "Add a note" }).click();
+  const note = avery.getByRole("textbox", { name: "Note for marking Avery Stone excused" });
+  await expect(note).toBeFocused();
+  await note.press("Escape");
+  await expect(note).toHaveCount(0);
+  await avery.getByRole("button", { name: "Add a note" }).click();
+  await note.fill("Medical appointment"); await note.press("Enter");
+  await expect(avery.getByRole("status")).toHaveText("Marked excused. Edit note");
+  await expect(avery).toContainText("Note: Medical appointment");
   await avery.getByRole("button", { name: "Absent" }).click();
-  await expect(avery.getByRole("status")).toHaveText("Marked absent.");
+  await expect(avery.getByRole("status")).toHaveText("Marked absent. Add a note");
+  expect(prompts).toEqual([]);
+  page.off("dialog", noPrompt);
   expect(corrections).toEqual([
     { memberId: "member-1", meetingId: "active-meeting", disposition: "present", reason: "" },
+    { memberId: "member-1", meetingId: "active-meeting", disposition: "excused", reason: "" },
     { memberId: "member-1", meetingId: "active-meeting", disposition: "excused", reason: "Medical appointment" },
     { memberId: "member-1", meetingId: "active-meeting", disposition: "absent", reason: "" },
   ]);

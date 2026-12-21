@@ -47,13 +47,24 @@ export function DashboardUpdatesNotSetUp({ repository, workflows }: { repository
 
 /** recheck: the row offers Check again, which rereads it from GitHub instead of the API cache. */
 type Row = { id: string; label: string; badge: string; tone: Tone; detail: string; links: FixLink[]; steps?: SetupStep[]; content?: ReactNode; recheck?: boolean };
-/** The token row on the Setup card. inUse: a token is saved or the earlier secrets still work, so Remove is offered. */
-type TokenRow = Row & { kind: string; inUse: boolean; steps?: SetupStep[]; note?: string };
+/**
+ * The token row on the Setup card. inUse: a token is saved or the earlier secrets still work, so Remove is offered.
+ * ignored: why earlier Worker secrets still set in Cloudflare are not used.
+ */
+type TokenRow = Row & { kind: string; inUse: boolean; steps?: SetupStep[]; note?: string; ignored?: string };
+/** Earlier Worker secrets set again in Cloudflare (by a workflow, or by hand) after they were marked removed. */
+function ignoredSecretsText(names?: string[], after?: "removal" | "deletion"): string | undefined {
+  if (!names?.length) return undefined;
+  const one = names.length === 1;
+  const which = one ? `the earlier Worker secret ${names[0]}` : `the earlier Worker secrets ${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  const when = after === "deletion" ? "this installation's data was deleted" : `an Admin removed ${one ? "it" : "them"} here`;
+  return `Cloudflare has ${which} again, set after ${when}. LancerLogin does not use ${one ? "it" : "them"}; to set up updates, paste a token below. To remove the ${one ? "value" : "values"}, delete ${one ? "it" : "them"} from the API Worker in Cloudflare.`;
+}
 const earlier = (status: CredentialStatus) => status.state === "missing" ? "not set up" : status.state === "expired" ? "expired" : status.state === "rejected" ? "rejected by GitHub" : status.expiresAt ? `ready, expires ${formatDate(status.expiresAt)}` : "ready, no expiry";
 /** The one GitHub token: its state, what was checked, and what module changes need when GitHub refused them. */
 export function tokenRow(setup: UpdateSetup): TokenRow {
   const credential = setupCredential(setup); const repository = setup.repository ?? "the deployment repository";
-  const base = { id: "token", label: "GitHub token", kind: "Updates and module changes from the dashboard", links: [] as FixLink[], inUse: credential.source !== "none" };
+  const base = { id: "token", label: "GitHub token", kind: "Updates and module changes from the dashboard", links: [] as FixLink[], inUse: credential.source !== "none", ignored: ignoredSecretsText(credential.ignoredSecrets, credential.ignoredAfter) };
   const expiry = credential.expiresAt ? `Expires ${formatDate(credential.expiresAt)}.` : "No expiry.";
   const note = credential.moduleChanges === "contents_refused" ? "Module changes need Contents: Read and write on this token. Edit the token on GitHub to add it; its value does not change, so there is nothing to paste again. Then choose Check again." : undefined;
   // Saved without access to the repository's contents: Check again asks GitHub whether it has been given since.
@@ -111,12 +122,19 @@ function RepositoryFilesContent({ files, repository }: { files: RepositoryFiles;
     <details className="update-repository-files-list"><summary>{removed.size ? "Files to add and remove" : "Files to update"}</summary><ul>{files.outdated.map((path) => <li key={path}><code>{path}</code>{removed.has(path) ? " (removed)" : ""}</li>)}</ul></details>
     <div><button className="ui-button ui-button--primary" type="button" disabled={busy} onClick={() => void propose()}>{busy ? "Opening pull request…" : "Update repository files"}</button></div>
     {error && <p className="ui-status" data-tone="error" role="alert">{error.message}</p>}
+    {error?.code === "repository_files_launcher_disabled" && <FixLinks label="Enable the LancerLogin workflow" links={fixLinks(["launcher"], repository)} />}
     {permission && <SetupSteps label="Add the missing permission" steps={permissionSteps([permission])} />}
   </div>;
 }
 const checkable = (setup: UpdateSetup) => setup.dispatchCredential.state === "ready" || setup.dispatchCredential.state === "expiring";
+/**
+ * The refresh run, while it still means something. "Refresh web update credential" installs the token secrets stored
+ * earlier, so once a token is pasted in Settings it has nothing left to refresh, unless module changes still use the
+ * earlier module token beside a pasted token without Contents.
+ */
+const refreshRunOf = (setup: UpdateSetup) => setup.credential?.source === "stored" && setup.credential.selection !== "legacy" ? undefined : setup.refreshRun;
 /** States that change on GitHub without this page knowing, so returning to the tab checks them again. */
-const settling = (setup: UpdateSetup) => checkable(setup) && (["outdated", "unknown"].includes(setup.repositoryFiles?.state ?? "") || ["failed", "running", "unknown"].includes(setup.refreshRun?.state ?? ""));
+const settling = (setup: UpdateSetup) => checkable(setup) && (["outdated", "unknown"].includes(setup.repositoryFiles?.state ?? "") || ["failed", "running", "unknown"].includes(refreshRunOf(setup)?.state ?? ""));
 function repositoryFilesRow(files: RepositoryFiles, setup: UpdateSetup): Row {
   const base = { id: "repository-files", label: "Repository workflow files", links: [], recheck: checkable(setup) && Boolean(files.release) };
   switch (files.state) {
@@ -142,7 +160,7 @@ function refreshRunRow(run: RefreshRun, setup: UpdateSetup): Row {
 /**
  * The workflow checks under Diagnostics and manual recovery. On the launcher the repository files row is the whole check:
  * it says whether the LancerLogin workflow is there, current and enabled. An installation still on the earlier workflows
- * keeps its update controller row and, while the Worker reports one, the latest credential refresh.
+ * keeps its update controller row and, while the Worker reports one and no token is pasted, the latest credential refresh.
  */
 export function workflowRows(setup: UpdateSetup): Row[] {
   const repository = setup.repository;
@@ -158,9 +176,10 @@ export function workflowRows(setup: UpdateSetup): Row[] {
     : setup.controller === "upgrade_required" ? [{ id: "controller", label, badge: "Update needed", tone: "warning", detail: "Stable updates work. Beta updates need a newer update workflow: use Update repository files below, which replaces the earlier workflows with the LancerLogin workflow.", links: legacyLinks }]
     : workflows === "launcher" ? []
     : [{ id: "controller", label, badge: "Not checked", tone: "neutral", detail: "The update workflow is checked with the GitHub token once it is ready.", links: [] }];
+  const refreshRun = refreshRunOf(setup);
   return [
     ...controller,
-    ...(setup.refreshRun ? [refreshRunRow(setup.refreshRun, setup)] : []),
+    ...(refreshRun ? [refreshRunRow(refreshRun, setup)] : []),
     ...(setup.repositoryFiles ? [repositoryFilesRow(setup.repositoryFiles, setup)] : []),
   ];
 }
@@ -171,25 +190,38 @@ const recheckPath = "/admin/web-updates/setup/recheck";
 /** Check again: rereads setup from GitHub instead of the API cache. row names where a failure is shown; automatic checks stay quiet. */
 function useSetupRecheck(onSetup?: (setup: UpdateSetup) => void) {
   const [checking, setChecking] = useState(false); const [checkError, setCheckError] = useState<{ row: string; message: string }>();
+  // The Worker reads each part at most so often. retryAt: until when nothing can be read again, counted on this browser's
+  // own clock from when the answer arrived (the Worker sends a delay, not a time). throttled: the row whose click read nothing.
+  const [retryAt, setRetryAt] = useState<number>(); const [throttled, setThrottled] = useState<string>();
   const flight = useRef(false); const lastCheck = useRef(0);
   const report = useRef(onSetup); report.current = onSetup;
+  useEffect(() => { if (!retryAt) return; const timer = setTimeout(() => { setRetryAt(undefined); setThrottled(undefined); }, Math.max(0, retryAt - Date.now())); return () => clearTimeout(timer); }, [retryAt]);
   async function recheck(row?: string) {
     if (flight.current) return;
-    flight.current = true; lastCheck.current = Date.now(); setChecking(true); setCheckError(undefined);
+    flight.current = true; lastCheck.current = Date.now(); setChecking(true); setCheckError(undefined); setThrottled(undefined);
     try {
       const response = await fetch(`${apiBaseUrl}${recheckPath}`, { method: "POST", credentials: "include", cache: "no-store", headers: { "content-type": "application/json" }, body: "{}" });
-      const result = await response.json().catch(() => ({})) as { setup?: UpdateSetup; code?: string; error?: string };
+      const result = await response.json().catch(() => ({})) as { setup?: UpdateSetup; retryAfterMs?: unknown; throttled?: unknown; code?: string; error?: string };
       if (!response.ok || !result.setup) throw new Error(webUpdateError(result.code, result.error ?? "The setup checks could not run. Try again later."));
       report.current?.(result.setup);
+      // At most two minutes, whatever the answer says.
+      const wait = typeof result.retryAfterMs === "number" && Number.isFinite(result.retryAfterMs) ? Math.min(Math.max(result.retryAfterMs, 0), 120_000) : 0;
+      setRetryAt(wait > 0 ? Date.now() + wait : undefined);
+      if (row && result.throttled === true && wait > 0) setThrottled(row);
     } catch (cause) { if (row) setCheckError({ row, message: (cause as Error).message }); }
     finally { flight.current = false; setChecking(false); }
   }
-  return { checking, checkError, recheck, lastCheck };
+  const time = retryAt ? new Date(retryAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" }) : "";
+  /** The Check again button's text: while nothing can be read again, when something can. */
+  const label = checking ? "Checking…" : retryAt ? `Check again after ${time}` : "Check again";
+  /** Said in the clicked row when its click read nothing. */
+  const throttledText = (row: string) => throttled === row && retryAt ? `GitHub was checked moments ago, so these are the latest results. Check again after ${time}.` : undefined;
+  return { checking, checkError, recheck, lastCheck, waiting: Boolean(retryAt), label, throttledText };
 }
 
 /** Settings > Updates > Diagnostics: the workflow checks, each with its fix and, where GitHub can be asked again, Check again. */
 export function WorkflowChecks({ setup, onSetup }: { setup?: UpdateSetup; onSetup?: (setup: UpdateSetup) => void }) {
-  const { checking, checkError, recheck } = useSetupRecheck(onSetup);
+  const { checking, checkError, recheck, waiting, label, throttledText } = useSetupRecheck(onSetup);
   if (!setup) return null;
   return <section className="update-workflow-checks" aria-labelledby="update-workflow-checks-title">
     <h3 id="update-workflow-checks-title">Workflow checks</h3>
@@ -199,8 +231,9 @@ export function WorkflowChecks({ setup, onSetup }: { setup?: UpdateSetup; onSetu
       {row.steps && <SetupSteps label={`Steps for ${row.label.toLowerCase()}`} steps={row.steps} />}
       {row.content}
       <FixLinks label={`Fix ${row.label.toLowerCase()}`} links={row.links} />
-      {row.recheck && <div className="update-setup-recheck"><button className="ui-button" type="button" aria-describedby={`update-setup-${row.id}`} disabled={checking} onClick={() => void recheck(row.id)}>{checking ? "Checking…" : "Check again"}</button></div>}
+      {row.recheck && <div className="update-setup-recheck"><button className="ui-button" type="button" aria-describedby={`update-setup-${row.id}`} disabled={checking || waiting} onClick={() => void recheck(row.id)}>{label}</button></div>}
       {checkError?.row === row.id && <p className="ui-status" data-tone="error" role="alert">{checkError.message}</p>}
+      {throttledText(row.id) && <p className="ui-status" data-tone="neutral" role="status">{throttledText(row.id)}</p>}
     </li>)}</ul>
   </section>;
 }
@@ -212,7 +245,7 @@ const tokenFieldId = "update-token-field";
  * and stores it encrypted. The value is write-only: it is never sent back, so the field is always empty.
  */
 export function UpdateSetupPanel({ setup, onSetup }: { setup?: UpdateSetup; onSetup?: (setup: UpdateSetup) => void }) {
-  const { checking, checkError, recheck, lastCheck } = useSetupRecheck(onSetup);
+  const { checking, checkError, recheck, lastCheck, waiting, label, throttledText } = useSetupRecheck(onSetup);
   const latest = useRef(setup); latest.current = setup;
   const [token, setToken] = useState(""); const [busy, setBusy] = useState<"save" | "remove">(); const [confirming, setConfirming] = useState(false);
   const [message, setMessage] = useState<{ tone: Tone; text: string }>();
@@ -251,9 +284,10 @@ export function UpdateSetupPanel({ setup, onSetup }: { setup?: UpdateSetup; onSe
         <div className="update-token-actions"><span className="ui-status update-setup-badge" data-tone={row.tone}>{row.badge}</span></div>
       </div>
       <p className="field-help">{row.detail}</p>
+      {row.ignored && <p className="ui-status settings-notice update-token-ignored" data-tone="neutral" role="status">{row.ignored}</p>}
       {row.note && <p className="ui-status settings-notice update-token-note" data-tone="warning">{row.note}</p>}
       <FixLinks label="Fix the GitHub token" links={row.links} />
-      {row.recheck && <div className="update-setup-recheck"><button className="ui-button" type="button" aria-describedby={`update-setup-${row.id}`} disabled={checking || Boolean(busy)} onClick={() => void recheck("token")}>{checking ? "Checking…" : "Check again"}</button></div>}
+      {row.recheck && <div className="update-setup-recheck"><button className="ui-button" type="button" aria-describedby={`update-setup-${row.id}`} disabled={checking || waiting || Boolean(busy)} onClick={() => void recheck("token")}>{label}</button></div>}
       {row.steps && <SetupSteps label="Steps to create the token" steps={row.steps} />}
       <form className="update-token-paste" onSubmit={(event) => { event.preventDefault(); if (token.trim() && !busy) void change("PUT"); }}>
         <label htmlFor={tokenFieldId}>{row.inUse ? "Replace token" : "GitHub token"}</label>
@@ -270,6 +304,7 @@ export function UpdateSetupPanel({ setup, onSetup }: { setup?: UpdateSetup; onSe
       </div>}
       {message && <p className="ui-status settings-notice" data-tone={message.tone} role={message.tone === "error" ? "alert" : "status"}>{message.text}</p>}
       {checkError?.row === "token" && <p className="ui-status settings-notice" data-tone="error" role="alert">{checkError.message}</p>}
+      {throttledText("token") && <p className="ui-status settings-notice" data-tone="neutral" role="status">{throttledText("token")}</p>}
     </li></ul>
   </section>;
 }

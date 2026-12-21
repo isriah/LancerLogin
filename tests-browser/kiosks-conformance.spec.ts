@@ -596,6 +596,57 @@ test("unlinked reader fingerprints are shown and erased only after confirmation,
   await expect(page.getByRole("button", { name: "Erase unlinked fingerprints", exact: true })).toHaveCount(0);
 });
 
+// Fingerprint links held for review (N30): the Kiosks list pill and summary, and the Manage kiosk card's Remove link.
+const heldLinks = [
+  { slot: 14, memberId: "1042", rosterId: "test-a", reason: "id_reassigned", memberName: "Test Student A", ownerName: "Test Student B" },
+  { slot: 31, memberId: "1077", rosterId: "test-c", reason: "not_on_roster", memberName: "Test Student C" },
+];
+for (const role of ["admin", "operator"] as const) test(`held fingerprint links show on the Kiosks list and Manage kiosk, and only an Admin removes one (${role})`, async ({ page }) => {
+  await useKioskContext(page, { role });
+  const writes: unknown[] = [];
+  let links: Array<Record<string, unknown>> = heldLinks;
+  await page.route("**/admin/kiosks", route => route.fulfill({ json: { kiosks: kioskFor("healthy").map(kiosk => ({ ...kiosk, fingerprintLinkReview: links })), authenticationMethod: "fingerprint" } }));
+  await page.route("**/admin/kiosks/kiosk-1/pin-requests", route => route.fulfill({ json: { requests: [] } }));
+  await page.route("**/admin/kiosks/kiosk-1/commands", route => {
+    if (route.request().method() === "POST") { writes.push(route.request().postDataJSON()); links = [{ ...heldLinks[0], removal: { state: "pending" } }, heldLinks[1]!]; }
+    return route.fulfill({ status: 202, json: { command: { id: "synthetic-remove" } } });
+  });
+  await page.goto("/kiosks");
+  await expect(page.locator(".kiosk-diagnostic-warning")).toContainText("2 fingerprint links are held for review. Those members can't sign in with a fingerprint on this kiosk until the links are removed and they re-enroll.");
+  const pill = page.getByRole("link", { name: /2 fingerprint links to review/ });
+  await expect(pill).toHaveText("2 fingerprint links to review");
+  await expect(pill).toHaveAttribute("href", "/kiosks/kiosk-1/manage#kiosk-fingerprint-links");
+  await pill.click();
+  await expect(page).toHaveURL(/\/kiosks\/kiosk-1\/manage/);
+  const card = page.locator("#kiosk-fingerprint-links");
+  await expect(card.getByRole("heading", { name: "Fingerprint links to review" })).toBeVisible();
+  await expect(card.locator(".status-pill")).toHaveText("2 held");
+  await expect(card.locator("li").nth(0)).toContainText("Slot 14Test Student A (former ID 1042)");
+  await expect(card.locator("li").nth(0)).toContainText("Held because Test Student A is no longer on the roster under the same record. Remove the link, then re-enroll. ID 1042 is now Test Student B's.");
+  await expect(card.locator("li").nth(1)).toContainText("Test Student C (ID 1077)");
+  await expect(card.locator("li").nth(1)).toContainText("Held because Test Student C is no longer on the roster.");
+  await expect(card).toContainText("Removing a link erases that slot's fingerprint from the reader the next time the kiosk syncs.");
+  if (role === "operator") {
+    await expect(card.getByRole("button")).toHaveCount(0);
+    await expect(card).toContainText("Only Administrators can remove links.");
+    return;
+  }
+  const remove = card.getByRole("button", { name: "Remove link in slot 14", exact: true });
+  page.once("dialog", dialog => dialog.dismiss()); await remove.click();
+  expect(writes).toEqual([]);
+  page.once("dialog", dialog => { expect(dialog.message()).toContain("slot 14 (Test Student A (former ID 1042))"); expect(dialog.message()).toContain("cannot be recovered"); return dialog.accept(); });
+  await remove.click();
+  await expect.poll(() => writes).toEqual([{ command: "remove_fingerprint_link", link: { slot: 14, memberId: "1042", rosterId: "test-a" } }]);
+  await expect(card.getByRole("button", { name: "Removal of slot 14 is waiting for the kiosk" })).toBeDisabled();
+  await expect(card.locator("li").nth(0)).toContainText("Removal waiting for the kiosk.");
+  await expect(card.getByRole("button", { name: "Remove link in slot 31", exact: true })).toBeEnabled();
+  await expectResponsiveFit(page, responsiveFit);
+  links = [];
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Manage kiosk" })).toBeVisible();
+  await expect(page.locator("#kiosk-fingerprint-links")).toHaveCount(0);
+});
+
 test("development kiosk replacement requires confirmation and sends only consent", async ({ page }) => {
   await useKioskContext(page);
   const writes: unknown[] = [];

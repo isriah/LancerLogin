@@ -7,6 +7,8 @@ import { databaseIdentity, type D1Database } from "../d1-usage.ts";
 import { ReportDataCache } from "../report-data-cache.ts";
 import { HttpError } from "../http-error.ts";
 import { storageDiagnosticsColumn, storedStorageDiagnostics } from "../kiosk-storage-diagnostics.ts";
+import { scanRosterIdFeature } from "../kiosk-scan-reviews.ts";
+import { activeLegacyMemberIds, fingerprintLinkArguments, fingerprintLinkIdentity, fingerprintLinkReviewColumn, fingerprintLinkReviewFeature, heartbeatFingerprintLinkReview, listFingerprintLinkReviews, sameFingerprintLink, storedFingerprintLinkReview, type FingerprintLink, type FingerprintLinkIdentity } from "../kiosk-link-review.ts";
 import { fingerprintMinimumScore } from "../fingerprint-match.ts";
 import { recordFingerprintReenrolled, reenrollThreshold } from "../scan-integrity.ts";
 import { readKioskEnrollment, startKioskEnrollment, selectEnrollmentMember, cancelKioskEnrollment, progressKioskEnrollment } from "../kiosk-enrollment.ts";
@@ -75,8 +77,8 @@ export async function redeemPairingCode(request: Request, env: Env): Promise<Res
 function retireKioskStatements(db: D1Database, principal: Principal, kiosk: { id: string; name: string }, action: "kiosk.retired" | "kiosk.replaced", options: { silentBefore?: string; metadata?: Record<string, unknown> } = {}) {
   return [
     options.silentBefore
-      ? db.prepare("UPDATE kiosks SET active = 0 WHERE installation_id = 'primary' AND id = ? AND active = 1 AND (last_seen_at IS NULL OR last_seen_at < ?)").bind(kiosk.id, options.silentBefore)
-      : db.prepare("UPDATE kiosks SET active = 0 WHERE installation_id = 'primary' AND id = ?").bind(kiosk.id),
+      ? db.prepare("UPDATE kiosks SET active = 0, fingerprint_link_review = NULL WHERE installation_id = 'primary' AND id = ? AND active = 1 AND (last_seen_at IS NULL OR last_seen_at < ?)").bind(kiosk.id, options.silentBefore)
+      : db.prepare("UPDATE kiosks SET active = 0, fingerprint_link_review = NULL WHERE installation_id = 'primary' AND id = ?").bind(kiosk.id),
     db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', ?, ?, 'kiosk', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM kiosks WHERE installation_id = 'primary' AND id = ? AND active = 1)").bind(crypto.randomUUID(), principal.userId, action, kiosk.id, JSON.stringify({ name: kiosk.name, ...options.metadata }), new Date().toISOString(), kiosk.id),
   ];
 }
@@ -93,18 +95,21 @@ export async function kioskFor(request: Request, env: Env, includeRosterRevision
   const memberIdMethod = kiosk.configuredAuthenticationMethod === "member_id";
   return { ...kiosk, pairingBound: Boolean(kiosk.pairingBound), kioskKind: kiosk.kioskKind === "web" ? "web" : "pi", memberLookup: kiosk.memberLookup === "search" ? "search" : "entry", requirePin: Number(kiosk.requirePin) === 1 && memberIdMethod, discordCode: Number(kiosk.discordCode) === 1 && memberIdMethod, discordCodeBackup: normalizeDiscordCodeBackup(kiosk.discordCodeBackup), discordCodeFailures: Number(kiosk.discordCodeFailures ?? 0), discordCodeThrottleUntil: typeof kiosk.discordCodeThrottleUntil === "string" ? kiosk.discordCodeThrottleUntil : null };
 }
-type KioskAttention = { scansNeedReview: number; clockConfirmed: boolean; clockPendingScans: number; reviewSyncFailing: boolean; weakMatches?: number; readerTemplates?: number; linkedTemplates?: number };
+type KioskAttention = { scansNeedReview: number; clockConfirmed: boolean; clockPendingScans: number; reviewSyncFailing: boolean; weakMatches?: number; readerTemplates?: number; linkedTemplates?: number; fingerprintLinkReview?: FingerprintLink[] };
 // The causes behind a kiosk's error category, plus fingerprint matches below the minimum score that it asked to
-// rescan since it started. Optional: kiosks before 2.0.0-beta.14 do not send it.
+// rescan since it started. Optional: kiosks before 2.0.0-beta.14 do not send it. fingerprintLinkReview (kiosk-link-review.ts)
+// comes only from a kiosk that saw `features` name it in an earlier heartbeat reply, so an older Worker never receives it.
 function kioskAttention(value: unknown): KioskAttention | undefined {
   if (value === undefined || value === null) return undefined;
   const input = value as Record<string, unknown>; const count = (item: unknown) => Number.isInteger(item) && Number(item) >= 0 && Number(item) <= 100_000;
-  if (typeof value !== "object" || Array.isArray(value) || Object.keys(input).some(key => !["scansNeedReview", "clockConfirmed", "clockPendingScans", "reviewSyncFailing", "weakMatches", "readerTemplates", "linkedTemplates"].includes(key))
+  if (typeof value !== "object" || Array.isArray(value) || Object.keys(input).some(key => !["scansNeedReview", "clockConfirmed", "clockPendingScans", "reviewSyncFailing", "weakMatches", "readerTemplates", "linkedTemplates", "fingerprintLinkReview"].includes(key))
     || !count(input.scansNeedReview) || typeof input.clockConfirmed !== "boolean" || !count(input.clockPendingScans) || typeof input.reviewSyncFailing !== "boolean"
     || input.weakMatches !== undefined && !count(input.weakMatches)
     || (input.readerTemplates === undefined) !== (input.linkedTemplates === undefined) || input.readerTemplates !== undefined && (!count(input.readerTemplates) || Number(input.readerTemplates) > 1024 || !count(input.linkedTemplates) || Number(input.linkedTemplates) > 1024)) throw new HttpError(400, "Invalid kiosk attention details");
+  const fingerprintLinkReview = heartbeatFingerprintLinkReview(input.fingerprintLinkReview);
   return { scansNeedReview: Number(input.scansNeedReview), clockConfirmed: input.clockConfirmed, clockPendingScans: Number(input.clockPendingScans), reviewSyncFailing: input.reviewSyncFailing,
     ...(input.weakMatches === undefined ? {} : { weakMatches: Number(input.weakMatches) }),
+    ...(fingerprintLinkReview === undefined ? {} : { fingerprintLinkReview }),
     ...(input.readerTemplates === undefined ? {} : { readerTemplates: Number(input.readerTemplates), linkedTemplates: Number(input.linkedTemplates) }) };
 }
 // Rejected scans never make a kiosk degraded: they upload and are reviewed in the background from Debug tools. Kiosks
@@ -124,8 +129,10 @@ export async function kioskHeartbeat(request: Request, env: Env, context?: Worke
   const now = new Date().toISOString();
   const db = requireDatabase(env); const reportedRelease = input.releaseVersion.trim();
   const errorCategory = kioskErrorCategory(input.errorCategory, attention, pendingEvents);
+  // Held fingerprint links: a list replaces the stored one; no list keeps it (the first heartbeat after a kiosk restarts),
+  // unless the kiosk now reports another release, which may not know the field or Remove link.
   await db.prepare("UPDATE kiosks SET update_policy_version = ? WHERE installation_id = 'primary' AND id = ?").bind(input.updatePolicyVersion ?? 1, kiosk.id).run();
-  await db.prepare("UPDATE kiosks SET last_seen_at = ?, reader_online = ?, authentication_method = COALESCE(?, authentication_method), release_version = ?, uptime_seconds = ?, network_type = ?, network_signal = ?, last_wifi_scan_at = COALESCE(?, last_wifi_scan_at), pending_events = ?, last_sync_at = ?, error_category = ?, scans_need_review = ?, clock_confirmed = ?, clock_pending_scans = ?, review_sync_failing = ?, weak_matches = ?, reader_templates = ?, linked_templates = ?, storage_diagnostics = ? WHERE installation_id = 'primary' AND id = ?").bind(now, input.readerOnline ? 1 : 0, input.authenticationMethod ?? null, reportedRelease, input.uptimeSeconds ?? null, input.networkType ?? null, input.networkSignal ?? null, input.lastWifiScanAt || null, pendingEvents, input.lastSyncAt || null, errorCategory, attention?.scansNeedReview ?? null, attention ? Number(attention.clockConfirmed) : null, attention?.clockPendingScans ?? null, attention ? Number(attention.reviewSyncFailing) : null, attention?.weakMatches ?? null, attention?.readerTemplates ?? null, attention?.linkedTemplates ?? null, storageDiagnosticsColumn(input.storage), kiosk.id).run();
+  await db.prepare("UPDATE kiosks SET last_seen_at = ?, reader_online = ?, authentication_method = COALESCE(?, authentication_method), release_version = ?, uptime_seconds = ?, network_type = ?, network_signal = ?, last_wifi_scan_at = COALESCE(?, last_wifi_scan_at), pending_events = ?, last_sync_at = ?, error_category = ?, scans_need_review = ?, clock_confirmed = ?, clock_pending_scans = ?, review_sync_failing = ?, weak_matches = ?, reader_templates = ?, linked_templates = ?, storage_diagnostics = ?, fingerprint_link_review = CASE WHEN ? THEN ? WHEN release_version IS NOT ? THEN NULL ELSE fingerprint_link_review END WHERE installation_id = 'primary' AND id = ?").bind(now, input.readerOnline ? 1 : 0, input.authenticationMethod ?? null, reportedRelease, input.uptimeSeconds ?? null, input.networkType ?? null, input.networkSignal ?? null, input.lastWifiScanAt || null, pendingEvents, input.lastSyncAt || null, errorCategory, attention?.scansNeedReview ?? null, attention ? Number(attention.clockConfirmed) : null, attention?.clockPendingScans ?? null, attention ? Number(attention.reviewSyncFailing) : null, attention?.weakMatches ?? null, attention?.readerTemplates ?? null, attention?.linkedTemplates ?? null, storageDiagnosticsColumn(input.storage), attention?.fingerprintLinkReview ? 1 : 0, attention?.fingerprintLinkReview ? fingerprintLinkReviewColumn(attention.fingerprintLinkReview) : null, reportedRelease, kiosk.id).run();
   // A kiosk holding unreviewed rejected scans learns how many are still open in the cloud, so a dashboard review
   // reaches it on its next heartbeat instead of its hourly refresh. Kiosks with nothing to review cost no read.
   const openScanReviews = attention?.scansNeedReview ? (await db.prepare("SELECT COUNT(*) AS count FROM kiosk_scan_reviews WHERE installation_id = 'primary' AND review_status = 'open' AND kiosk_id = ?").bind(kiosk.id).first<{ count: number }>())?.count ?? 0 : undefined;
@@ -143,13 +150,16 @@ export async function kioskHeartbeat(request: Request, env: Env, context?: Worke
   // release changed), the job is poked so the message follows within seconds; otherwise the job's own five-minute run
   // keeps it current, which is also what notices a kiosk going silent.
   if (kioskStatusLineChanged(kiosk, { readerOnline: input.readerOnline, releaseVersion: reportedRelease }, Date.parse(now))) pokeScheduler(env, context, schedulerJobsFor.channel);
-  return response({ ok: true, kioskId: kiosk.id, receivedAt: now, ...(openScanReviews === undefined ? {} : { openScanReviews }) });
+  // `features` names the optional heartbeat details this Worker accepts, so a kiosk sends them only to a Worker that does.
+  return response({ ok: true, kioskId: kiosk.id, receivedAt: now, features: [fingerprintLinkReviewFeature, scanRosterIdFeature], ...(openScanReviews === undefined ? {} : { openScanReviews }) });
 }
 export async function kioskStatus(request: Request, env: Env): Promise<Response> {
   await requireRole(request, env, ["admin", "operator"]);
   const db = requireDatabase(env);
-  const result = await db.prepare("SELECT id, name, active, last_seen_at AS lastSeenAt, reader_online AS readerOnline, authentication_method AS authenticationMethod, configured_authentication_method AS configuredAuthenticationMethod, release_version AS releaseVersion, update_policy_version AS updatePolicyVersion, uptime_seconds AS uptimeSeconds, network_type AS networkType, network_signal AS networkSignal, last_wifi_scan_at AS lastWifiScanAt, pending_events AS pendingEvents, last_sync_at AS lastSyncAt, error_category AS errorCategory, scans_need_review AS scansNeedReview, clock_confirmed AS clockConfirmed, clock_pending_scans AS clockPendingScans, review_sync_failing AS reviewSyncFailing, weak_matches AS weakMatches, reader_templates AS readerTemplates, linked_templates AS linkedTemplates, storage_diagnostics AS storageDiagnostics, kind, member_lookup AS memberLookup, require_pin AS requirePin, discord_code AS discordCode, discord_code_backup AS discordCodeBackup, created_at AS pairedAt FROM kiosks WHERE installation_id = 'primary' ORDER BY created_at DESC").all<Record<string, unknown>>();
-  return response({ kiosks: (result.results ?? []).map((kiosk) => ({ ...kiosk, storageDiagnostics: storedStorageDiagnostics(kiosk.storageDiagnostics), requirePin: Number(kiosk.requirePin) === 1, discordCode: Number(kiosk.discordCode) === 1 && kiosk.configuredAuthenticationMethod === "member_id", discordCodeBackup: normalizeDiscordCodeBackup(kiosk.discordCodeBackup) })) });
+  const result = await db.prepare("SELECT id, name, active, last_seen_at AS lastSeenAt, reader_online AS readerOnline, authentication_method AS authenticationMethod, configured_authentication_method AS configuredAuthenticationMethod, release_version AS releaseVersion, update_policy_version AS updatePolicyVersion, uptime_seconds AS uptimeSeconds, network_type AS networkType, network_signal AS networkSignal, last_wifi_scan_at AS lastWifiScanAt, pending_events AS pendingEvents, last_sync_at AS lastSyncAt, error_category AS errorCategory, scans_need_review AS scansNeedReview, clock_confirmed AS clockConfirmed, clock_pending_scans AS clockPendingScans, review_sync_failing AS reviewSyncFailing, weak_matches AS weakMatches, reader_templates AS readerTemplates, linked_templates AS linkedTemplates, storage_diagnostics AS storageDiagnostics, fingerprint_link_review AS fingerprintLinkReview, kind, member_lookup AS memberLookup, require_pin AS requirePin, discord_code AS discordCode, discord_code_backup AS discordCodeBackup, created_at AS pairedAt FROM kiosks WHERE installation_id = 'primary' ORDER BY created_at DESC").all<Record<string, unknown>>();
+  const rows = result.results ?? [];
+  const linkReviews = await listFingerprintLinkReviews(db, rows as Array<{ id: string; lastSeenAt?: unknown; fingerprintLinkReview?: unknown }>);
+  return response({ kiosks: rows.map((kiosk) => ({ ...kiosk, storageDiagnostics: storedStorageDiagnostics(kiosk.storageDiagnostics), fingerprintLinkReview: linkReviews.get(String(kiosk.id)) ?? null, requirePin: Number(kiosk.requirePin) === 1, discordCode: Number(kiosk.discordCode) === 1 && kiosk.configuredAuthenticationMethod === "member_id", discordCodeBackup: normalizeDiscordCodeBackup(kiosk.discordCodeBackup) })) });
 }
 export async function kioskConfiguration(request: Request, env: Env): Promise<Response> {
   const kiosk = await kioskFor(request, env); const db = requireDatabase(env); const [settings, pinLockout] = await Promise.all([db.prepare("SELECT organization_name AS organizationName, subtitle, logo_data AS logoData, primary_color AS primaryColor, secondary_color AS secondaryColor, logo_backdrop AS logoBackdrop FROM organization_settings WHERE installation_id = 'primary'").first(), readPinLockout(db)]);
@@ -273,14 +283,21 @@ export async function kioskEnrollmentProgress(request: Request, env: Env, sessio
 }
 export async function queueKioskCommand(request: Request, env: Env, kioskId: string): Promise<Response> {
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Kiosk commands require the dashboard origin");
-  const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const input = await parseJson<{ command?: KioskCommandType; replaceDevelopmentBuild?: boolean }>(request);
-  const supported: KioskCommandType[] = ["reload_display", "restart_service", "reboot", "reset_network_pin", "install_latest", "erase_unlinked_fingerprints"];
-  if (!isObject(input) || Object.keys(input).some((key) => key !== "command" && key !== "replaceDevelopmentBuild") || input.replaceDevelopmentBuild !== undefined && (input.command !== "install_latest" || input.replaceDevelopmentBuild !== true) || !input.command || !supported.includes(input.command)) throw new HttpError(400, "Choose a supported kiosk command without additional arguments");
-  const kiosk = await db.prepare("SELECT id, name, kind, release_version AS releaseVersion, update_policy_version AS updatePolicyVersion, reader_templates AS readerTemplates FROM kiosks WHERE installation_id = 'primary' AND id = ? AND active = 1").bind(kioskId).first<{ id: string; name: string; kind?: KioskKind; releaseVersion?: string; updatePolicyVersion?: number; readerTemplates?: number | null }>();
+  const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env); const input = await parseJson<{ command?: KioskCommandType; replaceDevelopmentBuild?: boolean; link?: unknown }>(request);
+  const supported: KioskCommandType[] = ["reload_display", "restart_service", "reboot", "reset_network_pin", "install_latest", "erase_unlinked_fingerprints", "remove_fingerprint_link"];
+  if (!isObject(input) || Object.keys(input).some((key) => key !== "command" && key !== "replaceDevelopmentBuild" && key !== "link") || input.replaceDevelopmentBuild !== undefined && (input.command !== "install_latest" || input.replaceDevelopmentBuild !== true) || input.link !== undefined && input.command !== "remove_fingerprint_link" || !input.command || !supported.includes(input.command)) throw new HttpError(400, "Choose a supported kiosk command without additional arguments");
+  // Remove link names one held link exactly: its slot and the member it is linked to. The kiosk erases nothing else.
+  let link: FingerprintLinkIdentity | undefined;
+  if (input.command === "remove_fingerprint_link" && !(link = fingerprintLinkIdentity(input.link))) throw new HttpError(400, "Choose one fingerprint link to remove");
+  const kiosk = await db.prepare("SELECT id, name, kind, release_version AS releaseVersion, update_policy_version AS updatePolicyVersion, reader_templates AS readerTemplates, fingerprint_link_review AS fingerprintLinkReview FROM kiosks WHERE installation_id = 'primary' AND id = ? AND active = 1").bind(kioskId).first<{ id: string; name: string; kind?: KioskKind; releaseVersion?: string; updatePolicyVersion?: number; readerTemplates?: number | null; fingerprintLinkReview?: string | null }>();
   if (!kiosk) throw new HttpError(404, "Active kiosk not found");
   if (kiosk.kind === "web" && input.command !== "reload_display" && input.command !== "reset_network_pin") throw new HttpError(409, "Web kiosks can only reload their display or reset their settings PIN.");
   // Kiosks before 2.0.0-beta.14 reject unknown command types; only kiosks reporting reader counts understand this one.
   if (input.command === "erase_unlinked_fingerprints" && typeof kiosk.readerTemplates !== "number") throw new HttpError(409, "Update this kiosk to 2.0.0-beta.14 or later, and connect its fingerprint reader, before erasing unlinked fingerprints.");
+  // Only a link the kiosk reported as held can be removed, which also keeps the command from kiosks that would not know it:
+  // a heartbeat from another release without the list clears it (kioskHeartbeat), so a kiosk moved to a release before
+  // 2.1.0 is never sent a command its poll would refuse.
+  if (link && (!storedFingerprintLinkReview(kiosk.fingerprintLinkReview)?.some(item => sameFingerprintLink(item, link!)) || link.rosterId === null && (await activeLegacyMemberIds(db, [link.memberId])).has(link.memberId))) throw new HttpError(409, "The kiosk no longer reports this fingerprint link as held. Refresh the page.", undefined, "fingerprint_link_not_held");
   let requestedReleaseVersion: string | null = null;
   const setting = await readUpdateChannel(env);
   const target = input.command === "install_latest" ? await latestCompatibleKioskRelease(env, setting.channel) : undefined;
@@ -292,12 +309,16 @@ export async function queueKioskCommand(request: Request, env: Env, kioskId: str
     requestedReleaseVersion = target.tag;
   }
   const id = crypto.randomUUID(); const now = new Date().toISOString();
+  const commandArguments = link ? fingerprintLinkArguments(link) : null, recent = new Date(Date.now() - 15 * 60_000).toISOString();
   await db.batch([
-    db.prepare("INSERT INTO kiosk_commands (id, installation_id, kiosk_id, command_type, created_by, created_at, requested_release_version, release_version_before, update_channel, requested_release_sha) SELECT ?, 'primary', ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM installation_update_settings WHERE installation_id = 'primary' AND update_channel_revision = ?) AND (? <> 'install_latest' OR NOT EXISTS (SELECT 1 FROM kiosk_commands WHERE installation_id = 'primary' AND kiosk_id = ? AND command_type = 'install_latest' AND (completed_at IS NULL OR success = 1 AND resolution_status IS NULL) AND created_at >= ?))").bind(id, kioskId, input.command, principal.userId, now, requestedReleaseVersion, input.command === "install_latest" ? kiosk.releaseVersion ?? null : null, setting.channel, target?.sha ?? null, setting.revision, input.command, kioskId, new Date(Date.now() - 15 * 60_000).toISOString()),
-    db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', ?, 'kiosk.command_queued', 'kiosk', ?, ?, ? WHERE EXISTS (SELECT 1 FROM kiosk_commands WHERE installation_id = 'primary' AND id = ?)").bind(crypto.randomUUID(), principal.userId, kioskId, JSON.stringify({ commandId: id, command: input.command, requestedReleaseVersion, channel: setting.channel, targetCommit: target?.sha }), now, id),
+    // At most one waiting update per kiosk, and one waiting removal per link.
+    db.prepare("INSERT INTO kiosk_commands (id, installation_id, kiosk_id, command_type, created_by, created_at, requested_release_version, release_version_before, update_channel, requested_release_sha, command_arguments) SELECT ?, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM installation_update_settings WHERE installation_id = 'primary' AND update_channel_revision = ?) AND (? <> 'install_latest' OR NOT EXISTS (SELECT 1 FROM kiosk_commands WHERE installation_id = 'primary' AND kiosk_id = ? AND command_type = 'install_latest' AND (completed_at IS NULL OR success = 1 AND resolution_status IS NULL) AND created_at >= ?)) AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM kiosk_commands WHERE installation_id = 'primary' AND kiosk_id = ? AND command_type = 'remove_fingerprint_link' AND command_arguments = ? AND completed_at IS NULL AND created_at >= ?))").bind(id, kioskId, input.command, principal.userId, now, requestedReleaseVersion, input.command === "install_latest" ? kiosk.releaseVersion ?? null : null, setting.channel, target?.sha ?? null, commandArguments, setting.revision, input.command, kioskId, recent, commandArguments, kioskId, commandArguments, recent),
+    db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', ?, 'kiosk.command_queued', 'kiosk', ?, ?, ? WHERE EXISTS (SELECT 1 FROM kiosk_commands WHERE installation_id = 'primary' AND id = ?)").bind(crypto.randomUUID(), principal.userId, kioskId, JSON.stringify({ commandId: id, command: input.command, requestedReleaseVersion, channel: setting.channel, targetCommit: target?.sha, ...(link ? { link } : {}) }), now, id),
   ]);
-  if (!await db.prepare("SELECT id FROM kiosk_commands WHERE installation_id = 'primary' AND id = ?").bind(id).first()) throw new HttpError(409, "The update track changed or a kiosk update is already pending. Refresh its status before trying again.");
-  return response({ command: { id, type: input.command, kioskId, queuedAt: now, ...(requestedReleaseVersion ? { requestedReleaseVersion } : {}) } }, 202);
+  if (!await db.prepare("SELECT id FROM kiosk_commands WHERE installation_id = 'primary' AND id = ?").bind(id).first()) throw link
+    ? new HttpError(409, "Removing this fingerprint link is already waiting for the kiosk.", undefined, "fingerprint_link_removal_pending")
+    : new HttpError(409, "The update track changed or a kiosk update is already pending. Refresh its status before trying again.");
+  return response({ command: { id, type: input.command, kioskId, queuedAt: now, ...(requestedReleaseVersion ? { requestedReleaseVersion } : {}), ...(link ? { link } : {}) } }, 202);
 }
 export async function kioskCommandStatus(request: Request, env: Env, kioskId: string): Promise<Response> {
   await requireRole(request, env, ["admin"]); const db = requireDatabase(env);
@@ -307,8 +328,10 @@ export async function kioskCommandStatus(request: Request, env: Env, kioskId: st
   return response({ commands: commands.results ?? [] });
 }
 export async function pendingKioskCommand(request: Request, env: Env): Promise<Response> {
-  const kiosk = await kioskFor(request, env); const notBefore = new Date(Date.now() - 15 * 60_000).toISOString(); const command = await requireDatabase(env).prepare("SELECT id, command_type AS type, created_at AS createdAt, requested_release_version AS targetTag, requested_release_sha AS targetCommit, update_channel AS channel FROM kiosk_commands WHERE installation_id = 'primary' AND kiosk_id = ? AND completed_at IS NULL AND created_at >= ? ORDER BY created_at LIMIT 1").bind(kiosk.id, notBefore).first();
-  return response({ command: command ?? null });
+  const kiosk = await kioskFor(request, env); const notBefore = new Date(Date.now() - 15 * 60_000).toISOString(); const command = await requireDatabase(env).prepare("SELECT id, command_type AS type, created_at AS createdAt, requested_release_version AS targetTag, requested_release_sha AS targetCommit, update_channel AS channel, command_arguments AS arguments FROM kiosk_commands WHERE installation_id = 'primary' AND kiosk_id = ? AND completed_at IS NULL AND created_at >= ? ORDER BY created_at LIMIT 1").bind(kiosk.id, notBefore).first<Record<string, unknown> & { arguments?: string | null }>();
+  // Only a command that has arguments carries the field, as in the combined poll (kiosk-poll.ts).
+  const { arguments: commandArguments, ...rest } = command ?? {};
+  return response({ command: command ? { ...rest, ...(typeof commandArguments === "string" ? { arguments: JSON.parse(commandArguments) } : {}) } : null });
 }
 export async function completeKioskCommand(request: Request, env: Env, commandId: string): Promise<Response> {
   const kiosk = await kioskFor(request, env); const input = await parseJson<{ success?: boolean; message?: string }>(request); if (typeof input.success !== "boolean" || (input.message?.length ?? 0) > 200) throw new HttpError(400, "Command result needs a success flag and optional short message");

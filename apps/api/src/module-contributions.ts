@@ -100,6 +100,12 @@ export type ModuleRouteContext<Environment> = {
   /** The bounded JSON body for mutating methods, or undefined for GET. */
   body<T = unknown>(maxBytes?: number): Promise<T | undefined>;
   respond(body: unknown, status?: number): Response;
+  /**
+   * As `respond`, for a request that changed nothing, such as a POST that only previews (SDK 1.18.0). After a successful
+   * POST, PUT, PATCH or DELETE on its routes Core wakes the module's scheduler jobs so queued work runs within seconds;
+   * a response made with `respondReadOnly` wakes none.
+   */
+  respondReadOnly(body: unknown, status?: number): Response;
   requireDashboardOrigin(message: string): void;
   /** The installation's dashboard origin, for example to check that a public form was submitted from the dashboard. */
   readonly dashboardOrigin: string | undefined;

@@ -616,7 +616,6 @@ export const attendanceModule = freeze<ModuleDefinition>({
       "label_weekly_targets", "label_attendance_rules", "meeting_weight_categories", "meetings", "meeting_audience_labels", "meeting_templates",
       "kiosk_scan_reviews", "kiosk_enrollment_sessions",
       "attendance_events", "attendance_corrections", "pairing_codes", "kiosks",
-      "kiosk_fingerprint_sync", "kiosk_fingerprint_keys", "kiosk_fingerprint_deliveries",
       "kiosk_fingerprint_vault_settings", "kiosk_fingerprint_vault_templates", "kiosk_fingerprint_vault_enrollments", "kiosk_fingerprint_vault_retirements",
       "kiosk_fingerprint_review_requests", "kiosk_fingerprint_review_manifests", "kiosk_fingerprint_review_slots", "kiosk_fingerprint_reset_batches", "kiosk_fingerprint_reset_commands",
       "kiosk_fingerprint_retired_review_grants",
@@ -630,9 +629,6 @@ export const attendanceModule = freeze<ModuleDefinition>({
     transientAuthority: [
       { table: "kiosk_enrollment_sessions", columns: ["state", "expires_at"] },
       { table: "pairing_codes", columns: ["code_hash", "expires_at", "redeemed_at"] },
-      { table: "kiosk_fingerprint_sync", columns: ["enabled", "sync_id"] },
-      { table: "kiosk_fingerprint_keys", columns: ["pairing_id", "key_id"] },
-      { table: "kiosk_fingerprint_deliveries", columns: ["status", "expires_at"] },
       { table: "kiosk_fingerprint_vault_settings", columns: ["enabled", "vault_id", "key_id"] },
       { table: "kiosk_fingerprint_review_slots", columns: ["status", "grant_id"] },
       { table: "kiosk_fingerprint_reset_commands", columns: ["acknowledged_at"] },
@@ -645,7 +641,7 @@ export const attendanceModule = freeze<ModuleDefinition>({
   },
   backup: {
     version: 2,
-    nonPortableTables: ["kiosk_scan_reviews", "kiosk_enrollment_sessions", "kiosk_fingerprint_sync", "kiosk_fingerprint_keys", "kiosk_fingerprint_deliveries", "kiosk_fingerprint_vault_settings", "kiosk_fingerprint_vault_templates", "kiosk_fingerprint_vault_enrollments", "kiosk_fingerprint_vault_retirements", "kiosk_fingerprint_review_requests", "kiosk_fingerprint_review_manifests", "kiosk_fingerprint_review_slots", "kiosk_fingerprint_reset_batches", "kiosk_fingerprint_reset_commands", "kiosk_fingerprint_retired_review_grants"],
+    nonPortableTables: ["kiosk_scan_reviews", "kiosk_enrollment_sessions", "kiosk_fingerprint_vault_settings", "kiosk_fingerprint_vault_templates", "kiosk_fingerprint_vault_enrollments", "kiosk_fingerprint_vault_retirements", "kiosk_fingerprint_review_requests", "kiosk_fingerprint_review_manifests", "kiosk_fingerprint_review_slots", "kiosk_fingerprint_reset_batches", "kiosk_fingerprint_reset_commands", "kiosk_fingerprint_retired_review_grants"],
     tables: [
       "label_weekly_targets", "label_attendance_rules", "meeting_weight_categories", "meetings", "meeting_audience_labels", "meeting_templates",
       "attendance_events", "attendance_corrections", "pairing_codes", "kiosks",
@@ -661,7 +657,6 @@ export const attendanceModule = freeze<ModuleDefinition>({
       "meetings", "meeting_templates", "label_attendance_rules", "meeting_weight_categories", "integration_deliveries:attendance",
       "platform_module_setup_progress:attendance", "setup_progress:attendance", "platform_module_assignments:attendance",
       "members.attendance_required_from", "organization_settings:attendance", "label_weekly_targets",
-      "kiosk_fingerprint_deliveries", "kiosk_fingerprint_keys", "kiosk_fingerprint_sync",
       "kiosk_fingerprint_vault_enrollments", "kiosk_fingerprint_vault_retirements", "kiosk_fingerprint_vault_templates", "kiosk_fingerprint_vault_settings",
       "kiosk_fingerprint_review_slots", "kiosk_fingerprint_review_manifests", "kiosk_fingerprint_review_requests", "kiosk_fingerprint_reset_commands", "kiosk_fingerprint_reset_batches",
       "kiosk_fingerprint_retired_review_grants",

@@ -385,8 +385,9 @@ test("attendance actions preserve their layout and mute unavailable choices", as
   assert.match(attendance, /lifecycle === "in_progress" \|\| lifecycle === "late_scan_window"/);
   assert.match(attendance, /visiblePoll\([\s\S]*30_000/);
   assert.match(attendance, /disabled=\{row\.disposition === "present"\}/);
-  // Every manual correction's note is optional, absent and excused included.
-  assert.match(attendance, /window\.prompt\(`Optional note for marking \$\{row\.firstName\} \$\{disposition\}:`\)/);
+  // A manual correction saves at once with no prompt; its optional note is added from the row afterwards (N47).
+  assert.doesNotMatch(attendance, /window\.prompt/);
+  assert.match(attendance, /<AttendanceNoteForm /);
   assert.doesNotMatch(attendance, /A reason is required for this change/);
   assert.match(attendance, /memberNotices\[row\.memberId\]/);
   assert.match(attendance, /window\.setTimeout/);
@@ -711,6 +712,7 @@ test("integration setup distinguishes saved credentials from verified connection
   assert.match(shell, /<AttendanceWorkspace [^>]*readIntegrations=\{readIntegrations\}/);
   assert.doesNotMatch(attendance, /\/integrations\/capabilities/);
   assert.match(attendance, /Send Discord absence notice/);
+  assert.match(attendance, /attendanceOpen \? "Send Discord check-in reminder" : "Send Discord absence notice"/);
   assert.match(attendance, /Sync configured calendars/);
   assert.doesNotMatch(source, /Previous credentials were replaced|\/test"/);
 });

@@ -10,6 +10,7 @@ import { RouteLink, usePath } from "./router";
 import { InfoHeading } from "./info-tip";
 import { AttendanceSourceTag, DiscordCheckInCode } from "./discord-check-in-code";
 import { ModuleSlot, ModuleSlotData } from "./module-slots";
+import { AttendanceMarkStatus, AttendanceNoteForm, useAttendanceMarks, type MarkDisposition } from "./attendance-mark-note";
 
 type Frequency = NonNullable<Meeting["recurrenceFrequency"]>;
 type AttendanceRow = {
@@ -62,10 +63,11 @@ export function AttendanceWorkspace({ meetingId, role, readIntegrations }: { mee
   const [discordBusy, setDiscordBusy] = useState<"calendar" | "absence">();
   const [notice, setNotice] = useState("Loading meeting…");
   const [memberNotices, setMemberNotices] = useState<Record<string, string>>({});
+  const attendanceMarks = useAttendanceMarks();
   const [managementAction, setManagementAction] = useState<"edit" | "duplicate" | "delete">();
   const [clock, setClock] = useState(() => Date.now());
   const loadSequence = useRef(0);
-  useEffect(() => setExpandedAttendance([]), [meetingId]);
+  useEffect(() => { setExpandedAttendance([]); attendanceMarks.reset(); }, [meetingId]);
   useDashboardLoadingOverlay(loading, "Loading meeting…");
 
   async function attendanceFor(id = meetingId) { return api<{ attendance: AttendanceRow[]; audience: string }>(`/attendance?meetingId=${encodeURIComponent(id)}`); }
@@ -141,19 +143,29 @@ export function AttendanceWorkspace({ meetingId, role, readIntegrations }: { mee
     setMemberNotices((current) => ({ ...current, [memberId]: message }));
     window.setTimeout(() => setMemberNotices((current) => { const next = { ...current }; delete next[memberId]; return next; }), 5000);
   }
-  async function correct(row: AttendanceRow, disposition: "present" | "absent" | "excused") {
-    const reason = window.prompt(`Optional note for marking ${row.firstName} ${disposition}:`);
-    if (reason === null) return;
+  // One click saves the mark with no note; the row then offers "Add a note" (attendance-mark-note.tsx).
+  async function correct(row: AttendanceRow, disposition: MarkDisposition) {
     try {
-      await api("/attendance/corrections", { method: "POST", body: JSON.stringify({ memberId: row.memberId, meetingId, disposition, reason }) });
+      await api("/attendance/corrections", { method: "POST", body: JSON.stringify({ memberId: row.memberId, meetingId, disposition, reason: "" }) });
+      attendanceMarks.marked(row.memberId, disposition);
       await refreshAttendance();
-      memberNotice(row.memberId, `Marked ${disposition}.`);
     } catch (error) { memberNotice(row.memberId, (error as Error).message); }
+  }
+  /** Saves the note as a correction with the same outcome, which is how a reason is recorded. */
+  async function saveNote(row: AttendanceRow, note: string) {
+    const mark = attendanceMarks.marks[row.memberId];
+    if (!mark) return;
+    if (note !== mark.note) {
+      await api("/attendance/corrections", { method: "POST", body: JSON.stringify({ memberId: row.memberId, meetingId, disposition: mark.disposition, reason: note }) });
+      await refreshAttendance().catch(() => undefined);
+    }
+    attendanceMarks.close(row.memberId, note);
   }
   async function clear(row: AttendanceRow) {
     if (!window.confirm(`Clear all recorded attendance for ${row.firstName} ${row.lastName} in this meeting?`)) return;
     try {
       const result = await api<{ cleared: number }>("/attendance/cleanup", { method: "POST", body: JSON.stringify({ memberId: row.memberId, meetingId, confirmation: "CLEAR ATTENDANCE" }) });
+      attendanceMarks.forget(row.memberId);
       await refreshAttendance();
       memberNotice(row.memberId, result.cleared ? "Attendance records cleared." : "No attendance records needed clearing.");
     } catch (error) { memberNotice(row.memberId, (error as Error).message); }
@@ -171,10 +183,14 @@ export function AttendanceWorkspace({ meetingId, role, readIntegrations }: { mee
   }
   async function notifyDiscordAbsences() {
     if (!meeting) return;
-    setDiscordBusy("absence"); setDiscordNotice("Sending the Discord absence notice…"); setDiscordNoticeTone("neutral");
+    setDiscordBusy("absence"); setDiscordNotice(attendanceOpen ? "Sending the Discord check-in reminder…" : "Sending the Discord absence notice…"); setDiscordNoticeTone("neutral");
     try {
-      const result = await api<{ posted: boolean; linkedMissingCount: number }>("/discord/missing", { method: "POST", body: JSON.stringify({ meetingId: meeting.id }) });
-      setDiscordNotice(result.posted ? `Discord absence notice sent to ${result.linkedMissingCount} linked member${result.linkedMissingCount === 1 ? "" : "s"}.` : "No linked absent members need a Discord notice."); setDiscordNoticeTone("success");
+      // The server decides which one it sends: a reminder while attendance is open, the absence notice once it has closed.
+      const result = await api<{ posted: boolean; linkedMissingCount: number; reminder?: boolean }>("/discord/missing", { method: "POST", body: JSON.stringify({ meetingId: meeting.id }) });
+      const members = `${result.linkedMissingCount} linked member${result.linkedMissingCount === 1 ? "" : "s"}`;
+      setDiscordNotice(result.reminder
+        ? result.posted ? `Reminder sent to ${members} who ${result.linkedMissingCount === 1 ? "hasn't" : "haven't"} checked in. The absence notice still posts when attendance closes.` : "Every linked member this meeting is required for has checked in."
+        : result.posted ? `Discord absence notice sent to ${members}.` : "No linked absent members need a Discord notice."); setDiscordNoticeTone("success");
     } catch (error) { setDiscordNotice((error as Error).message); setDiscordNoticeTone("error"); }
     finally { setDiscordBusy(undefined); }
   }
@@ -185,7 +201,9 @@ export function AttendanceWorkspace({ meetingId, role, readIntegrations }: { mee
     ? `${frequencyLabel(meeting.recurrenceFrequency)}${meeting.recurrenceSequence ? ` · Occurrence ${meeting.recurrenceSequence}` : ""}${meeting.recurrenceUntil ? ` · Through ${new Date(meeting.recurrenceUntil).toLocaleDateString()}` : ""}`
     : "One time";
   const absenceEligible = Boolean(meeting?.required && clock >= Date.parse(meeting.startsAt));
-  const integrationActions = (calendarProviders.length > 0 || discordConfigured) && <span className="meeting-actions-buttons" role="group" aria-label="Meeting actions" data-walkthrough="meeting-integrations">{calendarProviders.length > 0 && <button className="primary-button" type="button" disabled={calendarBusy} onClick={() => void syncCalendars()}>{calendarBusy ? "Syncing calendars…" : "Sync configured calendars"}</button>}{discordConfigured && <button className="ui-button" type="button" disabled={!absenceEligible || Boolean(discordBusy)} onClick={() => void notifyDiscordAbsences()}>{discordBusy === "absence" ? "Sending…" : "Send Discord absence notice"}</button>}</span>;
+  // Until attendance closes the Discord button sends a check-in reminder instead of the absence notice (N35).
+  const attendanceOpen = Boolean(meeting && clock < Date.parse(meeting.attendanceClosesAt));
+  const integrationActions = (calendarProviders.length > 0 || discordConfigured) && <span className="meeting-actions-buttons" role="group" aria-label="Meeting actions" data-walkthrough="meeting-integrations">{calendarProviders.length > 0 && <button className="primary-button" type="button" disabled={calendarBusy} onClick={() => void syncCalendars()}>{calendarBusy ? "Syncing calendars…" : "Sync configured calendars"}</button>}{discordConfigured && <button className="ui-button" type="button" disabled={!absenceEligible || Boolean(discordBusy)} onClick={() => void notifyDiscordAbsences()}>{discordBusy === "absence" ? "Sending…" : attendanceOpen ? "Send Discord check-in reminder" : "Send Discord absence notice"}</button>}</span>;
 
   return <ModuleSlotData id="attendance.meeting-workspace" props={{ meeting }}><section className="attendance-workspace meeting-detail-workspace" aria-labelledby="meeting-detail-title" data-walkthrough-page="meeting" data-walkthrough-ready={meeting ? "true" : undefined} tabIndex={-1}>
     <nav className="meeting-detail-navigation" aria-label="Meeting detail navigation" data-walkthrough="meeting-navigation">
@@ -207,7 +225,7 @@ export function AttendanceWorkspace({ meetingId, role, readIntegrations }: { mee
       {discordConfigured && contests.length > 0 && <section className="task-card meeting-contests ui-card" aria-labelledby="meeting-contests-title" data-walkthrough="meeting-contests"><div className="panel-heading"><InfoHeading id="meeting-contests-title" info="Review requests submitted for this meeting.">Attendance contests</InfoHeading><span className="progress-count">{contests.length} open</span></div><ContestReviewList contests={contests} admin={role === "admin"} onBulkResolved={(accepted, resolution) => { const keys = new Set(accepted.map(contest => JSON.stringify([contest.meetingId, contest.memberId]))); setContests(current => current.filter(contest => !keys.has(JSON.stringify([contest.meetingId, contest.memberId])))); setDiscordNotice(`${accepted.length} contests ${resolution}.`); setDiscordNoticeTone("success"); if (resolution === "approved") void refreshAttendance(meeting.id).catch((error: Error) => setNotice(error.message)); }} onResolved={(resolution, contest) => { setContests((current) => current.filter((item) => item.meetingId !== contest.meetingId || item.memberId !== contest.memberId)); setDiscordNotice(`Contest ${resolution}.`); setDiscordNoticeTone("success"); if (resolution === "approved") void refreshAttendance(meeting.id).catch((error: Error) => setNotice(error.message)); }} /></section>}
       <div className="attendance-utilities"><span role="status" aria-live="polite">{notice}</span></div>
       <DiscordCheckInCode meeting={meeting} clock={clock} />
-      <section className="attendance-card ui-card" aria-labelledby="meeting-attendance-title" data-walkthrough="meeting-attendance"><div className="panel-heading"><h2 id="meeting-attendance-title">Attendance</h2><span className="progress-count">{rows.filter((row) => row.disposition === "present").length} present</span></div>{rows.length ? <div className="attendance-table" role="table" aria-label="Meeting attendance"><div className="attendance-row header" role="row"><span role="columnheader">Member</span><span role="columnheader">Scan times</span><span role="columnheader">Status</span><span role="columnheader">Actions</span></div>{rows.map((row) => <div className={`attendance-row${expandedAttendance.includes(row.memberId) ? " corrections-expanded" : ""}`} role="row" key={row.memberId}><span role="cell"><RouteLink className="attendance-member-link" href={`/roster/${encodeURIComponent(row.externalId)}`} currentPath={path} navigate={navigate}><strong>{row.firstName} {row.lastName}</strong></RouteLink><small>{row.externalId} · {row.eligibility?.replace("_"," ")??"required"}{row.rateEligible?" · rate eligible":""}</small>{memberNotices[row.memberId] && <small className="member-action-notice" role="status">{memberNotices[row.memberId]}</small>}</span><div role="cell"><dl className="attendance-scan-times"><div><dt>Check-in</dt><dd>{row.checkedInAt ? <><time dateTime={row.checkedInAt}>{formatScanTime(row.checkedInAt)}</time> <AttendanceSourceTag via={row.checkedInVia} /></> : formatScanTime()}</dd></div><div><dt>Check-out</dt><dd>{row.checkedOutAt ? <><time dateTime={row.checkedOutAt}>{formatScanTime(row.checkedOutAt)}</time> <AttendanceSourceTag via={row.checkedOutVia} /></> : formatScanTime()}</dd></div></dl></div><span role="cell" className={`attendance-state ${row.disposition}`}>{row.disposition === "active" ? "Active · not checked out" : row.disposition === "not_required" ? "Not required" : row.disposition}</span><span role="cell" className="attendance-correction-cell"><button className="ui-button compact-pencil attendance-correction-toggle" type="button" aria-label={`Adjust attendance for ${row.firstName} ${row.lastName}`} aria-expanded={expandedAttendance.includes(row.memberId)} aria-controls={`attendance-corrections-${row.memberId}`} onClick={() => setExpandedAttendance(current => current.includes(row.memberId) ? current.filter(id => id !== row.memberId) : [...current, row.memberId])}><PencilIcon /></button><span id={`attendance-corrections-${row.memberId}`} className="correction-actions" hidden={!expandedAttendance.includes(row.memberId)} data-walkthrough="meeting-corrections"><button type="button" disabled={row.disposition === "present"} onClick={() => void correct(row, "present")}>Present</button><button type="button" disabled={row.disposition === "excused"} onClick={() => void correct(row, "excused")}>Excuse</button><button type="button" disabled={row.disposition === "absent"} onClick={() => void correct(row, "absent")}>Absent</button>{role === "admin" && <button type="button" disabled={row.disposition === "not_required"} onClick={() => void clear(row)}>Clear</button>}</span></span></div>)}</div> : <p className="empty-state">No active roster records are available.</p>}</section>
+      <section className="attendance-card ui-card" aria-labelledby="meeting-attendance-title" data-walkthrough="meeting-attendance"><div className="panel-heading"><h2 id="meeting-attendance-title">Attendance</h2><span className="progress-count">{rows.filter((row) => row.disposition === "present").length} present</span></div>{rows.length ? <div className="attendance-table" role="table" aria-label="Meeting attendance"><div className="attendance-row header" role="row"><span role="columnheader">Member</span><span role="columnheader">Scan times</span><span role="columnheader">Status</span><span role="columnheader">Actions</span></div>{rows.map((row) => <div className={`attendance-row${expandedAttendance.includes(row.memberId) ? " corrections-expanded" : ""}`} role="row" key={row.memberId}><span role="cell"><RouteLink className="attendance-member-link" href={`/roster/${encodeURIComponent(row.externalId)}`} currentPath={path} navigate={navigate}><strong>{row.firstName} {row.lastName}</strong></RouteLink><small>{row.externalId} · {row.eligibility?.replace("_"," ")??"required"}{row.rateEligible?" · rate eligible":""}</small>{memberNotices[row.memberId] && <small className="member-action-notice" role="status">{memberNotices[row.memberId]}</small>}{attendanceMarks.marks[row.memberId] && <AttendanceMarkStatus mark={attendanceMarks.marks[row.memberId]!} onEdit={() => attendanceMarks.edit(row.memberId)} />}</span><div role="cell"><dl className="attendance-scan-times"><div><dt>Check-in</dt><dd>{row.checkedInAt ? <><time dateTime={row.checkedInAt}>{formatScanTime(row.checkedInAt)}</time> <AttendanceSourceTag via={row.checkedInVia} /></> : formatScanTime()}</dd></div><div><dt>Check-out</dt><dd>{row.checkedOutAt ? <><time dateTime={row.checkedOutAt}>{formatScanTime(row.checkedOutAt)}</time> <AttendanceSourceTag via={row.checkedOutVia} /></> : formatScanTime()}</dd></div></dl></div><span role="cell" className={`attendance-state ${row.disposition}`}>{row.disposition === "active" ? "Active · not checked out" : row.disposition === "not_required" ? "Not required" : row.disposition}</span><span role="cell" className="attendance-correction-cell"><button className="ui-button compact-pencil attendance-correction-toggle" type="button" aria-label={`Adjust attendance for ${row.firstName} ${row.lastName}`} aria-expanded={expandedAttendance.includes(row.memberId)} aria-controls={`attendance-corrections-${row.memberId}`} onClick={() => setExpandedAttendance(current => current.includes(row.memberId) ? current.filter(id => id !== row.memberId) : [...current, row.memberId])}><PencilIcon /></button><span id={`attendance-corrections-${row.memberId}`} className="correction-actions" hidden={!expandedAttendance.includes(row.memberId)} data-walkthrough="meeting-corrections"><button type="button" disabled={row.disposition === "present"} onClick={() => void correct(row, "present")}>Present</button><button type="button" disabled={row.disposition === "excused"} onClick={() => void correct(row, "excused")}>Excuse</button><button type="button" disabled={row.disposition === "absent"} onClick={() => void correct(row, "absent")}>Absent</button>{role === "admin" && <button type="button" disabled={row.disposition === "not_required"} onClick={() => void clear(row)}>Clear</button>}</span></span>{attendanceMarks.marks[row.memberId]?.editing && <AttendanceNoteForm label={`Note for marking ${row.firstName} ${row.lastName} ${attendanceMarks.marks[row.memberId]!.disposition}`} mark={attendanceMarks.marks[row.memberId]!} onSave={(note) => saveNote(row, note)} onCancel={() => attendanceMarks.close(row.memberId)} />}</div>)}</div> : <p className="empty-state">No active roster records are available.</p>}</section>
       {managementAction === "edit" && <MeetingEditDialog meeting={meeting} onClose={() => setManagementAction(undefined)} onSaved={managementComplete} />}
       {managementAction === "duplicate" && <MeetingDuplicateDialog meeting={meeting} onClose={() => setManagementAction(undefined)} onCreated={managementComplete} />}
       {managementAction === "delete" && <MeetingDeleteDialog meeting={meeting} meetings={meetings} role={role} onClose={() => setManagementAction(undefined)} onDeleted={deleted} />}

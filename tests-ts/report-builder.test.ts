@@ -1,4 +1,4 @@
-// Report definitions and dataset catalog cases that need no plugin, run without composing one. The Outreach-dependent cases are in outreach/report-builder.ts (outreach-report-builder.test.ts).
+// Report definitions and dataset catalog cases that need no plugin, run without composing one. The Outreach-dependent cases are the Outreach plugin's own, in its core-tests/tests-ts/outreach/report-builder.ts, overlaid when it is composed (scripts/plugin-core-tests.mjs).
 import { exampleReportDefinition } from "../apps/dashboard/src/report-template.ts";
 import { reportPeriodFromChoice, reportPeriodOptions } from "../apps/dashboard/src/report-view.ts";
 import test from "node:test";

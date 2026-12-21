@@ -159,6 +159,26 @@ export function runModuleTests({ root = process.cwd(), mode, moduleId, execute =
 }
 
 /**
+ * The plugin selection a module's gate composes: its manifest's pluginSelection or, for a plugin that carries its
+ * manifest in core-tests/ (so Core has none until the overlay), the tests/fixtures/*.modules.json that pins it,
+ * tests/fixtures/<id>.modules.json first. Undefined when neither names one (Core's official pins are used).
+ */
+export function gatePluginSelection(moduleId, root = process.cwd()) {
+  const manifestPath = join(root, "module-tests", `${moduleId}.json`);
+  if (existsSync(manifestPath)) {
+    try { const value = JSON.parse(readFileSync(manifestPath, "utf8")).pluginSelection; return typeof value === "string" ? value : undefined; } catch { return undefined; /* discovery reports it */ }
+  }
+  const fixtures = join(root, "tests", "fixtures");
+  if (!existsSync(fixtures)) return undefined;
+  const names = readdirSync(fixtures).filter((name) => name.endsWith(".modules.json")).sort((a, b) => Number(b === `${moduleId}.modules.json`) - Number(a === `${moduleId}.modules.json`) || a.localeCompare(b));
+  for (const name of names) {
+    const path = `tests/fixtures/${name}`;
+    try { if (readTestSelection(path, root).modules.some((module) => module.id === moduleId)) return path; } catch { /* composition reports it */ }
+  }
+  return undefined;
+}
+
+/**
  * Before a module's gate runs, overlay the core-tests/ its plugin carries (scripts/plugin-core-tests.mjs), so the gate runs
  * the plugin commit's own Core-side tests and manifest rather than Core's copies. The plugin is the one the gate composes:
  * an override (LANCERLOGIN_<NAME>_PLUGIN_SOURCE/COMMIT), the manifest's plugin selection or Core's official pin. A
@@ -167,9 +187,7 @@ export function runModuleTests({ root = process.cwd(), mode, moduleId, execute =
 export function overlayModuleCoreTests({ root = process.cwd(), moduleId }) {
   moduleId = moduleAliases[moduleId] ?? moduleId;
   if (!/^[a-z0-9-]+$/.test(moduleId ?? "")) return;
-  const manifestPath = join(root, "module-tests", `${moduleId}.json`);
-  let pluginSelection;
-  try { pluginSelection = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")).pluginSelection : undefined; } catch { /* discovery reports it */ }
+  const pluginSelection = gatePluginSelection(moduleId, root);
   const args = [join(root, "scripts", "plugin-core-tests.mjs"), "overlay", "--module", moduleId, ...(typeof pluginSelection === "string" ? ["--compose-selection", pluginSelection] : [])];
   run(root, `Overlay ${moduleId} plugin Core-side tests`, process.execPath, args);
 }

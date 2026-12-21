@@ -1,11 +1,11 @@
 import { inactivePeriodsUpdateSql } from "../member-participation.ts";
-import { calendarRemovalStatements } from "../calendar-queue.ts";
+import { calendarRemovalStatements, discordCalendarOrphanChecks } from "../calendar-queue.ts";
 import { createSessionCodec } from "../runtime-security.ts";
 import { bootstrapClaimKey, setupResetCookie, setupResetGrantKey, setupResetGrantMs } from "../auth-protection.ts";
 import { type D1Database, type D1Statement } from "../d1-usage.ts";
 import { startCorrectionReset } from "../participation-start-correction.ts";
 import { HttpError } from "../http-error.ts";
-import { invalidateGitHubCredentials, markRemoved } from "../github-credential-store.ts";
+import { invalidateGitHubCredentials, markRemovedStatements } from "../github-credential-store.ts";
 import { pauseRestoredTwoWayStatements } from "../discord-label-two-way.ts";
 import { reconcileInstalledModules } from "../module-catalog.ts";
 import { RESTORE_PART_MAX_BYTES, createRestoreSession, deleteTransferSession, loadStagedRestore, parseRestoreParts, restorePartMeta, restoreSessionResult, restoreSessionStatus, sessionGone, sha256Hex as transferDigest, stagedColumnValues, stagedCommitCleanup, stagedCommitGuards, stagedRowsInsert, storeRestorePart, validTransferSessionId } from "../data-transfer.ts";
@@ -102,6 +102,7 @@ async function applyRestore(env: Env, principal: Principal, backup: NormalizedBa
   // event mappings (operational state, not portable backup data) keep linking them to their external events. Only meetings
   // absent from the backup are deleted, and their mappings cascade away; the response reports how many external events
   // were detached that way.
+  const movedMemberIds = scope === "roster" ? await restoredMemberIdMoves(db, tables.members) : new Set<string>();
   const restoredMeetingIds = scope === "meetings" && stagedTables.has("meetings") ? await stagedColumnValues(db, staged!.id, "meetings", tableColumns.meetings.indexOf("id")) : JSON.stringify(tables.meetings.map((row) => row.id));
   const detachedCalendarEvents = scope === "meetings" ? Number((await db.prepare(`SELECT (SELECT COUNT(*) FROM google_calendar_event_mappings WHERE installation_id = 'primary' AND active = 1 AND meeting_id NOT IN (SELECT value FROM json_each(?1)))
     + (SELECT COUNT(*) FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND active = 1 AND event_id IS NOT NULL AND meeting_id NOT IN (SELECT value FROM json_each(?1))) AS n`).bind(restoredMeetingIds).first<{ n: number }>())?.n ?? 0) : 0;
@@ -109,15 +110,23 @@ async function applyRestore(env: Env, principal: Principal, backup: NormalizedBa
   // Those detached events are recorded for the calendar jobs to delete, as Delete attendance data records them, before
   // the meetings that are not in the backup go.
   if (scope === "meetings") statements = [
-    ...calendarRemovalStatements(db, new Date().toISOString(), await calendarRemovalTargets(env), { keep: restoredMeetingIds }),
+    ...await (async () => { const now = new Date().toISOString(); const targets = await calendarRemovalTargets(env); return [...calendarRemovalStatements(db, now, targets, { keep: restoredMeetingIds }), discordCalendarOrphanChecks(db, now, targets.discord, restoredMeetingIds)]; })(),
     db.prepare("DELETE FROM discord_anomaly_reports WHERE installation_id = 'primary'"), db.prepare("DELETE FROM discord_attendance_contests WHERE installation_id = 'primary'"), db.prepare("DELETE FROM discord_attendance_recipients WHERE installation_id = 'primary'"), db.prepare("DELETE FROM discord_attendance_notifications WHERE installation_id = 'primary'"), db.prepare("DELETE FROM attendance_corrections WHERE installation_id = 'primary'"), db.prepare("DELETE FROM attendance_events WHERE installation_id = 'primary'"), db.prepare("DELETE FROM meeting_audience_labels WHERE installation_id = 'primary'"),
     db.prepare("DELETE FROM meetings WHERE installation_id = 'primary' AND id NOT IN (SELECT value FROM json_each(?))").bind(restoredMeetingIds), db.prepare("UPDATE meetings SET weight_category_id = NULL WHERE installation_id = 'primary' AND weight_category_id IS NOT NULL"),
     db.prepare("DELETE FROM meeting_templates WHERE installation_id = 'primary'"), db.prepare("DELETE FROM meeting_weight_categories WHERE installation_id = 'primary'"),
     ...insertRows("meeting_weight_categories"), ...upsertMeetings(), ...insertRows("meeting_audience_labels"), ...insertRows("meeting_templates"), ...insertRows("attendance_events"), ...insertRows("attendance_corrections"), ...insertRows("discord_attendance_notifications"), ...insertRows("discord_attendance_recipients"), ...insertRows("discord_attendance_contests"), ...insertRows("discord_anomaly_reports"),
   ];
   else if (scope === "roster") statements = [
-    db.prepare(`UPDATE members SET inactive_periods_json = ${inactivePeriodsUpdateSql("0")}, active = 0 WHERE installation_id = 'primary' AND external_id NOT IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(tables.members.map(row => row.external_id))),
-    ...tables.members.map((row) => db.prepare("INSERT INTO members (id, installation_id, external_id, first_name, last_name, email, discord_user_id, active, created_at, attendance_required_from, inactive_periods_json) VALUES (?, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(installation_id, external_id) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, discord_user_id = excluded.discord_user_id, active = excluded.active, attendance_required_from = excluded.attendance_required_from, inactive_periods_json = excluded.inactive_periods_json").bind(row.id, row.external_id, row.first_name, row.last_name, row.email, row.discord_user_id, row.active, row.created_at, row.attendance_required_from, row.inactive_periods_json)),
+    // Former member IDs (migration 0119) describe ID changes made to the roster this restore replaces, and no backup carries them.
+    // A member whose ID was changed after the backup keeps their record (same id) and gets the backup's ID back. Those
+    // members first give up their current IDs, so IDs that were swapped or passed along since the backup can all return,
+    // and are then updated by id; every other member is matched by member ID as before (restoredMemberIdMoves).
+    db.prepare("UPDATE members SET external_id = char(31) || 'restore:' || id WHERE installation_id = 'primary' AND id IN (SELECT value FROM json_each(?))").bind(JSON.stringify([...movedMemberIds])),
+    db.prepare("DELETE FROM member_former_ids WHERE installation_id = 'primary'"),
+    db.prepare(`UPDATE members SET inactive_periods_json = ${inactivePeriodsUpdateSql("0")}, active = 0 WHERE installation_id = 'primary' AND external_id NOT IN (SELECT value FROM json_each(?1)) AND id NOT IN (SELECT value FROM json_each(?2))`).bind(JSON.stringify(tables.members.map(row => row.external_id)), JSON.stringify([...movedMemberIds])),
+    ...tables.members.map((row) => movedMemberIds.has(String(row.id))
+      ? db.prepare("UPDATE members SET external_id = ?, first_name = ?, last_name = ?, email = ?, discord_user_id = ?, active = ?, attendance_required_from = ?, inactive_periods_json = ? WHERE installation_id = 'primary' AND id = ?").bind(row.external_id, row.first_name, row.last_name, row.email, row.discord_user_id, row.active, row.attendance_required_from, row.inactive_periods_json, row.id)
+      : db.prepare("INSERT INTO members (id, installation_id, external_id, first_name, last_name, email, discord_user_id, active, created_at, attendance_required_from, inactive_periods_json) VALUES (?, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(installation_id, external_id) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, discord_user_id = excluded.discord_user_id, active = excluded.active, attendance_required_from = excluded.attendance_required_from, inactive_periods_json = excluded.inactive_periods_json").bind(row.id, row.external_id, row.first_name, row.last_name, row.email, row.discord_user_id, row.active, row.created_at, row.attendance_required_from, row.inactive_periods_json)),
     db.prepare("DELETE FROM member_label_changes WHERE installation_id = 'primary'"), db.prepare("DELETE FROM label_attendance_rules WHERE installation_id = 'primary'"), db.prepare("DELETE FROM label_weekly_targets WHERE installation_id = 'primary'"), db.prepare("UPDATE member_labels SET active = 0 WHERE installation_id = 'primary'"),
     ...tables.member_labels.map((row) => db.prepare("INSERT INTO member_labels (id, installation_id, name, active, formula_enabled, created_by, created_at) VALUES (?, 'primary', ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, active = excluded.active, formula_enabled = excluded.formula_enabled").bind(row.id, row.name, row.active, row.formula_enabled, row.created_by, row.created_at)),
     ...insertRows("member_label_changes"), ...insertRows("label_weekly_targets"), ...insertRows("label_attendance_rules"), db.prepare("DELETE FROM discord_label_role_mappings WHERE installation_id = 'primary' AND label_id IN (SELECT id FROM member_labels WHERE installation_id = 'primary' AND active = 0)"), ...pauseRestoredTwoWayStatements(db), db.prepare("UPDATE discord_label_role_jobs SET status = 'stale', lease_token = NULL, lease_expires_at = NULL, completed_at = ?, updated_at = ? WHERE installation_id = 'primary' AND status IN ('pending', 'running')").bind(new Date().toISOString(), new Date().toISOString()), db.prepare("UPDATE organization_settings SET attendance_recent_days = ?, attendance_policy_activated_on = ? WHERE installation_id = 'primary'").bind(backup.attendanceRecentDays, backup.attendancePolicyActivatedOn),
@@ -128,7 +137,7 @@ async function applyRestore(env: Env, principal: Principal, backup: NormalizedBa
     // 0088) have no foreign key to the installation, so nothing cascades to them. They describe kiosk scans of the state
     // being replaced and are not in a backup, so they are cleared here, as Delete installation clears them. The minimum
     // match score (kiosk_fingerprint_match_settings) is a setting no backup carries; it is kept, so a restore never lowers it.
-    statements = [...freshAuthorityStatements(db, tables), ...clearExternalModuleStatements(db, installedExternalBackupModules), ...["kiosk_scan_matches", "kiosk_accepted_scans", "kiosk_possible_wrong_matches"].map((table) => db.prepare(`DELETE FROM ${table} WHERE installation_id = 'primary'`)), db.prepare("DELETE FROM installations WHERE id = 'primary'")];
+    statements = [...freshAuthorityStatements(db, tables), ...clearExternalModuleStatements(db, installedExternalBackupModules), ...["kiosk_scan_matches", "kiosk_accepted_scans", "kiosk_possible_wrong_matches", "member_former_ids"].map((table) => db.prepare(`DELETE FROM ${table} WHERE installation_id = 'primary'`)), db.prepare("DELETE FROM installations WHERE id = 'primary'")];
     const authorityTables = new Set<BackupTable>(["platform_module_administration_epochs", "platform_module_epochs", "platform_module_assignment_epochs"]);
     const restoredStateTables = new Set<BackupTable>(["platform_module_administration", "platform_modules", "platform_module_assignment_revisions"]);
     for (const table of installationTables) {
@@ -183,6 +192,22 @@ async function applyRestore(env: Env, principal: Principal, backup: NormalizedBa
 }
 
 /** The report revision triggers as the schema defines them, or none when the schema cannot be read. Queries: one. */
+/**
+ * The members of a roster restore whose record exists (same id) under another member ID than the backup has: an Admin
+ * changed it after the backup (migration 0119). They are restored by id. If the ID the backup gives one of them is now
+ * held by a member the restore does not move, both cannot have it, and the restore is refused before anything is written.
+ */
+async function restoredMemberIdMoves(db: D1Database, rows: Record<string, unknown>[]): Promise<Set<string>> {
+  const live = (await db.prepare("SELECT id, external_id AS externalId, first_name || ' ' || last_name AS name FROM members WHERE installation_id = 'primary'").all<{ id: string; externalId: string; name: string }>()).results ?? [];
+  const liveById = new Map(live.map((member) => [member.id, member])); const liveByExternal = new Map(live.map((member) => [member.externalId, member]));
+  const moved = rows.filter((row) => liveById.has(String(row.id)) && liveById.get(String(row.id))!.externalId !== row.external_id);
+  const movedIds = new Set(moved.map((row) => String(row.id)));
+  for (const row of moved) {
+    const holder = liveByExternal.get(String(row.external_id));
+    if (holder && !movedIds.has(holder.id)) throw new HttpError(409, `The backup gives member ID ${row.external_id} to ${row.first_name} ${row.last_name}, whose ID was changed after the backup. ${holder.name} has that ID now. Change that member's ID in Roster, then restore again.`);
+  }
+  return movedIds;
+}
 async function reportRevisionTriggers(db: D1Database): Promise<{ name: string; sql: string }[]> {
   try {
     const rows = (await db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'report_revision_%' ORDER BY name").all<{ name: string; sql: string }>()).results ?? [];
@@ -281,18 +306,19 @@ export async function deleteData(request: Request, env: Env): Promise<Response> 
   if (input.scope === "attendance") {
     // Deleting the meetings takes their calendar mappings and queued operations with them, so the remote events that may
     // still exist are recorded first, in the same batch, for the calendar jobs to delete.
-    const now = new Date().toISOString(); const removals = calendarRemovalStatements(db, now, await calendarRemovalTargets(env));
+    const now = new Date().toISOString(); const targets = await calendarRemovalTargets(env); const removals = calendarRemovalStatements(db, now, targets);
     const deletion = [
     db.prepare("DELETE FROM discord_anomaly_reports WHERE installation_id = 'primary'"), db.prepare("DELETE FROM discord_attendance_contests WHERE installation_id = 'primary'"), db.prepare("DELETE FROM discord_attendance_recipients WHERE installation_id = 'primary'"), db.prepare("DELETE FROM discord_attendance_notifications WHERE installation_id = 'primary'"), db.prepare("DELETE FROM attendance_corrections WHERE installation_id = 'primary'"), db.prepare("DELETE FROM attendance_events WHERE installation_id = 'primary'"), db.prepare("DELETE FROM meetings WHERE installation_id = 'primary'"), db.prepare("DELETE FROM meeting_templates WHERE installation_id = 'primary'"), db.prepare("DELETE FROM meeting_weight_categories WHERE installation_id = 'primary'"),
     db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, created_at) VALUES (?, 'primary', ?, 'data.attendance_deleted', 'installation', ?)").bind(crypto.randomUUID(), principal.userId, now),
     ];
-    calendarRemovals = (await db.batch([...removals, ...deletion, stagedTransfersRemoval(db)])).slice(0, removals.length).reduce((total, result) => total + (result.meta?.changes ?? 0), 0);
+    // Discord creates in doubt are remembered for a check by location (ledger N7); they are not counted as removals.
+    calendarRemovals = (await db.batch([...removals, discordCalendarOrphanChecks(db, now, targets.discord), ...deletion, stagedTransfersRemoval(db)])).slice(0, removals.length).reduce((total, result) => total + (result.meta?.changes ?? 0), 0);
   }
   else if (input.scope === "roster") {
     const modules = moduleRosterReferences();
     const references = await db.prepare(`SELECT COUNT(*) AS count FROM members m WHERE m.installation_id = 'primary' AND (EXISTS (SELECT 1 FROM attendance_events e WHERE e.member_id = m.id) OR EXISTS (SELECT 1 FROM attendance_corrections c WHERE c.member_id = m.id) OR EXISTS (SELECT 1 FROM discord_attendance_contests d WHERE d.member_id = m.id)${modules.columns.map(({ table, column }) => ` OR EXISTS (SELECT 1 FROM ${table} h WHERE h.installation_id = m.installation_id AND h.${column} = m.id)`).join("")})`).first<{ count: number }>();
     if (Number(references?.count ?? 0) > 0) throw new HttpError(409, `Delete ${["Attendance", ...modules.labels].join(" and ")} participation first so historical records do not lose their roster references`);
-    await db.batch([stagedTransfersRemoval(db), db.prepare("UPDATE users SET member_id = NULL WHERE installation_id = 'primary' AND member_id IS NOT NULL"), db.prepare("DELETE FROM members WHERE installation_id = 'primary'"), db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, created_at) VALUES (?, 'primary', ?, 'data.roster_deleted', 'installation', ?)").bind(crypto.randomUUID(), principal.userId, new Date().toISOString())]);
+    await db.batch([stagedTransfersRemoval(db), db.prepare("UPDATE users SET member_id = NULL WHERE installation_id = 'primary' AND member_id IS NOT NULL"), db.prepare("DELETE FROM member_former_ids WHERE installation_id = 'primary'"), db.prepare("UPDATE kiosks SET fingerprint_link_review = NULL WHERE installation_id = 'primary'"), db.prepare("DELETE FROM members WHERE installation_id = 'primary'"), db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, created_at) VALUES (?, 'primary', ?, 'data.roster_deleted', 'installation', ?)").bind(crypto.randomUUID(), principal.userId, new Date().toISOString())]);
   }
   // Installed plugin tables may not cascade from the installation row, so clear them child-first in the same batch, as an
   // installation restore does; otherwise a later first-Admin setup would inherit the deleted installation's plugin data.
@@ -302,7 +328,7 @@ export async function deleteData(request: Request, env: Env): Promise<Response> 
   // The GitHub token an Admin pasted (migration 0118) has no foreign key either and is never restored. It goes with the
   // installation, and both earlier Worker secrets are marked removed, so whoever sets the installation up next inherits
   // no usable GitHub credential: not the pasted token, not a copy, and not a Worker secret that is still set.
-  else { await db.batch([stagedTransfersRemoval(db), ...clearExternalModuleStatements(db, installedExternalBackupModules), ...["kiosk_scan_matches", "kiosk_fingerprint_match_settings", "kiosk_accepted_scans", "kiosk_possible_wrong_matches", "installation_github_credentials"].map((table) => db.prepare(`DELETE FROM ${table} WHERE installation_id = 'primary'`)), ...["dispatch", "selection"].map((purpose) => db.prepare(markRemoved).bind(purpose, new Date().toISOString())), db.prepare("DELETE FROM installations WHERE id = 'primary'")]); invalidateGitHubCredentials(db); }
+  else { await db.batch([stagedTransfersRemoval(db), ...clearExternalModuleStatements(db, installedExternalBackupModules), ...["kiosk_scan_matches", "kiosk_fingerprint_match_settings", "kiosk_accepted_scans", "kiosk_possible_wrong_matches", "installation_github_credentials", "member_former_ids"].map((table) => db.prepare(`DELETE FROM ${table} WHERE installation_id = 'primary'`)), ...await markRemovedStatements(db, env, ["dispatch", "selection"], new Date().toISOString()), db.prepare("DELETE FROM installations WHERE id = 'primary'")]); invalidateGitHubCredentials(db); }
   return response({ deleted: true, scope: input.scope, ...(calendarRemovals === undefined ? {} : { calendarEventRemovalsQueued: calendarRemovals }) }, 200, setupResetGrant ? { "set-cookie": `${setupResetCookie}=${setupResetGrant}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${setupResetGrantMs / 1000}` } : undefined);
 }
 /**

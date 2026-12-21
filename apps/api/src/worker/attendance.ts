@@ -23,12 +23,17 @@ import { kioskBlockApplies, kioskCheckInNotices, kioskCheckOutDecision, type Kio
 // of modules whose check-out hook warned or blocked. notion: each module's Notion reader for its check-out hook.
 type KioskScanOrigin = { kioskId: string; refuseWrongMatches: boolean; matchScore?: unknown; discordCode?: Omit<DiscordCodeLookup, "memberId">; moduleChecks?: boolean; wake?: (moduleIds: readonly string[]) => void; notion?: KioskHookOptions["notion"] };
 // discord: the event comes from /checkin or /checkout in Discord (discord-check-in.ts), with the code the member typed.
-async function recordAttendance(db: D1Database, input: { eventId?: string; memberId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction }, source: "kiosk" | "manual", actorId?: string, origin?: KioskScanOrigin, discord?: { code?: string }): Promise<Response> {
+// rosterId: a kiosk scan of a fingerprint, badge or code names the roster member it was linked to (members.id) beside the
+// typed ID it had then. The scan is recorded for that member, or refused when they are not active, never for whoever holds
+// the typed ID now: the ID may have been given to someone else after the kiosk last polled (ledger N34 a).
+async function recordAttendance(db: D1Database, input: { eventId?: string; memberId?: string; rosterId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction }, source: "kiosk" | "manual", actorId?: string, origin?: KioskScanOrigin, discord?: { code?: string }): Promise<Response> {
   if (!input.eventId?.trim() || input.eventId.length > 100 || !input.memberId || !validTimestamp(input.occurredAt)) throw new HttpError(400, "eventId, memberId, and a valid occurredAt timestamp are required", undefined, "invalid_scan");
   const existing = await db.prepare("SELECT action FROM attendance_events WHERE installation_id = 'primary' AND kiosk_event_id = ?").bind(input.eventId.trim()).first<{ action: AttendanceAction }>();
   if (existing) return response({ accepted: false, duplicate: true, eventId: input.eventId, action: existing.action }, 200);
   const [member, settings] = await Promise.all([
-    db.prepare("SELECT id, external_id AS externalId, first_name AS firstName, last_name AS lastName, attendance_required_from AS attendanceRequiredFrom, created_at AS rosterAddedAt FROM members WHERE installation_id = 'primary' AND (id = ?1 OR external_id = ?1 OR (external_id = ?1 COLLATE NOCASE AND (SELECT COUNT(*) FROM members d WHERE d.installation_id = 'primary' AND d.active = 1 AND d.external_id = ?1 COLLATE NOCASE) = 1)) AND active = 1 ORDER BY (id = ?1 OR external_id = ?1) DESC LIMIT 1").bind(input.memberId).first<{ id: string; externalId: string; firstName: string; lastName: string; attendanceRequiredFrom?: string | null; rosterAddedAt?: string | null }>(),
+    source === "kiosk" && input.rosterId !== undefined
+      ? db.prepare("SELECT id, external_id AS externalId, first_name AS firstName, last_name AS lastName, attendance_required_from AS attendanceRequiredFrom, created_at AS rosterAddedAt FROM members WHERE installation_id = 'primary' AND id = ? AND active = 1").bind(input.rosterId).first<{ id: string; externalId: string; firstName: string; lastName: string; attendanceRequiredFrom?: string | null; rosterAddedAt?: string | null }>() :
+    db.prepare("SELECT id, external_id AS externalId, first_name AS firstName, last_name AS lastName, attendance_required_from AS attendanceRequiredFrom, created_at AS rosterAddedAt FROM members WHERE installation_id = 'primary' AND (id = ?1 OR external_id = ?1 OR (external_id = ?1 COLLATE NOCASE AND (SELECT COUNT(*) FROM members d WHERE d.installation_id = 'primary' AND d.active = 1 AND d.external_id = ?1 COLLATE NOCASE) = 1) OR id = (SELECT f.member_id FROM member_former_ids f WHERE f.installation_id = 'primary' AND f.external_id = ?1)) AND active = 1 ORDER BY (id = ?1 OR external_id = ?1) DESC, external_id = ?1 COLLATE NOCASE DESC LIMIT 1").bind(input.memberId).first<{ id: string; externalId: string; firstName: string; lastName: string; attendanceRequiredFrom?: string | null; rosterAddedAt?: string | null }>(),
     scanAllowances(db),
   ]);
   const allowances = settings;
@@ -85,7 +90,15 @@ async function recordAttendance(db: D1Database, input: { eventId?: string; membe
   // A Discord code scan is recorded only while its code is still good, and uses the code up in the same batch: every
   // refusal above, and a failure here, leaves the code for another try. If another scan used it first, this one is refused.
   const code = origin?.discordCode ? discordCodeAcceptance(db, { ...origin.discordCode, kioskId: origin.kioskId, memberId: member.id, eventId: input.eventId.trim() }) : undefined;
-  const insert = db.prepare(`INSERT OR IGNORE INTO attendance_events (id, installation_id, member_id, meeting_id, source, occurred_at, kiosk_event_id, created_by, action${discord ? ", via" : ""}) ${code ? `SELECT ?, 'primary', ?, ?, ?, ?, ?, ?, ? WHERE ${code.live}` : discord ? "SELECT ?, 'primary', ?, ?, ?, ?, ?, ?, ?, 'discord' WHERE NOT EXISTS (SELECT 1 FROM attendance_events e WHERE e.installation_id = 'primary' AND e.member_id = ? AND e.meeting_id = ? AND e.action = ?)" : "VALUES (?, 'primary', ?, ?, ?, ?, ?, ?, ?)"}`).bind(id, member.id, meeting.id, source, input.occurredAt, input.eventId.trim(), actorId ?? null, transition.action, ...(code?.liveValues ?? []), ...(discord ? [member.id, meeting.id, transition.action] : []));
+  // The insert re-checks the meeting, as a correction does: a scan that read it just before it was deleted (or its data
+  // was deleted) is refused, not recorded against it. Everything else the batch writes follows the scan's row.
+  const meetingLive = "EXISTS (SELECT 1 FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL)";
+  const insert = db.prepare(`INSERT OR IGNORE INTO attendance_events (id, installation_id, member_id, meeting_id, source, occurred_at, kiosk_event_id, created_by, action${discord ? ", via" : ""}) ${code ? `SELECT ?, 'primary', ?, ?, ?, ?, ?, ?, ? WHERE ${code.live}` : discord ? "SELECT ?, 'primary', ?, ?, ?, ?, ?, ?, ?, 'discord' WHERE NOT EXISTS (SELECT 1 FROM attendance_events e WHERE e.installation_id = 'primary' AND e.member_id = ? AND e.meeting_id = ? AND e.action = ?)" : "SELECT ?, 'primary', ?, ?, ?, ?, ?, ?, ? WHERE true"} AND ${meetingLive}`).bind(id, member.id, meeting.id, source, input.occurredAt, input.eventId.trim(), actorId ?? null, transition.action, ...(code?.liveValues ?? []), ...(discord ? [member.id, meeting.id, transition.action] : []), meeting.id);
+  // Read only when the scan was not recorded: was it refused because its meeting is gone? Then the kiosk gets the refusal
+  // it already shows when no meeting is taking scans.
+  const refuseIfMeetingGone = async () => {
+    if (!await db.prepare(`SELECT 1 AS live WHERE ${meetingLive}`).bind(meeting.id).first()) throw new HttpError(409, "No meeting is accepting attendance scans at this time", undefined, "no_eligible_meeting");
+  };
   // Kiosk scans also remember their kiosk, in the same round trip, so a scan on another kiosk can be checked against them.
   // A schema before 0088 lacks the table; the scan is then recorded alone, as before. (Discord codes need a later schema.)
   const accepted = origin ? acceptedScanStatements(db, { eventId: input.eventId.trim(), kioskId: origin.kioskId, memberId: member.id, occurredAt }) : [];
@@ -93,9 +106,10 @@ async function recordAttendance(db: D1Database, input: { eventId?: string; membe
   if (code) {
     const results = await db.batch([insert, ...code.statements, ...accepted]); result = results[0]!;
     const refusal = (result.meta?.changes ?? 1) > 0 ? undefined : code.refused(results.slice(1, 1 + code.statements.length));
-    if (refusal) throw refusal;
+    if (refusal) { await refuseIfMeetingGone(); throw refusal; }
   } else result = origin ? await db.batch([insert, ...accepted]).then(results => results[0]!, () => insert.run()) : await insert.run();
   const recorded = (result.meta?.changes ?? 1) > 0;
+  if (!recorded) await refuseIfMeetingGone();
   if (hookInput && recorded && transition.action === "check_in") notices = await kioskCheckInNotices(db, apiModules.all, hookInput);
   return response({ accepted: recorded, duplicate: !recorded, eventId: input.eventId, action: transition.action, attendanceClosesAt: window.closesAt, meeting: { id: meeting.id, title: meeting.title }, member: memberView, ...(recorded && notices.length ? { notices } : {}) }, 202);
 }
@@ -109,9 +123,12 @@ export async function discordAttendance(db: D1Database, memberId: string, action
   return { ...result, occurredAt };
 }
 export async function kioskAttendance(request: Request, env: Env, context?: WorkerContext): Promise<Response> {
-  const kiosk = await kioskFor(request, env); const input = await parseJson<{ eventId?: string; memberId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction; pairingId?: string; matchScore?: unknown; rescanSupported?: unknown; pin?: unknown; pinCheck?: unknown; discordCode?: unknown; moduleChecks?: unknown }>(request);
+  const kiosk = await kioskFor(request, env); const input = await parseJson<{ eventId?: string; memberId?: string; rosterId?: string; meetingId?: string; occurredAt?: string; desiredAction?: AttendanceAction; pairingId?: string; matchScore?: unknown; rescanSupported?: unknown; pin?: unknown; pinCheck?: unknown; discordCode?: unknown; moduleChecks?: unknown }>(request);
   if ((kiosk.pairingBound || input.pairingId !== undefined) && input.pairingId !== kiosk.pairingId) throw new HttpError(409, "This queued scan belongs to a different kiosk pairing and was not attached to the current kiosk", undefined, "pairing_mismatch");
   const db = requireDatabase(env); let discordCode: Omit<DiscordCodeLookup, "memberId"> | undefined;
+  // A kiosk before the roster ID sends none, and its scans resolve by the typed ID as they always have.
+  if (input.rosterId === null) delete input.rosterId;
+  if (input.rosterId !== undefined && (typeof input.rosterId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(input.rosterId) || input.discordCode !== undefined && input.discordCode !== null)) throw new HttpError(400, "rosterId must be a roster identity, sent with a memberId", undefined, "invalid_scan");
   // A kiosk with Require PIN checks the member's PIN before the scan is recorded; other kiosks ignore pin and pinCheck.
   // A malformed scan skips the check and fails below with its usual reason.
   // A scan with discordCode names no member: the code, from /code in Discord, does. It is looked up here, online, whatever

@@ -1,6 +1,8 @@
+import { identityHeldState } from "./identity-methods.mjs";
 import { attendanceNoticeFrom, kioskDisplayForQueuedScan, kioskDisplayForRefusal, refusalOverrides } from "./kiosk-presentation.mjs";
 
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const validRosterId = (value) => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
 
 // Shown under an accepted scan whose match score is below the re-enrollment threshold. Attendance is still recorded.
 export const weakReadingNotice = "Your fingerprint is reading weakly. Ask a mentor to re-enroll it.";
@@ -46,7 +48,9 @@ export function createIdentityScanner({ captureIdentity, captureAllowed = () => 
     let event;
     let queuedDisplay;
     try {
-      event = { eventId: eventId(), memberId: observation.memberId, ...(captureTime ? await captureTime() : { occurredAt: new Date(timestamp).toISOString() }), ...(config.pairingId ? { pairingId: config.pairingId } : {}), ...(Number.isInteger(observation.matchScore) ? { matchScore: observation.matchScore } : {}) };
+      // rosterId: the member a fingerprint, badge or code was linked to, which the Worker records the scan for even if the
+      // typed ID has since been given to someone else (ledger N34 a). A typed member ID has none.
+      event = { eventId: eventId(), memberId: observation.memberId, ...(validRosterId(observation.rosterId) ? { rosterId: observation.rosterId } : {}), ...(captureTime ? await captureTime() : { occurredAt: new Date(timestamp).toISOString() }), ...(config.pairingId ? { pairingId: config.pairingId } : {}), ...(Number.isInteger(observation.matchScore) ? { matchScore: observation.matchScore } : {}) };
       queuedDisplay = kioskDisplayForQueuedScan(observation.memberId, await queue.pending());
       if (!valid()) return;
       lastIdentity = identityKey; lastIdentityAt = timestamp;
@@ -116,6 +120,16 @@ export function createIdentityScanner({ captureIdentity, captureAllowed = () => 
     release(reason) { if (suspensions.delete(reason)) captureGeneration++; }, stop() { stopped = true; }, tick };
 }
 
+/**
+ * What a matched fingerprint becomes, from the slot's mapping (mapping-store.mjs identityForSlot): the member with their
+ * rosterId, a held link the screen explains, or an unlinked slot.
+ */
+export function fingerprintObservation(identity, slot, extra = {}) {
+  if (identity?.held) return { status: "unknown", ...identityHeldState("fingerprint") };
+  if (!identity?.memberId) return { status: "unknown", detail: "This fingerprint is not linked to an active roster member" };
+  return { status: "identified", memberId: identity.memberId, ...(validRosterId(identity.rosterId) ? { rosterId: identity.rosterId } : {}), identityKey: `fingerprint:${slot}`, ...extra };
+}
+
 // Preserve the original fingerprint contract while routing it through the shared
 // identity-to-attendance pipeline.
 export function createScanner({ scanSensor, setLed, mappings, onReader, ...shared }) {
@@ -128,9 +142,7 @@ export function createScanner({ scanSensor, setLed, mappings, onReader, ...share
       if (!observation || observation.status === "no_finger") return { status: "idle" };
       if (observation.status === "not_found") return { status: "unknown" };
       if (observation.status !== "match") return { status: "idle" };
-      const memberId = await mappings.memberForSlot(observation.slot);
-      if (!memberId) return { status: "unknown", detail: "This fingerprint is not linked to an active roster member" };
-      return { status: "identified", memberId, identityKey: `fingerprint:${observation.slot}` };
+      return fingerprintObservation(typeof mappings.identityForSlot === "function" ? await mappings.identityForSlot(observation.slot) : { memberId: await mappings.memberForSlot(observation.slot) }, observation.slot);
     },
   });
 }

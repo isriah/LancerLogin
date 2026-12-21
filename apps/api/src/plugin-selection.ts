@@ -13,7 +13,7 @@
 import { WebUpdateError, absentSelectionSha, startedUpdate, maximumReleasePins, type ReleasePin, type WebUpdateEnv } from "./web-updates.ts";
 import { bundledModuleRegistry, firstPartyModules } from "../../../packages/shared/src/module-platform.ts";
 import { supportedModuleContractVersions } from "../../../packages/shared/src/module-contract.ts";
-import { allowlistFileName, parseAllowlist, sourceAllowed, type AllowedSource, type Allowlist, declaredModuleIds, multipleModulesMessage, parseModuleSource, parseSelectionFile, satisfiesCoreRange, selectionFileName, selectionTracks, serializeSelection, SelectionError, moduleIdPattern, commitPattern, type SelectionDocument, type SelectionEntry, type SelectionFollow } from "../../../packages/shared/src/module-selection.ts";
+import { allowlistFileName, parseAllowlist, sourceAllowed, type AllowedSource, type Allowlist, declaredModuleIds, multipleModulesMessage, parseModuleSource, parseSelectionFile, sameRepository, satisfiesCoreRange, selectionFileName, selectionTracks, serializeSelection, SelectionError, moduleIdPattern, commitPattern, type SelectionDocument, type SelectionEntry, type SelectionFollow } from "../../../packages/shared/src/module-selection.ts";
 import { compareReleaseVersions, orderedPluginReleases, parseReleaseVersion, pluginReleaseKind } from "../../../packages/shared/src/release-policy.mjs";
 import officialModulePins from "../../../scripts/official-modules.json" with { type: "json" };
 import { externalModuleSources } from "./generated/external-module-data.ts";
@@ -199,7 +199,8 @@ export function pendingChanges(document: SelectionDocument, installed: Installed
   return changes;
 }
 
-export type PluginStateOptions = { installed?: InstalledPlugins };
+/** `lookups`: how many plugins this request may look up on GitHub (pluginLookupsPerRequest); see `releasesPending`. */
+export type PluginStateOptions = { installed?: InstalledPlugins; lookups?: number };
 export async function pluginManagementState(env: PluginSelectionEnv, options: PluginStateOptions = {}) {
   const installed = options.installed ?? externalModuleSources;
   const db = env.DB ?? fail(503, "not_configured", "D1 is not linked.");
@@ -216,13 +217,18 @@ export async function pluginManagementState(env: PluginSelectionEnv, options: Pl
   const phase = (id: string) => phases.get(id) ?? null;
   const chosen = new Map(selection?.document.modules.map((entry) => [entry.id, entry]) ?? []);
   const releasePin = (id: string) => (officialModulePins as { modules?: Array<{ id: string; source: string; commit: string }> }).modules?.find((entry) => entry.id === id);
-  // Versions are looked up concurrently and cached; a failed lookup only marks the latest version unavailable.
+  // Versions are looked up concurrently and cached; a failed lookup only marks the latest version unavailable. At most
+  // `lookups` plugins are looked up per request; the rest are marked latestPending and `releasesPending` asks the
+  // dashboard to load again, which finds these cached and looks up the next ones. The isolate's first request looks up
+  // none: running this code for the first time already costs it several milliseconds, so its follow-up starts.
+  const gate = pluginLookupGate(options.lookups ?? (pluginStateServed ? pluginLookupsPerRequest : 0));
+  pluginStateServed = true;
   const plugins = await Promise.all(Object.entries(installed).map(async ([id, value]) => {
     const entry = chosen.get(id);
-    const info = await pluginVersionInfo(value.source, value.commit, env, id);
+    const info = await pluginVersionInfo(value.source, value.commit, env, id, gate);
     // An official plugin that this installation does not pin follows LancerLogin's pin for the release.
     const pin = value.official && !value.selected && !entry ? releasePin(id) : undefined;
-    const releasePinVersion = pin ? pin.commit === value.commit ? info.version : await pluginVersionAt(pin.source, pin.commit, env) : undefined;
+    const releasePinVersion = pin ? pin.commit === value.commit ? info.version : await pluginVersionAt(pin.source, pin.commit, env, gate) : undefined;
     // Whether the installation's own entry follows the module's releases: what the committed selection says, or, when
     // it cannot be read (no credential), what this build was composed from.
     const follows = selection ? entry?.follow === "stable" : Boolean(value.floor && value.selected);
@@ -230,7 +236,7 @@ export async function pluginManagementState(env: PluginSelectionEnv, options: Pl
   }));
   const pending = selection ? await Promise.all(pendingChanges(selection.document, installed).map(async (change) => {
     const source = change.source ?? installed[change.id]?.source;
-    const [version, installedVersion] = await Promise.all([pluginVersionAt(change.source ?? source, change.commit, env), pluginVersionAt(installed[change.id]?.source, change.installedCommit, env)]);
+    const [version, installedVersion] = await Promise.all([pluginVersionAt(change.source ?? source, change.commit, env, gate), pluginVersionAt(installed[change.id]?.source, change.installedCommit, env, gate)]);
     return { ...change, ...(change.commit ? { version } : {}), ...(change.installedCommit ? { installedVersion } : {}) };
   })) : [];
   return {
@@ -244,6 +250,8 @@ export async function pluginManagementState(env: PluginSelectionEnv, options: Pl
     activeUpdate: active ? { requestId: active.id, mode: active.mode ?? "release", state: active.state } : null,
     updateFailures,
     error,
+    // Some release information waits for a later request (see pluginLookupsPerRequest).
+    releasesPending: gate.deferred,
   };
 }
 
@@ -490,6 +498,18 @@ function trustRequired(change: ChangeInput, previous: SelectionEntry | undefined
 }
 
 /**
+ * For a module LancerLogin knows (one that moved out into its own repository, or an official module), its name and the
+ * repository it comes from, and whether `source` is that repository. A repository that declares a known module's ID is
+ * not that module unless it is the known repository: the review says so, and does not name it as the known module.
+ */
+function knownSourceCheck(id: string, source: string | null): { label: string; source: string; matches: boolean } | undefined {
+  const pin = (officialModulePins as { modules?: Array<{ id: string; source: string }> }).modules?.find((entry) => entry.id === id);
+  const known = knownModule(id) ?? (pin ? { label: bundledModuleRegistry.get(id)?.label ?? id, source: pin.source } : undefined);
+  if (!known) return undefined;
+  return { label: known.label, source: known.source, matches: Boolean(source && sameRepository(source, known.source)) };
+}
+
+/**
  * Confirmation details for a proposed change. Nothing is committed. For the reviewing Admin (`reviewer`), the details carry
  * the `reviewToken` that commit requires for this exact change.
  */
@@ -507,12 +527,17 @@ export async function reviewPluginChange(env: PluginSelectionEnv, input: Record<
   const metadata = change.action === "remove" ? undefined : derived ?? await readPluginMetadata(change.source!, change.commit!, change.id, env.RELEASE_VERSION, lookupToken(env));
   refuseMultipleModules(metadata);
   await refuseSkippedUpgrade(db, change.id, metadata);
+  const source = change.source ?? previous?.source ?? installed[change.id]?.source ?? null;
+  // knownSource: whether the repository is the one LancerLogin knows for this module ID. One that is not is named by its
+  // ID only, never as the known module, and the dashboard shows the review's warning.
+  const knownSource = change.action === "remove" ? undefined : knownSourceCheck(change.id, source);
   return {
-    action: change.action, id: change.id, label: bundledModuleRegistry.get(change.id)?.label ?? knownModule(change.id)?.label ?? change.id,
+    action: change.action, id: change.id, label: knownSource && !knownSource.matches ? change.id : bundledModuleRegistry.get(change.id)?.label ?? knownModule(change.id)?.label ?? change.id,
+    ...(knownSource ? { knownSource } : {}),
     // Whether committing needs the trust acknowledgement: an addition or a change of source does; an update from the
     // source the selection already records does not. Commit decides this again from the selection, never from the request.
     trustRequired: trustRequired(change, previous, installed, document.modules.find((entry) => entry.id === change.id)?.follow === "stable"),
-    source: change.source ?? previous?.source ?? installed[change.id]?.source ?? null, commit: change.commit ?? null,
+    source, commit: change.commit ?? null,
     previousCommit: previous?.commit ?? installed[change.id]?.commit ?? null, official: installed[change.id]?.official === true,
     selectionSha: selection.sha, ...(reviewer ? { reviewToken: await pluginReviewToken(env, reviewer.userId, change, selection.sha) } : {}), metadata: metadata ?? null, declaredNote: undeclaredNote, trustStatement,
     // following: whether the entry would follow the module's releases after this change. follow: whether this source's
@@ -602,13 +627,14 @@ export type SkippedRelease = { tag: string; reason: string };
 /** How many of a plugin's newest stable releases are checked for one this installation can run. */
 export const compatibleReleaseSearchLimit = 5;
 const releaseCompatibilityCache = new Map<string, PluginMetadata>();
+const compatibilityKey = (source: string, commit: string, moduleId: string | null, coreVersion: string) => [source, commit, moduleId ?? "", coreVersion].join("\n");
 /**
  * Whether this installation can run a plugin release, from what the plugin declares in package.json at that commit (its
  * module contract and Core range). A commit never changes and an isolate runs one LancerLogin release, so a definite
  * answer is kept for the isolate's life; one that could not be read is asked again.
  */
 async function releaseCompatibility(source: string, commit: string, moduleId: string | null, coreVersion: string, github: ReturnType<typeof publicGitHub>): Promise<PluginMetadata> {
-  const key = [source, commit, moduleId ?? "", coreVersion].join("\n");
+  const key = compatibilityKey(source, commit, moduleId, coreVersion);
   const cached = releaseCompatibilityCache.get(key);
   if (cached) return cached;
   const metadata = await readPluginMetadata(source, commit, moduleId, coreVersion, undefined, { listMigrations: false, github });
@@ -673,8 +699,10 @@ type ReleaseIndex = { releases: Array<{ tag_name?: unknown; draft?: unknown; pre
 export const releaseIndexTtlMs = 10 * 60_000;
 const releaseIndexFailureTtlMs = 60_000;
 const releaseIndexCache = new Map<string, { expires: number; value: Promise<ReleaseIndex | null> }>();
-/** For tests: forget cached plugin release lookups. */
-export function clearPluginReleaseCache(): void { releaseIndexCache.clear(); releaseCompatibilityCache.clear(); }
+/** Whether this isolate has served Settings > Modules yet (see pluginManagementState). */
+let pluginStateServed = false;
+/** For tests: forget cached plugin release lookups. `newIsolate`: also as if this isolate had served no Settings > Modules request yet. */
+export function clearPluginReleaseCache({ newIsolate = false } = {}): void { releaseIndexCache.clear(); releaseCompatibilityCache.clear(); pluginStateServed = !newIsolate; }
 function githubRepository(source: string): { owner: string; name: string } | null {
   let url: URL;
   try { url = new URL(source); } catch { return null; }
@@ -746,14 +774,40 @@ function releaseVersionAt(index: ReleaseIndex, commit: string | undefined): stri
   const tags = index.releases.filter((release) => release.draft === false && typeof release.tag_name === "string" && pluginReleaseKind(release.tag_name) && index.tags.get(release.tag_name) === commit).map((release) => release.tag_name as string);
   return tags.sort((a, b) => compareReleaseVersions(b, a) ?? 0)[0] ?? null;
 }
-export type PluginVersionInfo = { version: string | null; latest: { tag: string; kind: "stable" | "beta"; commit: string | null } | null; latestUnavailable: boolean; updateAvailable: boolean; skipped?: SkippedRelease };
+export type PluginVersionInfo = { version: string | null; latest: { tag: string; kind: "stable" | "beta"; commit: string | null } | null; latestUnavailable: boolean; updateAvailable: boolean; latestPending?: true; skipped?: SkippedRelease };
+/**
+ * How many plugins one Settings > Modules request may look up on GitHub (ledger N54). Each GitHub request costs the
+ * Worker about 0.6 ms CPU and the first in an isolate several more: on the Free-limits test deployment the first request
+ * after a deploy, looking up four plugins with 10 requests, took 10-19 ms against the 10 ms Workers Free allows. A
+ * plugin whose lookups are cached, or already in flight, takes no slot; the others wait for the dashboard's follow-up
+ * requests, which find the earlier ones cached. One plugin needs its releases and tags (one page each under 100) and the
+ * package.json of a newer release or two: 2 to 4 GitHub requests, and at most 28 (ten pages of each list, five
+ * package.json reads and an anonymous repeat per reader when GitHub rejects the stored credential).
+ */
+export const pluginLookupsPerRequest = 1;
+/** One request's lookup slots: `admitted` are the plugin repositories it looks up; `deferred` says one had to wait. */
+export type PluginLookupGate = { left: number; admitted: Set<string>; deferred: boolean };
+export const pluginLookupGate = (slots = pluginLookupsPerRequest): PluginLookupGate => ({ left: slots, admitted: new Set(), deferred: false });
+/** Whether this request may send GitHub requests for `source`'s repository: one slot covers all of them. No gate: always. */
+function admitLookup(gate: PluginLookupGate | undefined, source: string): boolean {
+  if (!gate) return true;
+  const repository = githubRepository(source); if (!repository) return true;
+  const key = `${repository.owner}/${repository.name}`.toLowerCase();
+  if (gate.admitted.has(key)) return true;
+  if (gate.left > 0) { gate.left--; gate.admitted.add(key); return true; }
+  gate.deferred = true;
+  return false;
+}
+/** The row of a plugin whose lookup waits for a later request: shown as being checked, never as an update. */
+const pendingVersionInfo = (version: string | null): PluginVersionInfo => ({ version, latest: null, latestUnavailable: true, latestPending: true, updateAvailable: false });
 /**
  * Current and latest versions of one plugin for Settings > Modules. The latest is the newest stable release, chosen exactly
  * as the Upgrade dialog chooses it (newestPluginRelease). Any failure, another host or a private repository reports
  * latestUnavailable instead of failing the status.
  */
-export async function pluginVersionInfo(source: string, commit: string, env?: PluginSelectionEnv, moduleId: string | null = null): Promise<PluginVersionInfo> {
+export async function pluginVersionInfo(source: string, commit: string, env?: PluginSelectionEnv, moduleId: string | null = null, gate?: PluginLookupGate): Promise<PluginVersionInfo> {
   const token = lookupToken(env);
+  if (!releaseIndexCached(source) && !admitLookup(gate, source)) return pendingVersionInfo(null);
   const index = await cachedReleaseIndex(source, token);
   if (!index) return { version: null, latest: null, latestUnavailable: true, updateAvailable: false };
   const version = releaseVersionAt(index, commit);
@@ -768,6 +822,7 @@ export async function pluginVersionInfo(source: string, commit: string, env?: Pl
     let offered: ReturnType<typeof entry> = null; const github = publicGitHub(token);
     for (const release of newer.slice(0, compatibleReleaseSearchLimit)) {
       const candidate = entry(release)!;
+      if (candidate.commit && !releaseCompatibilityCache.has(compatibilityKey(source, candidate.commit, moduleId, coreVersion)) && !admitLookup(gate, source)) return pendingVersionInfo(version);
       const metadata = candidate.commit ? await releaseCompatibility(source, candidate.commit, moduleId, coreVersion, github) : undefined;
       if (metadata?.state === "incompatible") { skipped ??= { tag: candidate.tag, reason: incompatibleReason(metadata) }; continue; }
       offered = candidate; break;
@@ -780,8 +835,9 @@ export async function pluginVersionInfo(source: string, commit: string, env?: Pl
   return { version, latest, latestUnavailable: false, updateAvailable, ...(skipped ? { skipped } : {}) };
 }
 /** The release tag at a commit of a plugin repository, or null when unknown or unavailable. */
-export async function pluginVersionAt(source: string | undefined, commit: string | undefined, env?: PluginSelectionEnv): Promise<string | null> {
+export async function pluginVersionAt(source: string | undefined, commit: string | undefined, env?: PluginSelectionEnv, gate?: PluginLookupGate): Promise<string | null> {
   if (!source || !commit) return null;
+  if (!releaseIndexCached(source) && !admitLookup(gate, source)) return null;
   const index = await cachedReleaseIndex(source, lookupToken(env));
   return index ? releaseVersionAt(index, commit) : null;
 }

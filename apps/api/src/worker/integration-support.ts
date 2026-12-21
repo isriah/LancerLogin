@@ -1,4 +1,4 @@
-import { calendarCatchUp, calendarFailedRetry } from "../calendar-queue.ts";
+import { calendarCatchUp, calendarFailedRetry, discordCalendarHoldCountClear } from "../calendar-queue.ts";
 import { type D1Database } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
 import { type Env, readIntegrationSecret, requireDatabase, validEmail } from "./core.ts";
@@ -50,13 +50,21 @@ export type GoogleCalendarAuthorizationRecord = { ciphertext?: string | null; iv
 export async function googleCalendarAuthorizationRecord(env: Env): Promise<GoogleCalendarAuthorizationRecord | null> {
   return requireDatabase(env).prepare("SELECT a.ciphertext, a.iv, a.key_version AS keyVersion, a.authorized_at AS authorizedAt, a.verified_at AS verifiedAt, a.updated_at AS updatedAt, x.google_calendar_enabled AS enabled FROM installations x LEFT JOIN google_calendar_authorizations a ON a.installation_id = x.id WHERE x.id = 'primary'").first<GoogleCalendarAuthorizationRecord>();
 }
+/**
+ * Role jobs waiting for the Discord configuration (discord-label-jobs.ts: pending members carry the reason) are due at
+ * once. Run in the batch that verifies Discord, so an Admin who fixed the credentials does not wait out the hold.
+ */
+function discordLabelRoleHoldRelease(db: D1Database, now: string) {
+  return db.prepare("UPDATE discord_label_role_jobs SET next_attempt_at = ? WHERE installation_id = 'primary' AND status = 'pending' AND lease_token IS NULL AND next_attempt_at > ? AND EXISTS (SELECT 1 FROM discord_label_role_job_items i WHERE i.installation_id = 'primary' AND i.job_id = discord_label_role_jobs.id AND i.status = 'pending' AND i.last_error IS NOT NULL)").bind(now, now);
+}
 export async function markIntegrationVerified(db: D1Database, provider: IntegrationProvider, actorUserId: string | null, metadata: Record<string, unknown> = {}) {
   const now = new Date().toISOString(); await db.batch([
     db.prepare("UPDATE encrypted_integrations SET verified_at = ? WHERE installation_id = 'primary' AND provider = ?").bind(now, provider),
     db.prepare("DELETE FROM integration_verification_challenges WHERE installation_id = 'primary' AND provider = ?").bind(provider),
     // Verified: failed operations are due again (a Discord upsert beyond the 60-day horizon when its meeting comes within
     // range), and what Sync all would queue is queued here, for edits and deletes made while Discord could not take them.
-    ...(provider === "discord" ? [calendarFailedRetry(db, "discord", now), ...calendarCatchUp(db, "discord", now, actorUserId).statements] : []),
+    // Verifying also starts the count of calendar holds in a row again (ledger N7).
+    ...(provider === "discord" ? [calendarFailedRetry(db, "discord", now), ...calendarCatchUp(db, "discord", now, actorUserId).statements, discordLabelRoleHoldRelease(db, now), discordCalendarHoldCountClear(db)] : []),
     db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', ?, 'integration.verified', 'integration', ?, ?, ?)").bind(crypto.randomUUID(), actorUserId, provider, JSON.stringify(metadata), now),
   ]); return now;
 }

@@ -11,12 +11,15 @@
 //    each against the plugin's published release before the controller composes it, as the controller checks
 //    LancerLogin's own release.
 //  - The installation workflow: followOfficialReleases and followSelectionReleases resolve them when it runs.
-// Both hold the result against the commit the installation runs now, which its Worker reports on /health
-// (pluginCommits): a plugin is never composed below it, and a GitHub read that fails composes it (neverBackwards).
-// Only a new installation, where nothing is installed, falls back to the floor.
+// Both hold the result against the commit the installation runs now (installedPluginCommits): a plugin is never
+// composed below it, and the installed commit is composed again only as the floor or as a published, immutable stable
+// release, checked as any recorded release is; when GitHub cannot say, the update stops before any change
+// (neverBackwards). Only a new installation, where nothing is installed, falls back to the floor.
 // A held selection entry (no "follow") is composed at exactly its commit, and one that names an official plugin still
 // replaces LancerLogin's pin (compose-modules). Reads are public and go to api.github.com only.
 import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { compareReleaseVersions, orderedPluginReleases, parseReleaseVersion } from "../packages/shared/src/release-policy.mjs";
 import { satisfiesCoreRange } from "../packages/shared/src/module-selection.ts";
 import { supportedModuleContractVersions } from "../packages/shared/src/module-contract.ts";
@@ -46,14 +49,14 @@ export const maximumReleasePins = 40;
 export function parseOfficialPins(text) {
   if (text === null || text === undefined || text === "") return [];
   let value;
-  try { value = JSON.parse(text); } catch { throw new Error("official_plugin_pins_invalid"); }
-  if (!Array.isArray(value) || value.length > maximumReleasePins) throw new Error("official_plugin_pins_invalid");
+  try { value = JSON.parse(text); } catch { throw new Error("plugin_release_pins_invalid"); }
+  if (!Array.isArray(value) || value.length > maximumReleasePins) throw new Error("plugin_release_pins_invalid");
   const seen = new Set();
   return value.map((pin) => {
-    if (!pin || typeof pin !== "object" || Object.keys(pin).sort().join() !== "commit,id,source,tag") throw new Error("official_plugin_pins_invalid");
+    if (!pin || typeof pin !== "object" || Object.keys(pin).sort().join() !== "commit,id,source,tag") throw new Error("plugin_release_pins_invalid");
     const { id, source, commit, tag } = pin;
     if (typeof id !== "string" || id.length > 64 || !idPattern.test(id) || seen.has(id) || typeof source !== "string" || !githubRepository(source)
-      || typeof commit !== "string" || !commitPattern.test(commit) || typeof tag !== "string" || tag !== "" && !stableTag(tag)) throw new Error("official_plugin_pins_invalid");
+      || typeof commit !== "string" || !commitPattern.test(commit) || typeof tag !== "string" || tag !== "" && !stableTag(tag)) throw new Error("plugin_release_pins_invalid");
     seen.add(id);
     return { id, source, commit, tag };
   });
@@ -62,8 +65,8 @@ export function parseOfficialPins(text) {
 const api = (repository, path) => `https://api.github.com/repos/${repository.owner}/${repository.name}${path}`;
 async function packageAt(repository, commit, get) {
   const file = await get(api(repository, `/contents/package.json?ref=${commit}`));
-  if (typeof file?.content !== "string" || file.encoding !== "base64") throw new Error("official_plugin_package_unreadable");
-  try { return JSON.parse(Buffer.from(file.content, "base64").toString("utf8")); } catch { throw new Error("official_plugin_package_unreadable"); }
+  if (typeof file?.content !== "string" || file.encoding !== "base64") throw new Error("plugin_package_unreadable");
+  try { return JSON.parse(Buffer.from(file.content, "base64").toString("utf8")); } catch { throw new Error("plugin_package_unreadable"); }
 }
 /** Whether a plugin release can run on this LancerLogin, going by what its package.json declares. */
 export function releaseRunsOn(pkg, moduleId, coreVersion) {
@@ -94,13 +97,14 @@ const wording = {
   followed: { name: (id) => `Followed module ${id}`, floor: "the commit its selection entry starts from", floorVersion: "the version its selection entry starts from" },
 };
 
-/** How /health names the source a plugin was composed from without publishing it: SHA-256 of the normalised source URL, hex. */
+/** How a plugin's source is named without publishing it: SHA-256 of the normalised source URL, hex. */
 export const sourceHash = (source) => createHash("sha256").update(String(source)).digest("hex");
 /**
- * What the installation runs now, by module ID, as its Worker reports it on /health (`pluginCommits`): for each
- * composed plugin its commit, the hash of the source it was composed from (sourceHash) and, when it follows its
- * releases, the floor it was composed above. Anything that is not such a map reads as unknown, an entry that is not
- * well formed is dropped, and unknown keeps the behaviour of a new installation: nothing is known to be installed.
+ * What the installation runs now, by module ID: for each composed plugin its commit, the hash of the source it was
+ * composed from (sourceHash) and, when it follows its releases, the floor it was composed above. It comes from
+ * `pluginCommits`, either the Worker's settings (pluginCommitsFromSettings) or, for a Worker deployed before those
+ * were recorded, its /health. Anything that is not such a map reads as unknown, an entry that is not well formed is
+ * dropped, and unknown keeps the behaviour of a new installation: nothing is known to be installed.
  */
 export function installedCommits(health) {
   const value = health && typeof health === "object" ? health.pluginCommits : undefined;
@@ -108,56 +112,191 @@ export function installedCommits(health) {
   const commits = {};
   for (const [id, plugin] of Object.entries(value).slice(0, 64)) {
     if (!idPattern.test(id) || !plugin || typeof plugin !== "object" || typeof plugin.commit !== "string" || !commitPattern.test(plugin.commit) || typeof plugin.sourceHash !== "string" || !/^[0-9a-f]{64}$/.test(plugin.sourceHash)) continue;
-    commits[id] = { commit: plugin.commit, sourceHash: plugin.sourceHash, ...(typeof plugin.floor === "string" && commitPattern.test(plugin.floor) ? { floor: plugin.floor } : {}) };
+    commits[id] = { commit: plugin.commit, sourceHash: plugin.sourceHash, ...(typeof plugin.floor === "string" && commitPattern.test(plugin.floor) ? { floor: plugin.floor } : {}), ...(plugin.verified === true ? { verified: true } : {}) };
   }
   return commits;
 }
+
+/**
+ * Every composed plugin's commit, third-party and followed ones included, is recorded at deployment in the Worker's
+ * plain-text variables PLUGIN_COMMITS_1, PLUGIN_COMMITS_2 and so on, at most this many plugins each, so each stays well
+ * under Cloudflare's 5 KB limit for one variable. Only a Cloudflare credential for the account reads them, through the
+ * Worker's settings, which the update controller and the installation workflow already read. The Worker compares them
+ * with the plugins it was built with: only when they match does its public /health list just the official plugins and
+ * say `pluginCommitsRecorded: true`; otherwise (a Worker deployed without them, by provision-template.yml for instance,
+ * or with variables left from another build) /health lists every plugin, as before (apps/api/src/plugin-commits.ts).
+ */
+export const pluginCommitsVariable = "PLUGIN_COMMITS_";
+export const pluginCommitsPerVariable = 16;
+const maximumPluginCommitVariables = 9;
+/**
+ * The Worker variables recording `sources` (the composed plugins, as externalModuleSources lists them). `verified`:
+ * the composition chose each commit of a plugin that follows its releases (one with a floor) through this file's
+ * resolution, so the commit is the floor or passed the release checks; the entry then says `verified: true`, and a
+ * later update keeps it when GitHub cannot be read (neverBackwards). Only release deployments pass it.
+ */
+export function pluginCommitVariables(sources, { verified = false } = {}) {
+  const entries = Object.entries(sources ?? {}).map(([id, plugin]) => [id, { commit: plugin.commit, sourceHash: sourceHash(plugin.source), ...(plugin.floor ? { floor: plugin.floor } : {}), ...(verified && plugin.floor ? { verified: true } : {}) }]);
+  const variables = {};
+  // Always at least one variable, so an installation without plugins is told from a Worker deployed before them.
+  for (let index = 0; index === 0 || index * pluginCommitsPerVariable < entries.length; index++) {
+    if (index >= maximumPluginCommitVariables) throw new Error("plugin_commits_too_many");
+    variables[`${pluginCommitsVariable}${index + 1}`] = JSON.stringify(Object.fromEntries(entries.slice(index * pluginCommitsPerVariable, (index + 1) * pluginCommitsPerVariable)));
+  }
+  return variables;
+}
+/**
+ * `pluginCommits` as the Worker's settings record it (Cloudflare's `bindings` list), or undefined for a Worker deployed
+ * before they were recorded, or when one of the variables cannot be read: the caller then falls back to /health.
+ */
+export function pluginCommitsFromSettings(bindings) {
+  if (!Array.isArray(bindings)) return undefined;
+  const recorded = bindings.filter((binding) => typeof binding?.name === "string" && binding.name.startsWith(pluginCommitsVariable));
+  if (!recorded.some((binding) => binding.name === `${pluginCommitsVariable}1`)) return undefined;
+  const merged = {};
+  for (const binding of recorded) {
+    if (binding.type !== "plain_text" || !new RegExp(`^${pluginCommitsVariable}[1-${maximumPluginCommitVariables}]$`).test(binding.name) || typeof binding.text !== "string") return undefined;
+    let value;
+    try { value = JSON.parse(binding.text); } catch { return undefined; }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    Object.assign(merged, value);
+  }
+  return merged;
+}
+/** The plugins a composition recorded, from the generated module data file it wrote; undefined when it is not there. */
+export function composedPluginSources(text) {
+  const match = /export const externalModuleSources\b[^=]*= (\{[\s\S]*\});\s*$/.exec(String(text));
+  if (!match) return undefined;
+  try { return JSON.parse(match[1]); } catch { return undefined; }
+}
+/**
+ * Before a Worker deployment: records the composed plugins of the checkout `root` in the Wrangler configuration at
+ * `configPath` (pluginCommitVariables). A checkout without composed module data records nothing, so the next update
+ * falls back to /health rather than read an empty list as nothing installed.
+ */
+export async function recordPluginCommits(configPath, root = ".") {
+  let text;
+  try { text = await readFile(resolve(root, "apps/api/src/generated/external-module-data.ts"), "utf8"); } catch { return; }
+  const sources = composedPluginSources(text);
+  if (!sources) return;
+  const config = JSON.parse(await readFile(configPath, "utf8"));
+  for (const name of Object.keys(config.vars ?? {})) if (name.startsWith(pluginCommitsVariable)) delete config.vars[name];
+  // The release's own composition resolved every followed commit (the floor, a checked release, or a checked or
+  // verified installed commit), so each is recorded as verified.
+  config.vars = { ...config.vars, ...pluginCommitVariables(sources, { verified: true }) };
+  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+}
+
 /**
  * The installed commit that may bound an entry, and whether it is already known not to be below the entry's floor.
  * It counts only when it was composed from this entry's own source: an installation that ran the module from another
  * repository (a fork, before the selection moved it) has nothing installed as far as this entry goes, however GitHub
  * answers for that commit. It is known to be at or above the floor when it is the floor, or when the build that
- * composed it had this same floor.
+ * composed it had this same floor. `stale`: it was read from a /health that may predate the last deployment.
+ * `verified`: the deployment that composed it recorded it as the floor or a checked release (pluginCommitVariables).
  */
 function installedFor(entry, installed) {
   const plugin = installed?.[entry.id];
   if (!plugin || plugin.sourceHash !== sourceHash(entry.source)) return {};
-  return { installed: plugin.commit, floorKnown: plugin.commit === entry.commit || plugin.floor === entry.commit };
+  return { installed: plugin.commit, floorKnown: plugin.commit === entry.commit || plugin.floor === entry.commit, stale: plugin.stale === true, verified: plugin.verified === true };
 }
 const notFound = (error) => error?.status === 404;
+/** Whether `tag` is a published, immutable stable release of the repository whose tag resolves to `commit`. */
+async function releaseAt(repository, tag, commit, get) {
+  if (!stableTag(tag)) return false;
+  let release;
+  try { release = await get(api(repository, `/releases/tags/${encodeURIComponent(tag)}`)); }
+  catch (error) { if (notFound(error)) return false; throw error; }
+  if (release?.tag_name !== tag || release.draft !== false || release.prerelease !== false || release.immutable !== true) return false;
+  let resolved;
+  try { resolved = (await get(api(repository, `/commits/${encodeURIComponent(tag)}`)))?.sha; }
+  catch (error) { if (notFound(error)) return false; throw error; }
+  return resolved === commit;
+}
+/**
+ * The stable release at a commit, with the checks a recorded release gets: the tag a request recorded for it
+ * (`claimed`), then `v<version>` from its package.json (`pkg`), then the stable tags at that commit on the first page
+ * of the repository's tags, newest first, so a release whose tag is not its package.json version is still found.
+ * Undefined when none is such a release; throws when GitHub cannot say.
+ */
+async function publishedReleaseAt(repository, commit, pkg, get, claimed = undefined) {
+  const tried = new Set();
+  for (const tag of [claimed, typeof pkg?.version === "string" ? `v${pkg.version}` : undefined]) {
+    if (!stableTag(tag) || tried.has(tag)) continue;
+    tried.add(tag);
+    if (await releaseAt(repository, tag, commit, get)) return tag;
+  }
+  const tags = await get(api(repository, "/tags?per_page=100"));
+  const listed = (Array.isArray(tags) ? tags : []).filter((item) => item?.commit?.sha === commit && stableTag(item.name) && !tried.has(item.name)).map((item) => item.name).sort((a, b) => compareReleaseVersions(b, a));
+  for (const tag of listed) if (await releaseAt(repository, tag, commit, get)) return tag;
+  return undefined;
+}
 
 /**
  * A plugin is never taken backwards. `choose` decides the commit to compose as it would for a new installation (the
  * recorded or newest release, or the floor) and returns { commit, tag }; this then holds that choice against the commit
  * the installation runs, `installed`:
- *  - Any failed GitHub read for this plugin (network, rate limit, 403, 404) composes the installed commit, and says so.
- *    It never fails the update or the installation: a followed repository that was renamed, deleted or made private
- *    cannot block a LancerLogin update. A recorded release that GitHub answers for and that is not the plugin's
- *    published release still stops the update (official_plugin_pin_invalid).
  *  - A choice older than the installed commit is not composed; the installed commit is. Older goes by version (the
  *    release tag, or the commit's package.json) and, for the same version, by GitHub's comparison of the two commits;
  *    when neither settles it, the installed commit is kept.
+ *  - The installed commit is composed again only as what it is checked to be: the floor, or a published, immutable
+ *    stable release of this source whose tag resolves to it (publishedReleaseAt), the checks a recorded release gets.
+ *    One that is neither stops the run before any change (plugin_installed_unverified): composing it unchecked
+ *    or composing the older choice are both refused.
+ *  - A failed GitHub read for this plugin composes the installed commit when it was verified when it was installed:
+ *    it is the floor, or the deployment that composed it recorded it as verified (`verified`, pluginCommitVariables)
+ *    and it was composed above this same floor. Either way it must not be `stale` (see run-web-upgrade.mjs). A GitHub
+ *    outage does not block a normal update. Otherwise nothing can be compared or checked: a dashboard update
+ *    (`stopOnFailure`) stops with the provider failure, before it claims the installation; the installation workflow
+ *    stops the same way (plugin_installed_unreadable) when the installed commit is known to be at or above the floor,
+ *    and composes the floor when the floor moved since it was composed. A recorded release that GitHub answers for and
+ *    that is not the plugin's published release still stops the update (plugin_release_pin_invalid).
+ *  - An installed commit that its repository no longer holds while the repository answers is refused for good when it
+ *    would have to be composed again (plugin_installed_unverified), never reported as GitHub not answering.
  *  - The installed commit is not kept when this release cannot run it, or when it is not in this repository at all
  *    while the repository itself answers.
  *  - The floor always applies. `floorKnown` says the installed commit is known to be at or above it (installedFor);
- *    otherwise it is kept only when it is established newer than a choice that is itself at or above the floor, and a
- *    failed read stops a dashboard update (`stopOnFailure`) or, in the installation workflow, composes the floor.
+ *    otherwise it is kept only when it is established newer than a choice that is itself at or above the floor.
  * `installed` is set only for a commit composed from this entry's own source (installedFor).
  * Without an installed commit (a new installation, a module that is not installed yet, or /health unreadable) and for a
  * source that is not on github.com, the choice stands as it is.
  */
-async function neverBackwards({ entry, installed, floorKnown, coreVersion, get, log, kind, stopOnFailure = false }, choose) {
+async function neverBackwards({ entry, installed, floorKnown, stale = false, verified = false, coreVersion, get, log, kind, stopOnFailure = false }, choose) {
   const repository = githubRepository(entry.source);
   if (!installed || !repository) return choose();
   const words = wording[kind]; const name = words.name(entry.id);
+  let running;
+  // The installed commit, composed again: the floor as it is, anything else only as a checked release. `claimed`: the
+  // tag a request recorded for it, tried first.
+  const keepInstalled = async (reason, claimed = undefined) => {
+    if (installed === entry.commit) return { commit: installed };
+    if (!running) {
+      try { running = await packageAt(repository, installed, get); }
+      catch (error) {
+        if (!notFound(error)) throw error;
+        // The commit is gone while the repository answers: no later attempt can check it. A repository that is gone
+        // too is GitHub not answering for this plugin, which the failure path below handles.
+        await get(api(repository, ""));
+        log(`${name}: the installation runs ${installed}, which ${entry.source} no longer holds, so it cannot be checked or composed again, and nothing older is composed either.`);
+        throw new Error("plugin_installed_unverified");
+      }
+    }
+    const tag = await publishedReleaseAt(repository, installed, running, get, claimed);
+    if (!tag) {
+      log(`${name}: the installation runs ${installed}, which is not a published stable release of ${entry.source} and is not older than ${reason}, so it is not composed again unchecked and nothing older is composed either.`);
+      throw new Error("plugin_installed_unverified");
+    }
+    log(`${name}: the installation already runs ${tag} at ${installed}, which is not older than ${reason}; composing the installed commit.`);
+    return { commit: installed, tag };
+  };
   try {
     // The choice is never below the floor: every path to it checks that, the installed commit's included.
     const chosen = await choose();
-    if (chosen.commit === installed) return chosen;
+    // A choice with a tag passed the release checks. The installed commit chosen without one (a keep pin) has not.
+    if (chosen.commit === installed) return chosen.tag || installed === entry.commit ? { commit: chosen.commit, ...(chosen.tag ? { tag: chosen.tag } : {}) } : await keepInstalled(words.floor, chosen.claimed);
     // The version of the choice: its release tag, or what its package.json says. This read also shows that the
     // repository answers, which the next one relies on.
     const chosenVersion = chosen.tag ?? (await packageAt(repository, chosen.commit, get))?.version;
-    let running;
     try { running = await packageAt(repository, installed, get); }
     catch (error) {
       if (!notFound(error)) throw error;
@@ -175,20 +314,27 @@ async function neverBackwards({ entry, installed, floorKnown, coreVersion, get, 
     // cannot be established it is kept only if it is known to be at or above the floor; otherwise the choice stands,
     // because the floor is the commit that was reviewed (or the one the release ships with).
     if (order === -1 || status === "ahead" || floorKnown) {
-      log(`${name}: the installation already runs ${installed}, which is not older than ${chosen.tag ?? chosen.commit}; composing the installed commit.`);
-      return { commit: installed };
+      if (installed === entry.commit) log(`${name}: the installation already runs ${installed}, which is not older than ${chosen.tag ?? chosen.commit}; composing the installed commit.`);
+      return await keepInstalled(chosen.tag ?? chosen.commit);
     }
     log(`${name}: the installed commit ${installed} could not be placed against ${chosen.tag ?? chosen.commit}; composing ${chosen.commit}.`);
     return chosen;
   } catch (error) {
-    if (error?.message === "official_plugin_pin_invalid") throw error;
-    // Without GitHub nothing can be compared. The installed commit is composed when it is known to be at or above the
-    // floor. When the floor moved since it was composed, a dashboard update stops with the provider failure, before it
-    // claims the installation and with nothing changed, as it did before installed commits were known: composing the
-    // floor there could install a release older than the one the installation runs and its request recorded. The
-    // installation workflow, which has no request to retry, composes the floor, as it always did.
-    if (floorKnown) { log(`${name}: GitHub could not be read for it; composing the installed commit ${installed}.`); return { commit: installed }; }
+    if (error?.message === "plugin_release_pin_invalid" || error?.message === "plugin_installed_unverified") throw error;
+    // Without GitHub nothing can be compared, and the installed commit cannot be checked as a release now. It is
+    // composed when it was verified when it was installed: the floor, or a commit its deployment recorded as verified
+    // above this same floor. A stale /health vouches for neither.
+    if (installed === entry.commit && !stale) { log(`${name}: GitHub could not be read for it; composing the installed commit ${installed}, ${words.floor}.`); return { commit: installed }; }
+    if (verified && floorKnown && !stale) { log(`${name}: GitHub could not be read for it; composing the installed commit ${installed}, which was verified when it was installed.`); return { commit: installed }; }
+    // A dashboard update stops with the provider failure, before it claims the installation and with nothing changed:
+    // composing the installed commit unchecked, or the floor, which could be older than what runs, are both refused.
     if (stopOnFailure) throw error;
+    // The installation workflow stops the same way when the installed commit is known to be at or above the floor.
+    // When the floor moved since it was composed, it composes the floor, as it always did.
+    if (floorKnown) {
+      log(`${name}: GitHub could not be read for it, so the installed commit ${installed} cannot be checked as a release and nothing older is composed.`);
+      throw Object.assign(new Error("plugin_installed_unreadable"), { cause: error });
+    }
     log(`${name}: GitHub could not be read for it, and its floor changed since the installed commit was composed; composing ${words.floor}.`);
     return { commit: entry.commit };
   }
@@ -198,11 +344,11 @@ async function neverBackwards({ entry, installed, floorKnown, coreVersion, get, 
  * The commit to compose for one plugin of a dashboard update, before it is held against the installed commit: the pin
  * its request recorded when that pin is for this plugin's own source and is a published, immutable stable release of
  * it whose tag resolves to the pinned commit. A recorded release that is none of those throws
- * official_plugin_pin_invalid, before the update claims the installation. No pin, a pin for another source, a source
+ * plugin_release_pin_invalid, before the update claims the installation. No pin, a pin for another source, a source
  * that is not on github.com, a pin this release cannot run and a pin below the floor all choose the floor,
- * `entry.commit`. A pin for the commit the installation already runs is chosen as it is, with no read, when that commit
- * is known to be at or above the floor: nothing else about a running commit needs checking, and its release need not
- * be looked up among the repository's tags.
+ * `entry.commit`. A pin for the commit the installation already runs is chosen without a tag when that commit is known
+ * to be at or above the floor, with the recorded tag as `claimed`: neverBackwards checks it (publishedReleaseAt), by
+ * that tag first and then by its package.json version, so more than a page of tags does not hide it.
  */
 async function verifiedChoice({ entry, pin, installed, floorKnown, coreVersion, get, log, kind }) {
   const words = wording[kind]; const name = words.name(entry.id);
@@ -210,14 +356,14 @@ async function verifiedChoice({ entry, pin, installed, floorKnown, coreVersion, 
   if (!pin || !repository || pin.commit === entry.commit) return { commit: entry.commit };
   if (pin.source !== entry.source) { log(`${name}: the recorded release is for another source; composing ${words.floor}.`); return { commit: entry.commit }; }
   // Only when that commit is known to be at or above the floor; otherwise it is checked against the floor like any pin.
-  if (installed && floorKnown && pin.commit === installed) return { commit: installed };
+  if (installed && floorKnown && pin.commit === installed) return { commit: installed, ...(pin.tag ? { claimed: pin.tag } : {}) };
   // A pin without a tag keeps the installed commit: its release is the highest stable tag at exactly that commit.
   // An installed commit that is not a release (a commit an older LancerLogin shipped with) is not kept.
   const tag = pin.tag || (await get(api(repository, "/tags?per_page=100"))).filter((item) => item?.commit?.sha === pin.commit && stableTag(item.name)).map((item) => item.name).sort((a, b) => compareReleaseVersions(b, a))[0];
   if (!tag) { log(`${name}: the installed commit is not a release; composing ${words.floor}.`); return { commit: entry.commit }; }
   const release = await get(api(repository, `/releases/tags/${encodeURIComponent(tag)}`));
   const commit = (await get(api(repository, `/commits/${encodeURIComponent(tag)}`)))?.sha;
-  if (release?.tag_name !== tag || release.draft !== false || release.prerelease !== false || release.immutable !== true || commit !== pin.commit) throw new Error("official_plugin_pin_invalid");
+  if (release?.tag_name !== tag || release.draft !== false || release.prerelease !== false || release.immutable !== true || commit !== pin.commit) throw new Error("plugin_release_pin_invalid");
   // The Worker that prepared the update judged the release with its own module contracts. The release being installed
   // decides: one it cannot run is not composed, and the floor is.
   if (!releaseRunsOn(await packageAt(repository, pin.commit, get), entry.id, coreVersion)) { log(`${name}: this release cannot run ${tag}; composing ${words.floor}.`); return { commit: entry.commit }; }
@@ -279,9 +425,10 @@ async function newestChoice({ entry, coreVersion, get }) {
 }
 /**
  * The commit to compose for one plugin when no request recorded pins (the installation workflow): newestChoice, held
- * against the installed commit (neverBackwards). A plugin whose releases cannot be read keeps the commit the
- * installation runs, or, on a new installation, the floor, so a GitHub failure never blocks an installation and never
- * takes a plugin backwards.
+ * against the installed commit (neverBackwards). A plugin whose releases cannot be read is composed at its floor on a
+ * new installation, when the installation runs the floor, or when the floor moved since the installed commit was
+ * composed; one installed above the same floor stops the run before any change (plugin_installed_unreadable),
+ * so a GitHub failure never composes an unchecked commit.
  */
 async function followedCommit(options) {
   const { entry, log, kind } = options; const words = wording[kind]; const name = words.name(entry.id);

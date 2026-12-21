@@ -183,6 +183,20 @@ export async function preflightModuleGuard({ query, composed, record }) {
 }
 
 /**
+ * The same guard in the launcher's preflight phase, before npm ci and the builds. Composition has not run yet, so the
+ * module IDs are the ones the selection and the release's official list plan (compose-modules.mjs plannedModuleIds):
+ * composition composes exactly those or fails. When they cannot be read, composition refuses the build itself. The
+ * deploy phase runs preflightModuleGuard again with what was composed, since the selection or the data can change in
+ * between.
+ */
+export async function plannedModuleGuard({ selectionPath, source, query, record, log = console.log }) {
+  let composed;
+  try { composed = await (await import("./compose-modules.mjs")).plannedModuleIds({ selectionPath, officialModulesPath: resolve(source, "scripts/official-modules.json") }); }
+  catch { log("The module selection could not be read before the build, so the check for a module that would be dropped runs at the start of deploy."); return; }
+  await preflightModuleGuard({ query, composed, record });
+}
+
+/**
  * A refusal before claim that names its reason fails the unclaimed request with that code. An installed Worker from an
  * older release replaces the code of a request it fails itself with a generic one, but it never touches a failed request.
  * Only a request this run could still claim is affected: never one that is claimed, finished or bound to another run.
@@ -395,6 +409,33 @@ export function pluginCompositionEnvironment(environment) {
 }
 
 /**
+ * The commit of each plugin the installation runs, which no update composes a plugin below. `settings` are the Worker's
+ * settings as Cloudflare returns them. When /health says `pluginCommitsRecorded: true`, the Worker found its
+ * PLUGIN_COMMITS_* variables to match the plugins it was built with and lists only official plugins; every plugin is
+ * read from those variables in the settings, which belong to the live deployment, and a Worker that says so without
+ * readable variables stops the update before claim (plugin_commits_unreadable). Otherwise /health lists every plugin (a
+ * Worker deployed before the variables, or without them, as by provision-template.yml) and is read instead. /health can
+ * still be answered by the previous deployment for a while after one: when the release did not change (`sameRelease`,
+ * a module update), the release check cannot catch that, so unless /health names the deployment the settings record
+ * (DEPLOYMENT_MARKER), each commit read from it is marked stale. A stale installed commit is never composed when GitHub
+ * cannot be read; the update stops before claim instead (official-module-releases.mjs neverBackwards).
+ */
+export function installedPluginCommits(settings, health, { sameRelease = false, installedCommits, pluginCommitsFromSettings }) {
+  if (health?.pluginCommitsRecorded === true) {
+    const recorded = pluginCommitsFromSettings(settings?.bindings);
+    if (!recorded) throw new Error("plugin_commits_unreadable");
+    return installedCommits({ pluginCommits: recorded });
+  }
+  const fromHealth = installedCommits(health);
+  if (!fromHealth) return fromHealth;
+  const markers = settings?.bindings?.filter((binding) => binding?.name === "DEPLOYMENT_MARKER" && binding.type === "plain_text") ?? [];
+  const marker = markers.length === 1 ? markers[0].text : undefined;
+  const current = typeof marker === "string" && marker !== "" && health?.deployment === marker;
+  const stale = current ? false : marker !== undefined && marker !== "" ? true : sameRelease;
+  return stale ? Object.fromEntries(Object.entries(fromHealth).map(([id, plugin]) => [id, { ...plugin, stale: true }])) : fromHealth;
+}
+
+/**
  * Official plugins follow their own releases: the request records the release of each that the Worker resolved when the
  * update was prepared. Returns the path of this release's official list with those commits, each verified against the
  * plugin's published release, or undefined when the request recorded none (the shipped commits are composed).
@@ -530,7 +571,7 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
       const health = await jsonGet(`${context.apiUrl}/health`);
       if (!request || health.releaseVersion !== request.previous_version || health.ok !== true) throw new Error("installed_release_mismatch");
       // The commit of each plugin the installation runs: no update composes a plugin below it (official-module-releases.mjs).
-      installedPlugins = (await import("./official-module-releases.mjs")).installedCommits(health);
+      installedPlugins = installedPluginCommits(settings, health, { sameRelease, ...(await import("./official-module-releases.mjs")) });
       const currentPages = await jsonGet(`${context.dashboardUrl}/__lancerlogin-release`);
       const currentProxy = await jsonGet(`${context.dashboardUrl}/api/health`);
       if (currentPages.releaseVersion !== health.releaseVersion || currentProxy.releaseVersion !== health.releaseVersion || currentProxy.ok !== true) throw new Error("installed_pages_release_mismatch");
@@ -545,13 +586,15 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
   return {
     /**
      * The launcher's preflight phase: every check above, the request's plugin selection (a changed selection fails the
-     * unclaimed request, as preflight does), and the plugin releases the request recorded (official plugins and the
-     * selection's followed entries), written for the build phase. Claims nothing.
+     * unclaimed request, as preflight does), a module in use that the selection would drop (refused the same way, before
+     * the build), and the plugin releases the request recorded (official plugins and the selection's followed entries),
+     * written for the build phase. Claims nothing.
      */
     async inspect() {
       const request = await inspect();
       try { await verifyPinnedSelection(request.module_selection_sha, selection); }
       catch (error) { if (error.message === "module_selection_changed") await refuse("module_selection_preflight"); throw error; }
+      await plannedModuleGuard({ selectionPath: selection, source, query: async (text, params = []) => (await sql(text, params))[0]?.results ?? [], record: refuse });
       return {
         officialModulesPath: await officialListForRequest({ pinsJson: request.official_pins_json, source, directory: dirname(configPath), installed: installedPlugins }),
         followedModulesPath: await followedListForRequest({ pinsJson: request.official_pins_json, selectionPath: selection, source, directory: dirname(configPath), installed: installedPlugins }),
@@ -594,7 +637,8 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
         await writePagesOutput(resolve(source, "apps/dashboard/dist"), context.apiUrl, context.tag.slice(1));
         return;
       }
-      await wrangler(["deploy", "--dry-run", "--outdir", ".provision/api-build"]);
+      // Wrangler resolves a relative --outdir from the --config file's folder, so the path is passed absolute (see launch.mjs).
+      await wrangler(["deploy", "--dry-run", "--outdir", resolve(source, ".provision/api-build")]);
       await command(process.platform === "win32" ? "npm.cmd" : "npm", ["--workspace", "@lancerlogin/dashboard", "run", "build"], source, { ...processEnvironment, VITE_API_BASE_URL: "/api" });
       await writePagesOutput(resolve(source, "apps/dashboard/dist"), context.apiUrl, context.tag.slice(1));
     },
@@ -622,7 +666,11 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
         putSecret: (name, value) => wrangler(["secret", "put", name], { input: value }),
       });
     },
-    async deployApi() { await wrangler(["deploy", "--message", `Web update ${context.requestId}`]); },
+    async deployApi() {
+      // Every composed plugin's commit goes into the Worker's settings, where the next update reads it (installedPluginCommits).
+      await (await import("./official-module-releases.mjs")).recordPluginCommits(configPath, source);
+      await wrangler(["deploy", "--message", `Web update ${context.requestId}`]);
+    },
     async deployPages() {
       // Migrations and the Worker are already live, so a refused binding must not fail the update: the proxy falls back to
       // fetch, as before, and per-client sign-in limits stay shared until a later update adds it.
@@ -680,21 +728,23 @@ export const upgradeHelp = {
   dispatch_credential_rejected: "The GitHub token for dashboard updates has expired or been revoked: create a new fine-grained token, replace LANCERLOGIN_WEB_UPDATE_TOKEN, then run Refresh web update credential.",
   dispatch_credential_access_denied: "LANCERLOGIN_WEB_UPDATE_TOKEN cannot read this repository: give the fine-grained token access to this repository with Actions: Read and write, run Refresh web update credential, then start the update again.",
   dispatch_credential_expiry_required: "The GitHub token for dashboard updates expires within two hours: create a new fine-grained token, replace LANCERLOGIN_WEB_UPDATE_TOKEN, run Refresh web update credential, then start the update again.",
-  token_expiration_unreadable: "GitHub reported the dashboard update token's expiry in an unexpected format: start the update again later, and report it if it persists.",
+  token_expiration_unreadable: "GitHub reported the token's expiry in an unexpected format: start the update again later, and report it if it persists.",
   official_release_required: "The requested release is not a published official LancerLogin release on the installation's update track: start the update again from the dashboard.",
   complete_release_required: "The requested release is missing its kiosk and installer assets: wait for the release to finish publishing, then start the update again.",
   release_commit_mismatch: "The requested release tag no longer points at the commit the dashboard pinned: start the update again from the dashboard.",
   provider_request_failed: "GitHub did not answer the official release check, even after retrying for about 30 seconds. Nothing changed: start the update again from the dashboard in a few minutes.",
-  official_plugin_pins_invalid: "The update request's record of module releases could not be read. Nothing changed: start the update again from the dashboard.",
-  official_plugin_pin_invalid: "A module release recorded for this update is not a published stable release of that module. Nothing changed: start the update again from the dashboard, which looks the release up again.",
-  official_plugin_package_unreadable: "A module's package.json could not be read from GitHub. Nothing changed: start the update again from the dashboard.",
+  plugin_release_pins_invalid: "The update request's record of module releases could not be read. Nothing changed: start the update again from the dashboard.",
+  plugin_release_pin_invalid: "A module release recorded for this update is not a published stable release of that module. Nothing changed: start the update again from the dashboard, which looks the release up again.",
+  plugin_package_unreadable: "A module's package.json could not be read from GitHub. Nothing changed: start the update again from the dashboard.",
+  plugin_commits_unreadable: "The Worker reports that its settings record the plugin commits it runs, but they could not be read from its Cloudflare settings, so nothing changed. Wait a minute for a deployment to settle, then start the update again; if it persists, run Install or upgrade LancerLogin with the operation upgrade.",
+  plugin_installed_unverified: "The installation runs a commit of a module, named in the log above, that is not a published stable release of its repository (or that the repository no longer holds) and is newer than the release this update would install. It is not installed again unchecked, and the older release would take the module backwards, so nothing changed. Publish a release of that commit, or hold the module at a commit in lancerlogin.modules.json, then start the update again.",
   request_not_claimable: "This run can no longer claim its update request, which already ended or belongs to another run, so nothing was deployed. Re-running a workflow run never retries an update: select Apply changes, or start the update again, in the dashboard, which prepares a new request.",
 };
-/** The dashboard update token's expiry, checked before claim. The token never reaches Wrangler, composition or the IO adapter. */
+/** The GitHub token's expiry, checked before claim. The token never reaches Wrangler, composition or the IO adapter. */
 async function checkControllerCredential(context, token) {
   const credential = await verifyControllerCredential({ ...context, UPDATE_REPOSITORY: context.repository, LANCERLOGIN_WEB_UPDATE_TOKEN: token });
   if (!credential.configured) console.log(warningAnnotation("dispatch_credential_unchecked", "LANCERLOGIN_WEB_UPDATE_TOKEN is not available to this workflow, so its expiry was not checked. Keep the production environment secret set to the token the dashboard uses."));
-  else console.log(credential.expiresAt ? `The dashboard update token expires ${credential.expiresAt}.` : "The dashboard update token has no expiration date.");
+  else console.log(credential.expiresAt ? `The GitHub token expires ${credential.expiresAt}.` : "The GitHub token has no expiration date.");
 }
 /** Claims the request and runs the update to its verified end, releasing an unchanged installation when the run is cancelled. */
 async function runClaimedUpgrade(context, io) {

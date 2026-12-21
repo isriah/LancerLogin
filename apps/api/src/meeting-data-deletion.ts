@@ -18,9 +18,10 @@ export const meetingDataDeletedAction = "meeting.data_deleted";
 // kiosk scan diagnostics keyed by kiosk event, which prune themselves.
 const meetingDataTables = ["attendance_events", "attendance_corrections", "discord_attendance_contests", "discord_anomaly_reports"] as const;
 
-// A notice whose messages are still in Discord: delivered and not yet deleted there. The notice job finds the messages
-// to delete through this row and its recipients, so they stay until it has removed them (purgedNoticeCleanup).
-const liveNotice = "n.status = 'delivered' AND n.message_id IS NOT NULL AND n.deleted_at IS NULL";
+// A notice whose messages are still in Discord: one was posted and not yet deleted there, whatever the notice's status. A
+// long notice that failed after its first message is `failed` or `pending` with a message (N25). The notice job finds
+// the messages to delete through this row and its recipients, so they stay until it has removed them (purgedNoticeCleanup).
+const liveNotice = "n.message_id IS NOT NULL AND n.deleted_at IS NULL";
 const hasLiveNotice = (table: string, extra = "") => `EXISTS (SELECT 1 FROM discord_attendance_notifications n WHERE n.installation_id = 'primary' AND n.meeting_id = ${table}.meeting_id AND ${liveNotice}${extra})`;
 // The notice job only deletes messages in the channel Discord is configured for now.
 const reachable = " AND (n.channel_id IS NULL OR n.channel_id = ?)";

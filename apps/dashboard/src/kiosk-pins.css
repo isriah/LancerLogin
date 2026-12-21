@@ -73,3 +73,7 @@
   .kiosk-pin-request { align-items: stretch; flex-direction: column; }
   .kiosk-pin-request-actions .ui-button,.kiosk-pin-actions .ui-button,.kiosk-pin-lockout-form > button { flex: 1 1 auto; justify-self: stretch; }
 }
+/* Manage kiosk > Fingerprint links to review: the PIN requests card's layout, with the reader slot as a small pill. */
+.kiosk-fingerprint-slot { display: inline-block; min-width: 4.2rem; margin-right: var(--space-2); padding: 0 var(--space-2); border: 1px solid var(--ui-border); border-radius: var(--radius-pill); color: var(--ui-text-muted); font-size: var(--text-caption); font-weight: 700; text-align: center; }
+.kiosk-fingerprint-links .kiosk-pin-request-member small.kiosk-fingerprint-link-pending { color: var(--ui-warning); }
+.kiosk-fingerprint-links .kiosk-pin-request-member small.kiosk-fingerprint-link-failed { color: var(--ui-error); }

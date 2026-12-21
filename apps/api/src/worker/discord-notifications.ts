@@ -107,20 +107,46 @@ function discordAttendancePayload(meeting: { id: string; title: string }, member
     components: [{ type: 1, components: [{ type: 2, style: 2, label: "Contest absence", custom_id: `lancerlogin-attendance:${meeting.id}` }] }],
   };
 }
-function discordAttendanceChunks(meeting: { id: string; title: string }, members: DiscordAttendanceMember[]): DiscordAttendanceMember[][] {
+/** The message sent by hand while attendance is still open (N35): who hasn't checked in yet, with no contest button. */
+function discordCheckInReminderPayload(meeting: { id: string; title: string }, members: DiscordAttendanceMember[]) {
+  const userIds = members.map((member) => member.discordUserId);
+  return {
+    content: `These members haven't checked in yet for **${meeting.title}**: ${userIds.map((id) => `<@${id}>`).join(" ")}\nIf you're here, check in at the kiosk.`,
+    allowed_mentions: { parse: [], users: userIds },
+  };
+}
+type DiscordAttendancePayload = (meeting: { id: string; title: string }, members: DiscordAttendanceMember[]) => { content: string };
+function discordAttendanceChunks(meeting: { id: string; title: string }, members: DiscordAttendanceMember[], payloadFor: DiscordAttendancePayload = discordAttendancePayload): DiscordAttendanceMember[][] {
   const chunks: DiscordAttendanceMember[][] = [];
   let current: DiscordAttendanceMember[] = [];
   for (const member of members) {
     const candidate = [...current, member];
-    if (candidate.length > DISCORD_ALLOWED_MENTION_LIMIT || discordAttendancePayload(meeting, candidate).content.length > DISCORD_MESSAGE_CONTENT_LIMIT) {
+    if (candidate.length > DISCORD_ALLOWED_MENTION_LIMIT || payloadFor(meeting, candidate).content.length > DISCORD_MESSAGE_CONTENT_LIMIT) {
       if (!current.length) throw new HttpError(500, "Discord attendance notice text leaves no room for a member mention");
       chunks.push(current);
       current = [member];
-      if (discordAttendancePayload(meeting, current).content.length > DISCORD_MESSAGE_CONTENT_LIMIT) throw new HttpError(500, "Discord attendance notice text leaves no room for a member mention");
+      if (payloadFor(meeting, current).content.length > DISCORD_MESSAGE_CONTENT_LIMIT) throw new HttpError(500, "Discord attendance notice text leaves no room for a member mention");
     } else current = candidate;
   }
   if (current.length) chunks.push(current);
   return chunks;
+}
+/**
+ * A check-in reminder sent by hand before attendance closes (N35). It names the linked members the meeting is required
+ * for who haven't checked in, and is a snapshot: it is never edited, it opens no thread and offers no contest, and it
+ * leaves `discord_attendance_notifications` alone, so the notice at the close still posts with the final list.
+ */
+export async function sendDiscordCheckInReminder(env: Env, meeting: { id: string; title: string }, actor: Principal): Promise<{ posted: boolean; reminder: true; linkedMissingCount: number; messageId?: string }> {
+  const config = await discordConfiguration(env); const db = requireDatabase(env);
+  const members = await linkedAbsentMembers(db, meeting.id);
+  if (!members.length) return { posted: false, reminder: true, linkedMissingCount: 0 };
+  let messageId: string | undefined;
+  for (const chunk of discordAttendanceChunks(meeting, members, discordCheckInReminderPayload)) {
+    const { body } = await discordRequest(config, `/channels/${encodeURIComponent(config.channelId)}/messages`, { method: "POST", body: JSON.stringify(discordCheckInReminderPayload(meeting, chunk)) });
+    messageId ??= String(body.id ?? "") || undefined;
+  }
+  await writeAudit(db, actor, "discord.check_in_reminder_sent", "meeting", meeting.id, { linkedMissingCount: members.length, ...(messageId ? { messageId } : {}), manual: true });
+  return { posted: true, reminder: true, linkedMissingCount: members.length, ...(messageId ? { messageId } : {}) };
 }
 /**
  * How long after its last attempt a failed Discord notice or anomaly report may be tried again: the calendar operations'
@@ -139,6 +165,8 @@ function discordDeliveryRetryDue(attempts: number | null | undefined, updatedAt:
  * takes it up again; the recipients already recorded for its delivery are not mentioned twice.
  */
 const DISCORD_ATTENDANCE_PENDING_STALE_MS = 10 * 60_000;
+/** The meeting bound last is still there and not deleted: a notice's records are written only then (N24). */
+const liveMeeting = "EXISTS (SELECT 1 FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL)";
 export async function sendDiscordAttendanceNotification(env: Env, meeting: { id: string; title: string }, options: { force?: boolean; actor?: Principal; contestWindowHours?: number } = {}): Promise<{ posted: boolean; duplicate?: boolean; linkedMissingCount: number; messageId?: string }> {
   const config = await discordConfiguration(env); const db = requireDatabase(env); const now = new Date().toISOString();
   const existing = await db.prepare("SELECT status, message_id AS messageId, attempts, delivery_id AS deliveryId FROM discord_attendance_notifications WHERE installation_id = 'primary' AND meeting_id = ?").bind(meeting.id).first<{ status: string; messageId?: string; attempts: number; deliveryId?: string }>();
@@ -167,17 +195,27 @@ export async function sendDiscordAttendanceNotification(env: Env, meeting: { id:
       const chunkMessageId = String(body.id ?? "");
       if (!chunkMessageId) throw new HttpError(502, "Discord did not return a message identifier");
       const deliveredAt = new Date().toISOString();
-      await db.batch([
-        ...chunk.map((member) => db.prepare("INSERT OR IGNORE INTO discord_attendance_recipients (installation_id, meeting_id, member_id, discord_user_id, message_id, delivered_at, delivery_id) VALUES ('primary', ?, ?, ?, ?, ?, ?)").bind(meeting.id, member.id, member.discordUserId, chunkMessageId, deliveredAt, deliveryId)),
-        db.prepare("UPDATE discord_attendance_notifications SET message_id = COALESCE(message_id, ?), channel_id = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND delivery_id = ?").bind(chunkMessageId, config.channelId, deliveredAt, meeting.id, deliveryId),
+      // Recorded only while the meeting is still live, so a meeting deleted (or its data deleted) during the send gets no
+      // records nothing would clean. The notice's update says whether the message was recorded.
+      const [recorded] = await db.batch([
+        db.prepare(`UPDATE discord_attendance_notifications SET message_id = COALESCE(message_id, ?), channel_id = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND delivery_id = ? AND ${liveMeeting}`).bind(chunkMessageId, config.channelId, deliveredAt, meeting.id, deliveryId, meeting.id),
+        ...chunk.map((member) => db.prepare(`INSERT OR IGNORE INTO discord_attendance_recipients (installation_id, meeting_id, member_id, discord_user_id, message_id, delivered_at, delivery_id) SELECT 'primary', ?, ?, ?, ?, ?, ? WHERE ${liveMeeting}`).bind(meeting.id, member.id, member.discordUserId, chunkMessageId, deliveredAt, deliveryId, meeting.id)),
       ]);
+      if ((recorded?.meta?.changes ?? 1) < 1) {
+        // The meeting went away after this send began: take back the message just posted, which no record points to. The
+        // ones posted before it were recorded while the meeting was live, so the notice job removes them (expireDiscordAttendanceNotifications).
+        try { await discordRequest(config, `/channels/${encodeURIComponent(config.channelId)}/messages/${encodeURIComponent(chunkMessageId)}`, { method: "DELETE" }); } catch (error) { if (error instanceof SchedulerBudgetError) throw error; }
+        throw new HttpError(409, "The meeting was deleted while its absence notice was being sent");
+      }
       messageId ??= chunkMessageId;
     }
     if (!messageId) throw new HttpError(502, "Discord attendance delivery has no tracked message identifier");
     // The scheduled job has already read the contest window with its other settings.
     const contestWindowHours = options.contestWindowHours ?? (await db.prepare("SELECT discord_contest_window_hours AS contestWindowHours FROM organization_settings WHERE installation_id = 'primary'").first<{ contestWindowHours?: number }>())?.contestWindowHours ?? 24;
     const expiresAt = new Date(Date.parse(now) + contestWindowHours * 3_600_000).toISOString();
-    await db.prepare("UPDATE discord_attendance_notifications SET status = 'delivered', message_id = ?, channel_id = ?, expires_at = ?, deleted_at = NULL, thread_created_at = NULL, processed_at = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND delivery_id = ?").bind(messageId, config.channelId, expiresAt, now, now, meeting.id, deliveryId).run();
+    // A meeting deleted since its last message leaves the notice unfinished, for the notice job to remove now rather than at the expiry.
+    const done = await db.prepare(`UPDATE discord_attendance_notifications SET status = 'delivered', message_id = ?, channel_id = ?, expires_at = ?, deleted_at = NULL, thread_created_at = NULL, processed_at = ?, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND delivery_id = ? AND ${liveMeeting}`).bind(messageId, config.channelId, expiresAt, now, now, meeting.id, deliveryId, meeting.id).run();
+    if ((done.meta?.changes ?? 1) < 1) throw new HttpError(409, "The meeting was deleted while its absence notice was being sent");
     try { await createDiscordAttendanceThread(db, config, { meetingId: meeting.id, messageId, channelId: config.channelId, title: meeting.title }); } catch { /* The delivered notice remains tracked for a scheduled thread retry. */ }
     if (options.actor) await writeAudit(db, options.actor, "discord.missing_notified", "meeting", meeting.id, { linkedMissingCount: members.length, messageId, manual: true });
     return { posted: true, linkedMissingCount: members.length, messageId };
@@ -229,28 +267,42 @@ async function retryDiscordAttendanceThreads(env: Env, config: Record<string, st
 }
 async function expireDiscordAttendanceNotifications(env: Env, config: Record<string, string>, contestWindowHours: number, now: number): Promise<void> {
   const db = requireDatabase(env);
-  const delivered = await db.prepare("SELECT meeting_id AS meetingId, message_id AS messageId, channel_id AS channelId, processed_at AS processedAt, expires_at AS expiresAt, delivery_id AS deliveryId FROM discord_attendance_notifications WHERE installation_id = 'primary' AND status = 'delivered' AND message_id IS NOT NULL AND deleted_at IS NULL").all<{ meetingId: string; messageId: string; channelId?: string; processedAt?: string; expiresAt?: string; deliveryId?: string }>();
+  // Delivered notices, and unfinished ones (`pending` or `failed` after posting some of their messages) whose meeting was
+  // deleted: those will never be finished, so their messages go now (N25). A send still running for a deleted meeting
+  // records nothing more (sendDiscordAttendanceNotification), so what this reads is all that send left recorded.
+  const delivered = await db.prepare("SELECT meeting_id AS meetingId, message_id AS messageId, channel_id AS channelId, processed_at AS processedAt, expires_at AS expiresAt, delivery_id AS deliveryId, status <> 'delivered' AS unfinished FROM discord_attendance_notifications WHERE installation_id = 'primary' AND status IN ('delivered', 'pending', 'failed') AND message_id IS NOT NULL AND deleted_at IS NULL AND (status = 'delivered' OR NOT EXISTS (SELECT 1 FROM meetings m WHERE m.installation_id = 'primary' AND m.id = discord_attendance_notifications.meeting_id AND m.deleted_at IS NULL))").all<{ meetingId: string; messageId: string; channelId?: string; processedAt?: string; expiresAt?: string; deliveryId?: string; unfinished?: number }>();
   let attempted = 0;
   for (const notice of delivered.results ?? []) {
-    const expiry = notice.expiresAt ? Date.parse(notice.expiresAt) : Date.parse(notice.processedAt ?? "") + contestWindowHours * 3_600_000;
+    const expiry = notice.unfinished ? now : notice.expiresAt ? Date.parse(notice.expiresAt) : Date.parse(notice.processedAt ?? "") + contestWindowHours * 3_600_000;
     if (!Number.isFinite(expiry) || expiry > now || notice.channelId && notice.channelId !== config.channelId) continue;
     if (attempted >= DISCORD_ATTENDANCE_EXPIRIES_PER_PASS || !passAllows(env, DISCORD_ATTENDANCE_EXPIRY_COST)) break;
     attempted += 1;
-    if (!(await deleteDiscordAttendanceMessages(db, config, notice))) continue;
+    // An unfinished notice never got a question thread: that is created only once the notice is delivered.
+    if (!(await deleteDiscordAttendanceMessages(db, config, notice, !notice.unfinished))) continue;
+    if (notice.unfinished) {
+      // Its records go with its messages, as a withdrawn notice's do (retractDiscordAttendanceNotices): if the meeting is
+      // restored, the scheduler posts a fresh notice instead of resuming one whose messages are gone.
+      await db.batch([
+        db.prepare("DELETE FROM discord_attendance_recipients WHERE installation_id = 'primary' AND meeting_id = ? AND delivery_id IS ?").bind(notice.meetingId, notice.deliveryId ?? null),
+        db.prepare("DELETE FROM discord_attendance_notifications WHERE installation_id = 'primary' AND meeting_id = ? AND message_id = ?").bind(notice.meetingId, notice.messageId),
+        ...purgedNoticeCleanup(db, notice.meetingId),
+      ]);
+      continue;
+    }
     const deletedAt = new Date(now).toISOString();
     // One batch: mark the notice deleted, then, when the meeting's data was deleted, drop the notice's records as well.
     await db.batch([db.prepare("UPDATE discord_attendance_notifications SET deleted_at = ?, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND message_id = ?").bind(deletedAt, deletedAt, notice.meetingId, notice.messageId), ...purgedNoticeCleanup(db, notice.meetingId)]);
   }
 }
-// Deletes every chunk of a delivered notice and its question thread. A refused deletion is recorded on the notice and reported as false.
-async function deleteDiscordAttendanceMessages(db: D1Database, config: Record<string, string>, notice: { meetingId: string; messageId: string; deliveryId?: string }): Promise<boolean> {
+// Deletes every chunk of a notice and, when it has one, its question thread. A refused deletion is recorded on the notice and reported as false.
+async function deleteDiscordAttendanceMessages(db: D1Database, config: Record<string, string>, notice: { meetingId: string; messageId: string; deliveryId?: string }, thread = true): Promise<boolean> {
   const messageIds = new Set([notice.messageId]);
   if (notice.deliveryId) {
     const chunks = await db.prepare("SELECT DISTINCT message_id AS messageId FROM discord_attendance_recipients WHERE installation_id = 'primary' AND meeting_id = ? AND delivery_id = ?").bind(notice.meetingId, notice.deliveryId).all<{ messageId: string }>();
     for (const chunk of chunks.results ?? []) messageIds.add(chunk.messageId);
   }
   // Discord keeps a thread when its starter message is deleted. The thread's ID is the starter message ID.
-  const paths = [...[...messageIds].map((messageId) => `/channels/${encodeURIComponent(config.channelId)}/messages/${encodeURIComponent(messageId)}`), `/channels/${encodeURIComponent(notice.messageId)}`];
+  const paths = [...[...messageIds].map((messageId) => `/channels/${encodeURIComponent(config.channelId)}/messages/${encodeURIComponent(messageId)}`), ...(thread ? [`/channels/${encodeURIComponent(notice.messageId)}`] : [])];
   let failed = false;
   for (const path of paths) {
     try {

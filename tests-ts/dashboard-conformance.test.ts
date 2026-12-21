@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { access, readdir, readFile } from "node:fs/promises";
 import { stylesheetRules } from "./fixtures/stylesheet-rules.ts";
+import { readBrowserGroupManifest } from "../scripts/browser-groups.mjs";
 import { dashboardConformanceMatrix, dashboardConformanceReferences, dashboardModuleScope, dashboardModuleStylesheets } from "../apps/dashboard/src/design-conformance.ts";
 
 test("dashboard conformance inventory assigns every governed surface to 01-authentication through 06-convergence", () => {
@@ -24,7 +25,13 @@ test("dashboard conformance inventory assigns every governed surface to 01-authe
 
 test("every governed surface names executable rendered conformance coverage", async () => {
   const specs = new Set(dashboardConformanceMatrix.flatMap(({ browserSpecs }) => browserSpecs));
-  for (const spec of specs) await access(`tests-browser/${spec}`);
+  // A plugin's own specs (the Outreach pages') come from its core-tests/ and exist only in a composed run; tests-browser/groups.json
+  // names the plugin that supplies each one, and the composed plugin group fails when it does not.
+  const { specs: groups } = readBrowserGroupManifest();
+  for (const spec of specs) {
+    if (groups[spec]?.overlay) assert.equal(groups[spec].group, "plugin", `${spec} is supplied by the ${groups[spec].overlay} plugin and runs in the plugin group`);
+    else await access(`tests-browser/${spec}`);
+  }
 });
 
 test("dashboard conformance inventory pins the required reference combinations", () => {

@@ -45,6 +45,7 @@ const codeExtensions = new Set([".ts", ".tsx", ".mts", ".mjs", ".js", ".cjs", ".
 // suite itself changed.
 export const slowTests = new Set([
   "tests/kiosk-poll-service.test.mjs",
+  "tests/kiosk-member-id-change-service.test.mjs",
   "tests/kiosk-operator-service.test.mjs",
   "tests/web-updates-workerd.test.mjs",
   "tests-ts/module-composition.test.ts",
@@ -59,8 +60,9 @@ export const deviceTests = new Set(["tests/kiosk-artifacts.test.mjs"]);
 const compositionTest = "tests-ts/module-composition.test.ts";
 const compositionFiles = [/^scripts\/(?:official|known)-modules\.json$/, /^tests\/fixtures\/[^/]+\.modules\.json$/, /^module-tests\/[^/]+\.json$/, /^scripts\/(?:compose-modules|test-plugin-sources|plugin-core-tests)\.mjs$/];
 export const isCompositionFile = (path) => compositionFiles.some((pattern) => pattern.test(path));
-// Plugin module IDs with the selection each composes (module-tests/<id>.json pluginSelection); main reads the manifests.
-export const pluginModules = { "hour-tracking": "tests/fixtures/official.modules.json", carpool: "tests/fixtures/carpool.modules.json" };
+// Plugin module IDs with the selection each composes (module-tests/<id>.json pluginSelection); main adds the manifests'.
+// Outreach's, Carpool's and Guest Visits' manifests are carried by their plugins (core-tests/) and overlaid by their gates, so they are listed here.
+export const pluginModules = { "hour-tracking": "tests/fixtures/official.modules.json", carpool: "tests/fixtures/carpool.modules.json", visits: "tests/fixtures/visits.modules.json" };
 /** The plugin modules whose fast gate a changed path affects. */
 export function affectedPlugins(path, plugins = pluginModules) {
   if (!isCompositionFile(path)) return [];
@@ -69,13 +71,19 @@ export function affectedPlugins(path, plugins = pluginModules) {
   const manifest = /^module-tests\/([^/]+)\.json$/.exec(path)?.[1];
   return manifest ? ids.filter((id) => id === manifest) : ids;
 }
+// Suites that guard a whole folder by reading its source text (the UI control inventory, source-pattern rules, the
+// migration list the Worker update applies). Their reads are computed, so no closure or text reference reaches a file
+// they have never named, such as a new control or migration. A change matching a rule runs them, slow ones included.
+export const folderRules = [
+  { label: "apps/dashboard/src/**/*.tsx", pattern: /^apps\/dashboard\/src\/.+\.tsx$/, tests: ["tests-ts/ui-control-inventory.test.ts", "tests-ts/time-field-tab.test.ts", "tests/dashboard-shell.test.mjs"] },
+  { label: "apps/api/migrations/** or apps/api/src/web-updates.ts", pattern: /^apps\/api\/(?:migrations\/.+|src\/web-updates\.ts)$/, tests: ["tests/web-updates-workerd.test.mjs", "tests/web-upgrade.test.mjs"] },
+];
 // Run when a change maps to no test, or touches root build files. Kept small: these cover the module platform,
 // dashboard conformance and the test runners themselves in well under a minute.
 export const defaultTests = [
   "tests/web-test-runner.test.mjs",
   "tests/check-quick.test.mjs",
   "tests-ts/module-platform.test.ts",
-  "tests-ts/outreach-module-platform.test.ts",
   "tests-ts/dashboard-conformance.test.ts",
 ];
 
@@ -310,6 +318,8 @@ export function selectQuickChecks({ changes, tests, closures = new Map(), covers
     const textual = (codeExtensions.has(extname(path)) || path.endsWith(".md")) && path.includes("/");
     const keys = textual ? referenceKeys(path) : [];
     let matched = false;
+    // --all already selects every fast test and reports the slow ones; the rules would only change what it runs.
+    if (!all) for (const rule of folderRules) if (rule.pattern.test(path)) for (const file of rule.tests) if (tests.has(file)) { select(file, `${path} matches the folder rule ${rule.label}`, true); matched = true; }
     // Browser specs are not run here, but adding, removing or changing one must keep the release-gate group manifest
     // (tests-browser/groups.json) complete and correct.
     if (browserSpec.test(path) && tests.has(browserGroupsTest)) { select(browserGroupsTest, `${path} must keep its browser group`); matched = true; }
@@ -359,6 +369,25 @@ export function explainPath(path, { tests, closures, headers }) {
     if (reasons.length) lines.push(`  ${file}`, ...reasons.map((reason) => `      ${reason}`));
   }
   return lines;
+}
+
+/**
+ * Browser specs never run here, and they quote the dashboard's text rather than import it, so no rule can map a changed
+ * message to them. As a hint only: the specs that mention a changed dashboard source file's base name (six characters or
+ * more, as for test helpers), with the command to run them.
+ * @param {string[]} changes repository-relative changed paths
+ * @param {Map<string, string>} specs each tests-browser/*.spec.ts and its source text
+ */
+export function browserSpecHint(changes, specs) {
+  const baseNames = [...new Set(changes.filter((path) => /^apps\/dashboard\/src\/.+\.tsx?$/.test(path)).map((path) => basename(path, extname(path))))].filter((name) => name.length >= 6);
+  const matching = [...specs].filter(([, source]) => baseNames.some((name) => source.includes(name))).map(([file]) => file).sort();
+  return matching.length ? { specs: matching, command: `npm run test:browser -- ${matching.join(" ")}` } : undefined;
+}
+
+function discoverBrowserSpecs(root) {
+  const directory = join(root, "tests-browser");
+  if (!existsSync(directory)) return new Map();
+  return new Map(readdirSync(directory).filter((name) => name.endsWith(".spec.ts")).map((name) => [`tests-browser/${name}`, readFileSync(join(directory, name), "utf8")]));
 }
 
 export function discoverFastTests(root = rootDirectory) {
@@ -486,7 +515,7 @@ export async function main(args, root = rootDirectory) {
   const graph = walk ? buildTestClosures((path) => { try { return readFileSync(join(root, path), "utf8"); } catch { return undefined; } },
     () => git(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean)) : undefined;
   const walkSeconds = (Date.now() - walkStarted) / 1000;
-  const plan = selectQuickChecks({ changes: changes.paths, tests, closures: graph?.closures, covers: graph?.covers, plugins: pluginManifests(root), exists: (path) => existsSync(join(root, path)), allTypecheck: options.allTypecheck, all: options.all, selection: options.selection });
+  const plan = selectQuickChecks({ changes: changes.paths, tests, closures: graph?.closures, covers: graph?.covers, plugins: { ...pluginModules, ...pluginManifests(root) }, exists: (path) => existsSync(join(root, path)), allTypecheck: options.allTypecheck, all: options.all, selection: options.selection });
   printPlan(plan, base, changes);
   if (options.selection === "text") console.log("\nText-match selection: no import closures, covers headers or module gates (the local check and pre-push hook use them).");
   else console.log(`\nImport closures of ${graph.closures.size} tests over ${graph.files.size} files took ${walkSeconds.toFixed(2)}s.`);
@@ -494,7 +523,9 @@ export async function main(args, root = rootDirectory) {
     const lines = explainPath(options.why, { tests, ...graph });
     console.log(`\nWhy tests select ${options.why}:\n${lines.length ? lines.join("\n") : "  no test imports, reads, declares or references it"}`);
   }
-  if (options.list) return 0;
+  const hint = browserSpecHint(changes.paths, discoverBrowserSpecs(root));
+  const printHint = () => { if (hint) console.log(`\nBrowser specs that mention changed dashboard files (not run here): ${hint.command}`); };
+  if (options.list) { printHint(); return 0; }
 
   const failures = [];
   // Typechecks run in parallel with buffered output; the tests then stream.
@@ -517,8 +548,9 @@ export async function main(args, root = rootDirectory) {
     if (result.status !== 0) { process.stdout.write(result.output); failures.push(`Typecheck ${result.name}`); }
   }
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
-  if (failures.length) { console.error(`\nQuick check failed in ${seconds}s: ${failures.join(", ")}.`); return 1; }
+  if (failures.length) { console.error(`\nQuick check failed in ${seconds}s: ${failures.join(", ")}.`); printHint(); return 1; }
   console.log(`\nQuick check passed in ${seconds}s.`);
+  printHint();
   return 0;
 }
 

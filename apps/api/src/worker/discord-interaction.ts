@@ -7,7 +7,7 @@ import { bundledModuleRegistry, type ModuleDefinition } from "../../../../packag
 import { discordModuleOff, type DiscordServicesFactory, dispatchModuleDiscordCommand, prepareModuleDiscordAction, suggestModuleDiscordOptions } from "../module-discord.ts";
 import { type DiscordFormReply, DiscordMessageError, type DiscordReply, discordReplyBody, discordText, isModuleActionId } from "../module-discord-message.ts";
 import { isModuleAuthorityDenied } from "../module-database-scope.ts";
-import { type Env, type WorkerContext, moduleScopedEnvironment, requireDatabase, response, sha256, writeAudit } from "./core.ts";
+import { type Env, type WorkerContext, moduleScopedEnvironment, publicSetupRefusal, requireDatabase, response, sha256, writeAudit } from "./core.ts";
 import { attendanceDiscordDatabase, discordAttendanceReport, discordEphemeral, verifyDiscordInteraction } from "./discord-contests.ts";
 import { discordInteractionConfiguration } from "./discord-core.ts";
 import { discordLabelAdmin, discordManageableRole, discordRoleColor, discordSnowflake } from "./discord-label-roles.ts";
@@ -25,7 +25,8 @@ function moduleDiscordFailure(error: unknown, moduleId: string | undefined, labe
 }
 
 export async function discordInteraction(request: Request, env: Env, context?: WorkerContext): Promise<Response> {
-  const { config, record } = await discordInteractionConfiguration(env); const raw = await request.text();
+  // Anyone can call this endpoint, so a setup problem gets the generic text (N16); Settings > Integrations says why.
+  const { config, record } = await discordInteractionConfiguration(env).catch(publicSetupRefusal("LancerLogin can't answer Discord requests right now.")); const raw = await request.text();
   if (!await verifyDiscordInteraction(request, config, raw)) throw new HttpError(401, "Discord interaction signature is invalid");
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { return discordEphemeral("This Discord request is malformed. Try the command again, or ask an Operator for help."); }
@@ -149,7 +150,7 @@ export async function discordInteraction(request: Request, env: Env, context?: W
     const memberId = interaction.data.options?.find((option) => option.name === "member-id")?.value?.trim();
     if (!memberId || memberId.length > 80) return discordEphemeral("Provide your LancerLogin member ID with /pair. Ask an Operator for help if you need it.");
     // Member IDs ignore case: the exact ID wins, and an ID that matches two members only in case matches neither.
-    const member = await db.prepare("SELECT id, discord_user_id AS discordUserId, active FROM members WHERE installation_id = 'primary' AND (external_id = ?1 OR (active = 1 AND external_id = ?1 COLLATE NOCASE AND (SELECT COUNT(*) FROM members d WHERE d.installation_id = 'primary' AND d.active = 1 AND d.external_id = ?1 COLLATE NOCASE) = 1)) ORDER BY external_id = ?1 DESC LIMIT 1").bind(memberId).first<{ id: string; discordUserId?: string; active: number }>();
+    const member = await db.prepare("SELECT id, discord_user_id AS discordUserId, active FROM members WHERE installation_id = 'primary' AND (external_id = ?1 OR (active = 1 AND external_id = ?1 COLLATE NOCASE AND (SELECT COUNT(*) FROM members d WHERE d.installation_id = 'primary' AND d.active = 1 AND d.external_id = ?1 COLLATE NOCASE) = 1) OR id = (SELECT f.member_id FROM member_former_ids f WHERE f.installation_id = 'primary' AND f.external_id = ?1)) ORDER BY external_id = ?1 DESC, external_id = ?1 COLLATE NOCASE DESC LIMIT 1").bind(memberId).first<{ id: string; discordUserId?: string; active: number }>();
     if (!member || !member.active || member.discordUserId) return discordEphemeral("That member ID cannot be paired. Ask an Operator for help.");
     const existing = await db.prepare("SELECT id FROM members WHERE installation_id = 'primary' AND discord_user_id = ?").bind(discordUserId).first<{ id: string }>();
     if (existing) return discordEphemeral("This Discord account is already paired. Ask an Operator for help.");

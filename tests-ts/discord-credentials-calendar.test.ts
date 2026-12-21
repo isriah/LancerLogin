@@ -193,6 +193,19 @@ for (const refusal of ["the new bot is not allowed on the old server", "Discord 
     assert.deepEqual(app.events(serverA), before, "the old server's events could not be removed");
     assert.equal(app.count("SELECT COUNT(*) AS n FROM calendar_event_removals"), 0);
     assert.deepEqual(app.rows<{ server: string; event: string }>("SELECT json_extract(metadata_json, '$.serverId') AS server, json_extract(metadata_json, '$.eventId') AS event FROM audit_log WHERE action = 'calendar.event_removal_abandoned' ORDER BY event").map((row) => `${row.server} ${row.event}`), before.map((event) => `${serverA} ${event.split(" ")[0]}`), "the audit log names each event and the server it is on");
+    // Ledger N15 (d): the Discord card says so too, since the dashboard has no view of the audit log.
+    const card = ((await app.request("GET", "/admin/integrations")).body.integrations as { provider: string; unremovedEvents?: number }[]).find((item) => item.provider === "discord")!;
+    assert.equal(card.unremovedEvents, 3, "the card counts the old server's events that could not be removed");
+    // The count is history, not a queue: Sync all clears it, and so does removing Discord.
+    const unremoved = async () => ((await app.request("GET", "/admin/integrations")).body.integrations as { provider: string; unremovedEvents?: number }[]).find((item) => item.provider === "discord")!.unremovedEvents;
+    const stateRows = () => app.count("SELECT COUNT(*) AS n FROM integration_state WHERE provider = 'discord' AND state_key = 'calendar-unremoved'");
+    if (refusal.startsWith("the new bot")) {
+      await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+      assert.deepEqual([await unremoved(), stateRows()], [0, 0], "Sync all clears the count");
+    } else {
+      await app.request("DELETE", "/admin/integrations/discord");
+      assert.deepEqual([await unremoved(), stateRows()], [0, 0], "removing Discord clears the count");
+    }
   });
 }
 
@@ -593,9 +606,11 @@ test("a removal that Discord rate limits three times in a row stays within the c
   const mocked = globalThis.fetch; let limited = 0;
   globalThis.fetch = async (input, init) => { if (init?.method === "DELETE" && String(input).includes(`/guilds/${serverA}/`)) { limited += 1; return Response.json({ message: "You are being rate limited.", retry_after: 0.01, global: false }, { status: 429 }); } return mocked(input, init); };
   await app.cronPass(1); globalThis.fetch = mocked;
-  assert.equal(limited, 3, "one removal, sent three times; the rate limit then holds the others back");
+  assert.equal(limited, 3, "one removal, sent three times; the others on that server are not sent in this pass");
   const rows = removalRows(app); assert.equal(rows.length, 3); assert.deepEqual(rows.map((row) => row.attempts).sort(), [0, 0, 1]);
-  assert.ok(rows.every((row) => row.due !== null && minutesFromNow(row.due)! > 0.5), "all three wait: the one that was refused and the two held behind it");
+  // N15 (e): server A is no longer the connected one, so its rate limit holds nothing else: only the refused removal waits.
+  const refused = rows.find((row) => row.attempts === 1)!; assert.ok(refused.due !== null && minutesFromNow(refused.due)! > 0.5, "the refused removal waits on its own backoff");
+  assert.ok(rows.filter((row) => row !== refused).every((row) => row.due !== null && minutesFromNow(row.due)! <= 0), "the two not sent are not held: the next pass tries them");
 });
 
 test("a removal cancelled by its server coming back while it is being sent is not brought back when the request fails", async (context) => {
@@ -667,3 +682,44 @@ test("an installation from before this change has no recorded server: a save rec
   // A token reset on such an installation records the server too, and keeps the calendar.
   const other = await fixture(context); await threeLive(other); await other.save(serverA, "test-token-2"); assert.deepEqual(serverRow(other), [serverA]);
 });
+
+// Ledger N15 (a): with the saved credentials unreadable and no server recorded, Remove cannot name the server the events
+// are on. It used to forget them anyway, so setting Discord up again and choosing Sync all created every event a second time.
+test("removing Discord while its credentials cannot be read and no server was recorded keeps the events linked, and says so", async (context) => {
+  const app = await fixture(context); const { mapped, before } = await threeLive(app);
+  assert.deepEqual(serverRow(app), [], "an installation from before the server was recorded");
+  app.db.sqlite.exec("UPDATE encrypted_integrations SET ciphertext = substr(ciphertext, 1, 20) || 'AAAA' || substr(ciphertext, 25) WHERE provider = 'discord'");
+  const removed = await app.request("DELETE", "/admin/integrations/discord");
+  assert.deepEqual(removed.body, { configured: false, provider: "discord", calendarEventsKept: 3 }, "the response says how many events could not be removed");
+  assert.deepEqual(app.mappings(), mapped, "no event is forgotten"); assert.equal(app.count("SELECT COUNT(*) AS n FROM encrypted_integrations WHERE provider = 'discord'"), 0, "the connection is removed");
+  assert.deepEqual(app.rows("SELECT json_extract(metadata_json, '$.calendarEventsKept') AS kept FROM audit_log WHERE action = 'integration.removed'"), [{ kept: 3 }]);
+  await setUpAgain(app, serverA);
+  assert.equal(posts(app), 0, "Sync all after setting up again updates the events: none is created twice");
+  assert.deepEqual(app.events(serverA), before); assert.deepEqual(app.mappings(), mapped);
+});
+
+// Ledger N15 (e): the old server's refusal is about that server, so it must not hold the connected server's work.
+for (const refusal of [{ name: "rate limits it (429)", status: 429 }, { name: "rejects the token for it (401)", status: 401 }] as const) {
+  test(`when Discord ${refusal.name} on removing an old server's event, only that removal waits and the connected server's work goes on`, async (context) => {
+    const app = await fixture(context); await removalsDue(app);
+    // One of server A's removals is left, due first; a stray event on server B, the connected one, is due after it.
+    const [first] = app.rows<{ event: string }>("SELECT event_id AS event FROM calendar_event_removals ORDER BY event_id");
+    app.db.sqlite.prepare("DELETE FROM calendar_event_removals WHERE event_id != ?").run(first!.event);
+    app.db.sqlite.exec("UPDATE calendar_event_removals SET next_attempt_at = '2026-01-01T00:00:00.000Z'");
+    app.remote.servers.get(serverB)!.set("900000000000000888", { name: "Test stray event" });
+    app.db.sqlite.prepare("INSERT INTO calendar_event_removals(installation_id,provider,event_id,target,attempts,next_attempt_at,updated_at) VALUES('primary','discord','900000000000000888',?,0,'2026-01-01T00:00:01.000Z','2026-01-01')").run(serverB);
+    const mocked = globalThis.fetch; context.after(() => { globalThis.fetch = mocked; });
+    globalThis.fetch = async (input, init) => init?.method === "DELETE" && String(input).includes(`/guilds/${serverA}/`)
+      ? (refusal.status === 429 ? Response.json({ message: "You are being rate limited.", retry_after: 120, global: false }, { status: 429, headers: { "retry-after": "120" } }) : Response.json({ message: "401: Unauthorized", code: 0 }, { status: 401 }))
+      : mocked(input, init);
+    await app.cronPass();
+    assert.equal(app.events(serverB).some((event) => event.startsWith("900000000000000888")), false, "the connected server's removal went out in the same pass");
+    const [left] = removalRows(app); assert.equal(removalRows(app).length, 1);
+    assert.equal(left!.event, first!.event); assert.equal(left!.attempts, 1, "the refused removal counts its attempt");
+    assert.ok(minutesFromNow(left!.due)! >= 2, "and waits on its own backoff");
+    assert.equal(app.count("SELECT COUNT(*) AS n FROM discord_calendar_operations WHERE status != 'delivered' AND next_attempt_at > ?", new Date().toISOString()), 0, "nothing of the connected server is held");
+    // A meeting queued now goes out at once.
+    const [later] = seedMeetings(app, 1, 20, "after-refusal"); await app.request("POST", "/admin/integrations/discord/calendar/sync-all"); await app.deliver();
+    assert.ok(app.events(serverB).some((event) => event.endsWith(`Test Meeting ${later}`)), "new work for the connected server is delivered");
+  });
+}

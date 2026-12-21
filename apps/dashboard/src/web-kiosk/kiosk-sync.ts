@@ -7,9 +7,21 @@
 // - no answer, or one that doesn't settle the scan, keeps it and everything after it queued, and waits before the
 //   next try, doubling the wait each time up to 5 minutes.
 // Kept free of React and the browser so it can be tested with a fake transport and an in-memory queue.
+import { moduleCheckOutRefusal } from "./kiosk-api.ts";
 import type { AttendanceResult, ScanReviewAcknowledgement, ScanReviewRecord, SendOutcome } from "./kiosk-api.ts";
 import type { ScanRefusal } from "../../../kiosk/src/kiosk-presentation.mjs";
 import type { QueuedScan, ScanQueue } from "./kiosk-store.ts";
+
+/**
+ * How soon after it was taken a queued scan must be sent for its answer to reach the member: the screen waits 10 seconds
+ * for the answer and a request can take 8.
+ */
+export const liveScanWindowMs = 2_000;
+/**
+ * Whether a queued scan is sent while the member still waits for its answer. Only such a scan says `moduleChecks`, which
+ * lets a module refuse the check-out; a scan sent later is recorded as before, because nobody would see the refusal.
+ */
+export const scanIsLive = (queuedAt: string, now: number) => { const waited = now - Date.parse(queuedAt); return waited >= 0 && waited <= liveScanWindowMs; };
 
 /** A scan the server refused, kept on the device. `cloud` is the review status the server last acknowledged. */
 export type RefusedScan = {
@@ -82,6 +94,8 @@ export function createScanSync({ queue, refused, send, sendReviews, onCredential
   const changed = () => { try { onChange?.(); } catch { /* the page's own problem */ } };
 
   async function keepRefused(scan: QueuedScan, outcome: { status: number; code?: string; message: string }) {
+    // A module's refusal of a check-out is the answer the member saw, not a scan to review: the member stays checked in.
+    if (outcome.code === moduleCheckOutRefusal) return;
     const list = await refused.list();
     if (list.some((item) => item.eventId === scan.eventId)) return;
     await refused.save([...list, refusedScanFor(scan, outcome, new Date(now()).toISOString())].slice(-maxRefusedScans));

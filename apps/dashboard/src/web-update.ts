@@ -24,6 +24,10 @@ export type SetupCredential = CredentialStatus & {
   source: "stored" | "legacy" | "none"; verifiedAt: string | null; removed: boolean; unreadable: boolean; moduleChanges: "ready" | "contents_refused" | "not_set_up";
   /** Which token commits module changes: the pasted one, or an earlier module token kept beside an Actions-only one. */
   selection?: "stored" | "legacy" | "none"; savedWithoutContents?: boolean;
+  /** Earlier Worker secrets set again in Cloudflare after they were marked removed, so not used; absent when there are none. */
+  ignoredSecrets?: string[];
+  /** What marked them removed: Remove on this page, or the deletion of the installation. */
+  ignoredAfter?: "removal" | "deletion";
 };
 export type UpdateSetup = {
   repository: string | null;
@@ -179,7 +183,7 @@ const errors: Record<string, string> = {
   not_private: "Dashboard updates run only from a private deployment repository. Make the deployment repository private in its GitHub settings, then prepare the update again.",
   workflow_required: "No update workflow is active in the deployment repository. Enable the LancerLogin workflow (.github/workflows/lancerlogin.yml) on GitHub, or add it with Update repository files under Diagnostics and manual recovery. A repository that still has the earlier upgrade-web.yml can enable that instead. Then prepare the update again.",
   workflow_invalid: "GitHub refused to start the update workflow. Make .github/workflows/lancerlogin.yml on the main branch of the deployment repository match this release's: Update repository files under Diagnostics and manual recovery opens a pull request for it. Then prepare the update again.",
-  cooldown: "GitHub or this installation is limiting update requests. Try again after the cooldown clears. If an update was recently started, wait at least two minutes from that start; provider limits may take longer.",
+  cooldown: "GitHub or this installation is limiting update requests. Try again after the cooldown clears. If an update was recently started, wait at least two minutes from that start, and after a Cancel, two minutes from when the cancelled update was prepared; provider limits may take longer.",
   already_current: "This installation is current.",
   release_unavailable: "A complete official release on this update track is unavailable. Try preparing again later.",
   controller_upgrade_required: "Beta updates need a newer update workflow than this repository's upgrade-web.yml. Use Update repository files under Diagnostics and manual recovery to replace the earlier workflows with the LancerLogin workflow, merge its pull request, then prepare the update again.",
@@ -282,6 +286,8 @@ export function webUpdateStatus(request: WebUpdateRequest) {
     expired: "This prepared update expired. Prepare a new update and download its associated backup.",
   };
   const subject = request.mode === "modules" ? `Module changes for ${request.targetTag}` : `Update to ${request.targetTag}`;
+  // A prepared request withdrawn with Cancel (POST /admin/web-updates/cancel) is recorded as expired with this code.
+  if (request.state === "expired" && request.errorCode === "cancelled") return `${subject}. Cancelled before it started; nothing changed.`;
   return `${subject}. ${statuses[request.state]}${request.errorCode ? ` ${webUpdateError(request.errorCode)}` : ""}${request.maintenance ? " Installation writes are paused; kiosk scans remain queued for replay." : ""}`;
 }
 /** sessionStorage key naming the request whose verified update last reloaded this tab by itself. */

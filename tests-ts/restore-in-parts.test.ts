@@ -174,6 +174,27 @@ test("older backups restore in parts as they do in one request", async () => {
   }
 });
 
+test("a backup that still names the dropped fingerprint relay tables restores everything else, skipping them (N31)", async () => {
+  const source = await fixture(); const current = await source.backup();
+  const file = structuredClone(current);
+  file.tables.kiosk_fingerprint_sync = [{ installation_id: "primary", sync_id: "a".repeat(64), enabled: 1 }];
+  file.tables.kiosk_fingerprint_keys = [{ kiosk_id: "synthetic-kiosk", installation_id: "primary", pairing_id: "synthetic-pairing", key_id: "b".repeat(64), public_json: "{}", registered_at: 0 }];
+  file.tables.kiosk_fingerprint_deliveries = [];
+  const plain = await fixture({ data: false }); const whole = await fixture({ data: false }); const inParts = await fixture({ data: false });
+  const expected = await plain.restoreWhole(current); assert.equal(expected.status, 200, await expected.clone().text());
+  const first = await whole.restoreWhole(file); assert.equal(first.status, 200, await first.clone().text());
+  const second = await inParts.restoreParts(file); assert.equal(second?.status, 200, await second?.clone().text());
+  assert.deepEqual(await second!.json(), await first.json());
+  for (const [target, label] of [[whole, "whole"], [inParts, "in parts"]] as const) {
+    assertSameData(dump(plain.db, { mask: true, skip: operational }), dump(target.db, { mask: true, skip: operational }), `skipped relay tables (${label})`);
+    assert.equal(target.db.count("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name LIKE 'kiosk_fingerprint_sync%' OR name LIKE 'kiosk_fingerprint_keys%' OR name LIKE 'kiosk_fingerprint_deliveries%'"), 0);
+  }
+  // Only those three are skipped: any other table this application does not own is still refused.
+  const other = structuredClone(current); other.tables.kiosk_fingerprint_relay_extra = [];
+  const refused = await (await fixture({ data: false })).restoreWhole(other); assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /not owned by this/);
+});
+
 test("a schema 1 backup's scans gain the same check-outs whether its events arrive in parts or in the document", async () => {
   const source = await fixture(); const current = await source.backup("meetings");
   // Schema 1: arrivals only, no audiences, weights, templates, notices or recipients, and no resubmission history.

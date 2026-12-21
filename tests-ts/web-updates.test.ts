@@ -671,6 +671,57 @@ test("Update repository files: the audit entry for the launcher's transition pul
     assert.deepEqual(audit.map((row) => JSON.parse(row.metadata)), [{ release: "v2.1.0", changed: [launcher], removed: retired, pullRequest: 4 }]);
   } finally { globalThis.fetch = previous; resetControllerCache(); }
 });
+test("Switch to the LancerLogin workflow: a token pending the switch opens the transition pull request with itself, within Workers Free's 50 subrequests, and status reports it after a reload", async () => {
+  const database = new D1(); const env = environment(database); env.RELEASE_VERSION = "2.1.0";
+  // The pasted token, saved pending the switch: it starts updates and opens this one pull request, never module commits.
+  (env as unknown as { githubCredential: unknown }).githubCredential = { source: "stored", verifiedAt: null, removed: false, unreadable: false, selection: "none", savedWithoutContents: false, switchPending: true };
+  const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+  const text = "name: LancerLogin\n";
+  const bytes = new TextEncoder().encode(text);
+  const launcherSha = (await import("node:crypto")).createHash("sha1").update(Buffer.concat([Buffer.from(`blob ${bytes.byteLength}\0`), bytes])).digest("hex");
+  const launcher = ".github/workflows/lancerlogin.yml"; const retired = [".github/workflows/refresh-web-update-credential.yml", ".github/workflows/upgrade-web.yml"];
+  const previous = globalThis.fetch; let pullOpen = false; const calls: Array<{ path: string; authorization: string | null }> = [];
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).replace("https://api.github.com", ""); calls.push({ path, authorization: new Headers(init?.headers).get("authorization") });
+    if (path.startsWith("/repos/isriah/LancerLogin/contents/.github/workflows?ref=v2.1.0")) return Response.json([{ type: "file", path: launcher, sha: launcherSha }]);
+    if (path.startsWith("/repos/example/private-install/contents/.github/workflows?ref=")) return Response.json([{ type: "file", path: retired[0], sha: "e".repeat(40) }, { type: "file", path: retired[1], sha: "f".repeat(40) }]);
+    if (path.includes("/contents/")) return Response.json([]);
+    if (path === `/repos/isriah/LancerLogin/git/blobs/${launcherSha}`) return Response.json({ encoding: "base64", content: Buffer.from(text).toString("base64") });
+    if (path.startsWith("/repos/example/private-install/pulls")) return init?.method === "POST" ? (pullOpen = true, Response.json({ number: 12 }, { status: 201 })) : Response.json(pullOpen ? [{ number: 12 }] : []);
+    if (path === "/repos/example/private-install/git/ref/heads/main") return Response.json({ object: { sha: "a".repeat(40) } });
+    if (path === `/repos/example/private-install/git/commits/${"a".repeat(40)}`) return Response.json({ tree: { sha: "b".repeat(40) } });
+    if (path === "/repos/example/private-install/git/trees") return Response.json({ sha: "c".repeat(40) }, { status: 201 });
+    if (path === "/repos/example/private-install/git/commits") return Response.json({ sha: "d".repeat(40) }, { status: 201 });
+    if (path === "/repos/example/private-install/git/refs") return Response.json({}, { status: 201 });
+    if (path.includes("/actions/workflows/upgrade-web.yml")) return Response.json({ state: "active", path: ".github/workflows/upgrade-web.yml", name: updateChannelControllerName });
+    return new Response(null, { status: 404 });
+  };
+  try {
+    resetControllerCache();
+    const created = await worker.fetch(new Request("https://api.test/admin/web-updates/repository-files", { method: "POST", headers: { "content-type": "application/json", origin: env.ALLOWED_ORIGIN, cookie }, body: "{}" }), env);
+    assert.equal(created.status, 201);
+    assert.deepEqual((await created.json() as { pullRequest: unknown }).pullRequest, { number: 12, url: "https://github.com/example/private-install/pull/12" });
+    // Every private-repository call carries the saved token, and the whole button stays well inside 50 subrequests.
+    assert.ok(calls.length <= 25, `${calls.length} GitHub requests`);
+    assert.deepEqual([...new Set(calls.filter((call) => call.path.startsWith("/repos/example/")).map((call) => call.authorization))], ["Bearer synthetic-token"]);
+    // After a reload the open pull request comes back from the repository files check: nothing needs storing.
+    const status = await (await worker.fetch(new Request("https://api.test/admin/web-updates/status", { headers: { origin: env.ALLOWED_ORIGIN, cookie } }), env)).json() as { setup: { credential: { switchPending?: boolean }; repositoryFiles: { pullRequest: unknown; removed?: string[] } } };
+    assert.equal(status.setup.credential.switchPending, true);
+    assert.deepEqual(status.setup.repositoryFiles.pullRequest, { number: 12, url: "https://github.com/example/private-install/pull/12" });
+    assert.deepEqual(status.setup.repositoryFiles.removed, retired);
+    // Choosing the button again returns the same pull request.
+    const again = await worker.fetch(new Request("https://api.test/admin/web-updates/repository-files", { method: "POST", headers: { "content-type": "application/json", origin: env.ALLOWED_ORIGIN, cookie }, body: "{}" }), env);
+    assert.equal(again.status, 200); assert.equal((await again.json() as { created: boolean }).created, false);
+    // The cached workflow checks belong to the pending token: once the switch is seen merged, the next read in any
+    // isolate asks GitHub again instead of showing the earlier workflow for up to ten minutes.
+    await webUpdateStatus(env); const cached = calls.length;
+    await webUpdateStatus(env); assert.equal(calls.length, cached, "still pending: answered from the cache");
+    (env as unknown as { githubCredential: { switchPending?: boolean } }).githubCredential.switchPending = undefined;
+    await webUpdateStatus(env);
+    assert.ok(calls.slice(cached).some((call) => call.path.includes("/actions/workflows/")), "the controller check is read again");
+    assert.ok(calls.slice(cached).some((call) => call.path.startsWith("/repos/example/private-install/contents/.github/workflows?ref=")), "the repository files are read again");
+  } finally { globalThis.fetch = previous; resetControllerCache(); }
+});
 test("Update repository files with a pasted token: refused while upgrade-web.yml would stay, allowed for the pull request that removes it, and never with the launcher disabled", async () => {
   const codec = createSessionCodec(secret);
   const cookie = `lancerlogin_session=${await codec.issue({ userId: "admin", role: "admin" })}`;

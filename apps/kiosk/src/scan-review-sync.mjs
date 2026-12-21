@@ -87,6 +87,8 @@ export function createScanReviewGate(path, { feature }) {
   return {
     async ready(binding) { await load(); return replied === binding; },
     async rosterIdAccepted(binding) { await load(); return accepted === binding; },
+    /** Whether the last reply for this pairing named `feature` (the same as rosterIdAccepted, for gates of other features). */
+    async accepted(binding) { await load(); return accepted === binding; },
     /** A heartbeat reply for this pairing, with its `features`. */
     async reply(binding, features) {
       await load();

@@ -24,6 +24,11 @@ export type SetupCredential = CredentialStatus & {
   source: "stored" | "legacy" | "none"; verifiedAt: string | null; removed: boolean; unreadable: boolean; moduleChanges: "ready" | "contents_refused" | "not_set_up";
   /** Which token commits module changes: the pasted one, or an earlier module token kept beside an Actions-only one. */
   selection?: "stored" | "legacy" | "none"; savedWithoutContents?: boolean;
+  /**
+   * The pasted token can reach the repository's contents but was saved while upgrade-web.yml was there: it starts updates
+   * and opens the switch pull request, and module changes wait for the switch. Absent otherwise.
+   */
+  switchPending?: boolean;
   /** Earlier Worker secrets set again in Cloudflare after they were marked removed, so not used; absent when there are none. */
   ignoredSecrets?: string[];
   /** What marked them removed: Remove on this page, or the deletion of the installation. */
@@ -45,6 +50,8 @@ export type UpdateSetup = {
   repositoryFiles?: RepositoryFiles;
   /** The latest "Refresh web update credential" run, for an installation that can still use that earlier workflow; absent otherwise. */
   refreshRun?: RefreshRun;
+  /** false when this Worker cannot switch the repository to the LancerLogin workflow (no installation slug); absent otherwise. */
+  switchAvailable?: boolean;
 };
 export type PullRequestLink = { number: number; url: string };
 export type UpdateWorkflow = "launcher" | "legacy" | "none" | "unknown";
@@ -119,16 +126,55 @@ export function setupCredential(setup: UpdateSetup): SetupCredential {
   return { ...setup.dispatchCredential, source: none ? "none" : "legacy", verifiedAt: null, removed: false, unreadable: false, moduleChanges: setup.selectionCredential.state === "missing" ? "not_set_up" : "ready" };
 }
 export const tokenPermissions = "Actions and Contents: Read and write";
-/** Numbered steps to create the one GitHub token. The last step happens on Settings > Updates, where it is pasted. */
-export function tokenSteps(repository?: string | null, last = "Paste it below and choose Save."): SetupStep[] {
+/** What a token may have on a Worker that cannot switch while the repository still has upgrade-web.yml. */
+export const earlierWorkflowTokenPermissions = "Actions: Read and write only";
+const earlierWorkflowPath = ".github/workflows/upgrade-web.yml";
+/**
+ * Whether the deployment repository still has the earlier update workflow, upgrade-web.yml, so Setup offers the switch to
+ * the LancerLogin workflow. It is the active update workflow, or the repository files check still lists it, which it
+ * does beside an active launcher until the pull request that removes it is merged. Unknown (no usable token yet, GitHub
+ * not answering) counts as not present.
+ */
+export function earlierWorkflowPresent(setup?: Pick<UpdateSetup, "workflow" | "repositoryFiles"> | null): boolean {
+  if (setup?.workflow === "legacy") return true;
+  const files = setup?.repositoryFiles;
+  return files?.state === "outdated" && [...files.outdated, ...(files.removed ?? [])].includes(earlierWorkflowPath);
+}
+/** The button on Settings > Updates > Setup that opens the pull request moving the repository to the LancerLogin workflow. */
+export const switchButtonLabel = "Switch to the LancerLogin workflow";
+/** Said under the switch steps. */
+export const switchAfterText = "That's it. Afterwards you can delete the two earlier token secrets on GitHub.";
+/**
+ * Numbered steps to create the one GitHub token. The last creation step happens on Settings > Updates, where it is pasted.
+ * earlier: the repository still has upgrade-web.yml, so the steps are the switch: one token with all four permissions,
+ * Save, Switch to the LancerLogin workflow, merge. where: how a step names Settings > Updates. canSwitch false (a Worker
+ * without an installation slug, which cannot propose the switch): the token has Actions only, because Save refuses one
+ * with Contents while upgrade-web.yml is there.
+ */
+export function tokenSteps(repository?: string | null, last = "Paste it below and choose Save.", earlier = false, where = "On this page", canSwitch = true): SetupStep[] {
   const repo = repositoryName(repository);
   const [owner, name] = repo ? repo.split("/") : [];
-  return [
+  const create = [
     { text: "Create a new fine-grained personal access token on GitHub.", link: { label: "Create a GitHub fine-grained token", href: tokenCreationUrl } },
     { text: repo ? `Set Resource owner to ${owner}. Under Repository access, choose Only select repositories and pick ${name}.` : "Set Resource owner to the account that owns the deployment repository. Under Repository access, choose Only select repositories and pick the deployment repository." },
+  ];
+  if (earlier && !canSwitch) return [
+    ...create,
+    { text: "Under Repository permissions, set only Actions to Read and write. While the repository still has the earlier workflow upgrade-web.yml, Save refuses a token with Contents." },
+    { text: "Choose a long expiration, such as one year, then generate the token and copy it." },
+    { text: last },
+  ];
+  if (!earlier) return [
+    ...create,
     { text: "Under Repository permissions, set Actions and Contents to Read and write." },
     { text: "Choose a long expiration, such as one year, then generate the token and copy it." },
     { text: last },
+  ];
+  return [
+    { text: `Create a fine-grained GitHub token for ${repo ?? "the deployment repository"} with Actions, Contents, Pull requests and Workflows set to Read and write, and a long expiration.`, link: { label: "Create the token on GitHub", href: tokenCreationUrl } },
+    { text: last },
+    { text: `${where === "On this page" ? "Choose" : `${where}, choose`} ${switchButtonLabel}.` },
+    { text: "Merge the pull request it opens on GitHub.", ...(repo ? { link: { label: "Pull requests on GitHub", href: `https://github.com/${repo}/pulls` } } : {}) },
   ];
 }
 export const tokenSettingsUrl = "https://github.com/settings/personal-access-tokens";
@@ -197,6 +243,7 @@ const errors: Record<string, string> = {
   dispatch_ambiguous: "GitHub's dispatch response was uncertain. LancerLogin is reconciling this request; do not start another update.",
   dispatch_unresolved: "No unique workflow run could be matched to this request. Open the update workflow's runs in GitHub to find out whether it ran. Do not start another update until you know.",
   selection_credential_required: `Module changes from the dashboard are not set up. ${pasteToken}`,
+  selection_switch_pending: "Module changes from the dashboard start once the deployment repository has switched to the LancerLogin workflow. Choose Switch to the LancerLogin workflow under Settings > Updates > Setup and merge the pull request it opens.",
   selection_credential_expired: `The GitHub token has expired. ${pasteNewToken}`,
   selection_credential_rejected: `GitHub rejected the GitHub token. It was revoked, regenerated or has expired. ${pasteNewToken}`,
   selection_credential_permission: `Module changes need Contents: Read and write on the GitHub token. Edit the token on GitHub so it covers the deployment repository with that permission. ${sameToken}`,

@@ -314,7 +314,7 @@ export async function proposeRepositoryFiles(call: GitHubCall, fail: Fail, repo:
     "",
     "After merging: install, resume and upgrade with the \"LancerLogin\" workflow instead of \"Install or upgrade LancerLogin\". \"Refresh web update credential\" is gone: to set or renew the GitHub token, paste it under Setup in Settings > Updates. Dashboard updates then run through the launcher.",
     "",
-    "Merge it soon. Opening it needed Contents, Pull requests and Workflows on the GitHub token, and until it is merged the earlier workflows stay beside a token that can change this repository's files. Once it is merged, remove Pull requests and Workflows from the token on GitHub; updates and module changes need only Actions and Contents.",
+    "Merge it soon: until it is merged, the earlier workflows stay beside a GitHub token that can change this repository's files. Once it is merged, LancerLogin uses the token for updates and module changes, and the earlier token secrets LANCERLOGIN_WEB_UPDATE_TOKEN and LANCERLOGIN_MODULE_SELECTION_TOKEN can be deleted.",
     "",
     "lancerlogin.modules.json, other installation files and secrets are not changed.",
     "",

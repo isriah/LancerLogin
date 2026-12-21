@@ -537,6 +537,63 @@ test("Remove link queues one held link for an Admin, reaches the kiosk with its 
   assert.equal("arguments" in reload.command, false, "commands without arguments carry no field");
 });
 
+test("a Remove link queued after a kiosk moved to an older release is withdrawn by its first heartbeat there, not left to block its polls (N30)", async (context) => {
+  const { database, call, pair } = await fixture(context);
+  addLinkReviewMembers(database);
+  const device = await pair("Test Kiosk A");
+  const target = { slot: 14, memberId: "1042", rosterId: "test-a" };
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0", attention: { ...linkAttention, fingerprintLinkReview: [heldA, heldC] } }, device.kioskToken)).status, 200);
+  // The kiosk is moved to a release before 2.1.0; before its first heartbeat there, an Admin removes a link it reported.
+  assert.equal((await call(`/admin/kiosks/${device.kioskId}/commands`, { command: "remove_fingerprint_link", link: target })).status, 202);
+  await call(`/admin/kiosks/${device.kioskId}/commands`, { command: "reload_display" });
+  // A heartbeat from the same release without the list (a restart) keeps the command.
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0" }, device.kioskToken)).status, 200);
+  assert.equal(database.sqlite.prepare("SELECT COUNT(*) AS n FROM kiosk_commands WHERE command_type = 'remove_fingerprint_link' AND completed_at IS NULL").get()!.n, 1);
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.0.0-beta.24", attention: { scansNeedReview: 0, clockConfirmed: true, clockPendingScans: 0, reviewSyncFailing: false } }, device.kioskToken)).status, 200);
+  assert.deepEqual({ ...database.sqlite.prepare("SELECT success, result_message AS message, completed_at IS NOT NULL AS completed FROM kiosk_commands WHERE command_type = 'remove_fingerprint_link'").get() }, { success: 0, message: "Not sent: the kiosk now runs another release, which may not support Remove link. Remove the link again once the kiosk reports it as held.", completed: 1 }, "the removal is withdrawn, with the reason");
+  const polled = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: { type: string } };
+  assert.equal(polled.command.type, "reload_display", "the older kiosk is sent only commands it knows");
+});
+
+test("a Remove link that lands after the downgraded kiosk's first heartbeat is never delivered, and does not block its polls (N30 review)", async (context) => {
+  const { database, call, pair } = await fixture(context);
+  addLinkReviewMembers(database);
+  const device = await pair("Test Kiosk A");
+  await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0", attention: { ...linkAttention, fingerprintLinkReview: [heldA] } }, device.kioskToken);
+  // The queue request read the held list before the heartbeat cleared it, and writes its command after the withdrawal.
+  await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.0.0-beta.24", attention: linkAttention }, device.kioskToken);
+  context.mock.timers.tick(1000);
+  database.sqlite.prepare("INSERT INTO kiosk_commands(id,installation_id,kiosk_id,command_type,created_by,created_at,command_arguments) VALUES ('test-late-removal','primary',?,'remove_fingerprint_link','admin',?,?)").run(device.kioskId, new Date().toISOString(), JSON.stringify({ slot: 14, memberId: "1042", rosterId: "test-a" }));
+  context.mock.timers.tick(1000);
+  await call(`/admin/kiosks/${device.kioskId}/commands`, { command: "reload_display" });
+  const polled = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: { type: string } | null };
+  assert.equal(polled.command?.type, "reload_display", "the removal is skipped while the kiosk holds no list");
+  const legacy = await (await call("/kiosk/commands", undefined, device.kioskToken)).json() as { command: { type: string } | null };
+  assert.equal(legacy.command?.type, "reload_display", "on the older endpoint too");
+});
+
+test("a kiosk updated to a newer release keeps a waiting Remove link when its first heartbeat names the field, and an unchanged release costs no withdrawal (N30 review)", async (context) => {
+  const { database, call, pair } = await fixture(context);
+  addLinkReviewMembers(database);
+  const device = await pair("Test Kiosk A");
+  await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0-beta.25", attention: { ...linkAttention, fingerprintLinkReview: [heldA] } }, device.kioskToken);
+  assert.equal((await call(`/admin/kiosks/${device.kioskId}/commands`, { command: "remove_fingerprint_link", link: { slot: 14, memberId: "1042", rosterId: "test-a" } })).status, 202);
+  const statements: string[] = []; const prepare = database.prepare.bind(database);
+  context.mock.method(database, "prepare", (sql: string) => { statements.push(sql); return prepare(sql); });
+  const pending = () => database.sqlite.prepare("SELECT COUNT(*) AS n FROM kiosk_commands WHERE command_type = 'remove_fingerprint_link' AND completed_at IS NULL").get()!.n;
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0-beta.25", attention: linkAttention }, device.kioskToken)).status, 200);
+  assert.equal(statements.some((sql) => sql.includes("UPDATE kiosk_commands")), false, "a heartbeat on the same release adds no statement");
+  // The update restarts the kiosk; it has not read the roster yet, so it names the field without a list.
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.1.0-beta.26", attention: { ...linkAttention, fingerprintLinkReview: null } }, device.kioskToken)).status, 200);
+  assert.equal(pending(), 1, "the removal still waits");
+  assert.equal(database.sqlite.prepare("SELECT fingerprint_link_review IS NOT NULL AS held FROM kiosks WHERE id = ?").get(device.kioskId)!.held, 1, "and so does the list it was queued against");
+  const polled = await (await call("/kiosk/poll?v=1", undefined, device.kioskToken)).json() as { command: { type: string } };
+  assert.equal(polled.command.type, "remove_fingerprint_link");
+  // Moved back to a release that does not name the field: withdrawn.
+  assert.equal((await call("/kiosk/heartbeat", { readerOnline: true, releaseVersion: "2.0.0-beta.24", attention: linkAttention }, device.kioskToken)).status, 200);
+  assert.equal(pending(), 0);
+});
+
 test("migration 0121 keeps kiosk command history and both indexes while allowing Remove link with its arguments only", () => {
   const sqlite = new DatabaseSync(":memory:");
   const files = readdirSync("apps/api/migrations").filter(name => name.endsWith(".sql")).sort();

@@ -59,6 +59,8 @@ export function selectionCredentialState(env: PluginSelectionEnv): { state: Cred
 }
 function selectionToken(env: PluginSelectionEnv): string {
   const { state } = selectionCredentialState(env);
+  // A pasted token pending the switch is never used for module commits; they start once the switch is merged.
+  if (state === "missing" && env.githubCredential?.switchPending) fail(409, "selection_switch_pending", "Module changes from the dashboard start once this repository has switched to the LancerLogin workflow. Choose Switch to the LancerLogin workflow under Settings > Updates > Setup and merge the pull request it opens.");
   if (state === "missing") fail(503, "selection_credential_required", "Adding, updating and removing modules from the dashboard is not set up. Paste a GitHub token with Actions and Contents: Read and write under Settings > Updates > Setup.");
   if (state === "expired") fail(503, "selection_credential_expired", "The GitHub token has expired. Paste a new one under Settings > Updates > Setup.");
   return env.MODULE_SELECTION_TOKEN!;

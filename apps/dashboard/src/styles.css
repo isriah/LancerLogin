@@ -1454,6 +1454,7 @@ input.ui-checkbox:disabled { cursor: not-allowed; opacity: .6; }
 .update-token-paste label { font-weight: 700; }
 .update-token-paste-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .update-token-paste-row input { flex: 1 1 16rem; min-width: 0; }
+.update-switch { display: grid; gap: var(--space-2); justify-items: start; }
 .update-token-note { overflow-wrap: anywhere; }
 .settings-callout { padding: var(--space-5); }
 .settings-callout > div { display: grid; gap: var(--space-1); }

@@ -10,7 +10,7 @@ import { resolveDatabaseName } from "./database-identity.mjs";
 import { ensureFingerprintVaultKey, fingerprintVaultSecretName, fingerprintVaultStateSql } from "./ensure-fingerprint-vault-key.mjs";
 import { parseReleaseVersion, releaseAllowed, compareReleaseVersions } from "../packages/shared/src/release-policy.mjs";
 import { parseTokenExpiration, tokenExpirationHeader } from "./refresh-web-update-credential.mjs";
-import { reportFailure, warningAnnotation } from "./workflow-annotations.mjs";
+import { errorAnnotation, reportFailure, safeErrorCode, warningAnnotation } from "./workflow-annotations.mjs";
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const shaPattern = /^[0-9a-f]{40}$/;
@@ -282,8 +282,14 @@ export async function executeWebUpgrade(context, io, progress = {}) {
     at("health"); await io.state("verifying", stage, 1); await io.health(context);
     await io.state("succeeded", "complete", 0);
     return { succeeded: true };
-  } catch {
-    if (claimed) await io.state(mutation ? "recovery_required" : "failed", stage, mutation && maintenance ? 1 : 0, `${stage}_failed`);
+  } catch (error) {
+    if (claimed) {
+      await io.state(mutation ? "recovery_required" : "failed", stage, mutation && maintenance ? 1 : 0, `${stage}_failed`);
+      // Which check stopped the stage, when it is one of this repository's fixed codes. Best effort: the request's state
+      // and stage code above are what the dashboard and recovery rely on.
+      const check = safeErrorCode(error, undefined);
+      if (check && check !== `${stage}_failed` && io.recordFailure) { try { await io.recordFailure(stage, check); } catch { /* the log and the request state stand */ } }
+    }
     // Sanitized stage only; subprocess/provider errors may contain sensitive data.
     throw new Error(`${stage}_failed`);
   }
@@ -320,6 +326,63 @@ export function assertNewPagesDeployment(project, checkpoint, sha) {
 }
 
 /**
+ * The propagation window after deployment: rounds of checks five seconds apart, for about three minutes. Both limits
+ * apply: a round never starts once budgetMs has passed, and each read inside the window gives up after requestTimeoutMs,
+ * so hanging reads cannot stretch the window towards the workflow's 30-minute job limit (worst case about four minutes).
+ */
+export const postDeployHealthRetry = Object.freeze({ attempts: 36, delayMs: 5_000, budgetMs: 180_000, requestTimeoutMs: 10_000 });
+/** The checks of one round, in order, with the codes that mean the check read an answer and it did not match. */
+const deployedChecks = Object.freeze([
+  { mismatches: ["health_mismatch"], unreadable: "health_unreadable" },
+  { mismatches: ["pages_commit_mismatch", "pages_deployment_unchanged"], unreadable: "pages_project_unreadable" },
+  { mismatches: ["custom_dashboard_health_mismatch"], unreadable: "custom_dashboard_unreadable" },
+]);
+/**
+ * The post-deployment checks that can lag behind a fresh deployment, retried together within postDeployHealthRetry:
+ * the health endpoints (a previous Worker or Pages deployment may still answer), the Pages project's canonical deployment
+ * (`wrangler pages deploy` returns before Pages finishes its deploy stage and makes the deployment canonical; on the live
+ * beta.24 update that came five seconds after the old single read) and the custom dashboard domain, which serves the
+ * canonical deployment. Each round stops at the first failing check. The code thrown is a fixed code, never a provider
+ * message: of every round's failure, the one from the furthest check reached, and at that check a mismatch over a failed
+ * read, so one late timeout cannot hide what the rounds before it saw. Returns the Pages project for the checks that follow.
+ */
+export async function verifyDeployedRelease({ readEndpoints, readPagesProject, readCustomDashboard, version, expectedModules, marker, checkpoint, sha, wait = (ms) => new Promise((done) => setTimeout(done, ms)), now = Date.now, policy = postDeployHealthRetry }) {
+  const timeoutMs = policy.requestTimeoutMs;
+  const check = async (index, run) => {
+    try { return await run(); } catch (error) {
+      const code = safeErrorCode(error, deployedChecks[index].unreadable);
+      throw Object.assign(new Error(code), { score: index * 2 + (deployedChecks[index].mismatches.includes(code) ? 1 : 0) });
+    }
+  };
+  let failure; const started = now();
+  for (let attempt = 0; attempt < policy.attempts; attempt++) {
+    if (attempt) { if (now() - started >= policy.budgetMs) break; await wait(policy.delayMs); }
+    try {
+      // Exactly the composed set: a removed plugin must be gone too, which a still-propagating old Worker would fail.
+      await check(0, async () => { if (!deployedHealthMatches({ ...(await readEndpoints({ timeoutMs })), version, expectedModules, marker })) throw new Error("health_mismatch"); });
+      // A plugin-changes deploy keeps the commit, so the canonical deployment must also differ from the checkpointed one.
+      const pages = await check(1, async () => { const project = await readPagesProject({ timeoutMs }); assertNewPagesDeployment(project, checkpoint, sha); return project; });
+      if (readCustomDashboard) await check(2, async () => {
+        const { pages: customPages, proxy: customProxy } = await readCustomDashboard({ timeoutMs });
+        if (customPages?.releaseVersion !== version || customProxy?.ok !== true || customProxy.releaseVersion !== version) throw new Error("custom_dashboard_health_mismatch");
+      });
+      return { pages };
+    } catch (error) { if (!failure || error.score >= failure.score) failure = error; } // Never finalizes from dispatch/run success.
+  }
+  throw new Error(failure?.message ?? "health_mismatch");
+}
+/** Cause and next step for the checks post-deployment health names, logged beside the stage's own code. */
+export const stageFailureHelp = {
+  health_mismatch: "The API, Pages or the dashboard proxy did not report this run's deployment within about three minutes.",
+  pages_commit_mismatch: "Cloudflare Pages did not report this release's commit as its production deployment within about three minutes. It may have finished later: check the Pages project's production deployment before any recovery.",
+  pages_deployment_unchanged: "Cloudflare Pages still reported the production deployment recorded at the checkpoint after about three minutes. It may have finished later: check the Pages project's production deployment before any recovery.",
+  custom_dashboard_health_mismatch: "The dashboard's custom domain did not serve this release within about three minutes. Check it again before any recovery.",
+  health_unreadable: "The API, Pages or the dashboard proxy could not be read within about three minutes.",
+  pages_project_unreadable: "The Cloudflare Pages project could not be read within about three minutes. Check its production deployment before any recovery.",
+  custom_dashboard_unreadable: "The dashboard's custom domain could not be read within about three minutes. Check it again before any recovery.",
+};
+
+/**
  * First-party module IDs of this checkout, read before composition writes plugin manifests, so plugin code is never
  * imported into the controller process. Refuses a checkout whose generated manifests are not the committed defaults.
  */
@@ -331,8 +394,8 @@ export async function firstPartyModuleIds(source) {
   return firstPartyModules.map((module) => module.id);
 }
 
-async function jsonGet(url, headers = {}) {
-  const response = await fetch(url, { headers: { "user-agent": "LancerLogin", accept: "application/json", ...headers }, redirect: "error", signal: AbortSignal.timeout(20_000) });
+async function jsonGet(url, headers = {}, timeoutMs = 20_000) {
+  const response = await fetch(url, { headers: { "user-agent": "LancerLogin", accept: "application/json", ...headers }, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error("provider_request_failed");
   return response.json();
 }
@@ -508,8 +571,8 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
   const wrangler = (args, options) => command(process.execPath, [resolve(source, "node_modules/wrangler/bin/wrangler.js"), ...args, "--config", configPath], source, processEnvironment, options);
   const accountOrigin = `https://api.cloudflare.com/client/v4/accounts/${environment.CLOUDFLARE_ACCOUNT_ID}`;
   const cfHeaders = { authorization: `Bearer ${environment.CLOUDFLARE_API_TOKEN}` };
-  const cf = async (path) => {
-    const document = await jsonGet(`${accountOrigin}${path}`, cfHeaders);
+  const cf = async (path, timeoutMs = undefined) => {
+    const document = await jsonGet(`${accountOrigin}${path}`, cfHeaders, timeoutMs);
     if (document.success !== true) throw new Error("cloudflare_request_failed");
     return document.result;
   };
@@ -654,9 +717,10 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
         pagesDeploymentId: pages.canonical_deployment?.id, resultingSchemaCompatibility: "requires_review", automaticDatabaseRestore: false };
     },
     async saveRecovery(recovery) {
-      checkpointed = recovery;
       const result = await sql(`UPDATE web_update_requests SET recovery_json = ?, updated_at = ? WHERE ${owned}`, [JSON.stringify(recovery), new Date().toISOString(), context.requestId, context.runId]);
       if (result[0]?.meta?.changes !== 1) throw new Error("checkpoint_save_failed");
+      // Only a checkpoint the request holds: recordFailure must never write one the save did not store.
+      checkpointed = recovery;
     },
     async migrate() {
       await wrangler(["d1", "migrations", "apply", databaseName, "--remote"]);
@@ -680,31 +744,33 @@ export async function createLiveUpgradeIO(context, environment, sourceDirectory,
       await command(process.execPath, [resolve(source, "node_modules/wrangler/bin/wrangler.js"), "pages", "deploy", "apps/dashboard/dist", `--project-name=${context.slug}-dashboard`, "--branch=main", `--commit-hash=${context.sha}`, "--commit-dirty=false"], source, processEnvironment);
     },
     async health() {
-      let healthy = false;
-      for (let attempt = 0; attempt < 36; attempt++) {
-        try {
-          const api = await jsonGet(`${context.apiUrl}/health?update=${context.requestId}`);
-          const pages = await jsonGet(`${context.dashboardUrl}/__lancerlogin-release?update=${context.requestId}`);
-          const proxy = await jsonGet(`${context.dashboardUrl}/api/health?update=${context.requestId}`);
-          // Exactly the composed set: a removed plugin must be gone too, which a still-propagating old Worker would fail.
-          if (deployedHealthMatches({ api, pages, proxy, version: context.tag.slice(1), expectedModules: [...firstPartyModules, ...composedModules], marker: deploymentMarker })) { healthy = true; break; }
-        } catch { /* Bounded propagation retry. Never finalizes from dispatch/run success. */ }
-        await new Promise((done) => setTimeout(done, 5_000));
-      }
-      if (!healthy) throw new Error("health_mismatch");
-      const pages = await cf(`/pages/projects/${context.slug}-dashboard`);
-      // A plugin-changes deploy keeps the commit, so the canonical deployment must also differ from the checkpointed one.
-      assertNewPagesDeployment(pages, checkpointed, context.sha);
+      const update = `?update=${context.requestId}`;
+      const { pages } = await verifyDeployedRelease({
+        readEndpoints: async ({ timeoutMs }) => ({ api: await jsonGet(`${context.apiUrl}/health${update}`, {}, timeoutMs), pages: await jsonGet(`${context.dashboardUrl}/__lancerlogin-release${update}`, {}, timeoutMs), proxy: await jsonGet(`${context.dashboardUrl}/api/health${update}`, {}, timeoutMs) }),
+        readPagesProject: ({ timeoutMs }) => cf(`/pages/projects/${context.slug}-dashboard`, timeoutMs),
+        // The registered dashboard domain from preflight; postdeploy_origin_mismatch below fails an update without one.
+        readCustomDashboard: dashboardOrigin && dashboardOrigin !== context.dashboardUrl
+          ? async ({ timeoutMs }) => ({ pages: await jsonGet(`${dashboardOrigin}/__lancerlogin-release${update}`, {}, timeoutMs), proxy: await jsonGet(`${dashboardOrigin}/api/health${update}`, {}, timeoutMs) })
+          : undefined,
+        version: context.tag.slice(1), expectedModules: [...firstPartyModules, ...composedModules], marker: deploymentMarker, checkpoint: checkpointed, sha: context.sha,
+      });
+      // Read once: the Worker's settings and secrets are what `wrangler deploy` and `secret put` wrote before returning,
+      // not a deployment Cloudflare is still rolling out, so a mismatch here is real and is not waited out.
       const settings = await cf(`/workers/scripts/${context.slug}-api/settings`);
       if (!settings.bindings?.some((binding) => binding.name === "DB" && binding.id === context.databaseId)) throw new Error("postdeploy_database_mismatch");
       if (!dashboardOrigin || retainedDashboardOrigin(settings, pages) !== dashboardOrigin) throw new Error("postdeploy_origin_mismatch");
-      if (dashboardOrigin !== context.dashboardUrl) {
-        const customPages = await jsonGet(`${dashboardOrigin}/__lancerlogin-release?update=${context.requestId}`);
-        const customProxy = await jsonGet(`${dashboardOrigin}/api/health?update=${context.requestId}`);
-        if (customPages.releaseVersion !== context.tag.slice(1) || customProxy.ok !== true || customProxy.releaseVersion !== context.tag.slice(1)) throw new Error("custom_dashboard_health_mismatch");
-      }
       const secrets = new Set(await listSecretNames());
       if (!retained?.length || ![...retained, fingerprintVaultSecretName].every((name) => secrets.has(name))) throw new Error("postdeploy_secret_missing");
+    },
+    /**
+     * Which check stopped a claimed update. The request keeps its `<stage>_failed` code, which every dashboard knows; the
+     * check's fixed code goes to the run log and, once a checkpoint exists, into the operational recovery record.
+     */
+    async recordFailure(stage, code) {
+      console.log(errorAnnotation(`${stage}_failed`, `The ${stage} stage stopped at the check ${code}.${stageFailureHelp[code] ? ` ${stageFailureHelp[code]}` : ""}`));
+      if (!checkpointed) return;
+      // Only the request this run just ended, never one another writer moved on since.
+      await sql(`UPDATE web_update_requests SET recovery_json = ?, updated_at = ? WHERE ${owned} AND state IN ('failed','recovery_required')`, [JSON.stringify({ ...checkpointed, failure: { stage, code } }), new Date().toISOString(), context.requestId, context.runId]);
     },
   };
 }

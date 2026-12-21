@@ -37,11 +37,12 @@ test("the groups cover every spec: core runs core and integration files, the com
   assert.ok(plugin.every((file) => !core.includes(file)));
   assert.ok(integration.length && plugin.length);
   assert.deepEqual(Object.fromEntries(Object.entries(browserGroups).map(([name, value]) => [name, value.composed])), { core: false, plugin: true, integration: true });
-  // The Outreach and Carpool specs, and the Core areas that change with plugins, stay in their groups. The Outreach
-  // specs come from the Outreach plugin's core-tests/, so they are on disk only in a composed run.
-  for (const file of ["carpool-workflow.spec.ts", "modular-reporting.spec.ts"]) assert.ok(plugin.includes(`tests-browser/${file}`), file);
+  // The Outreach and Carpool specs, and the Core areas that change with plugins, stay in their groups. The Outreach and
+  // Carpool specs come from their plugins' core-tests/, so they are on disk only in a composed run.
+  assert.ok(plugin.includes("tests-browser/modular-reporting.spec.ts"));
   const { specs } = readBrowserGroupManifest();
-  assert.deepEqual({ group: specs["outreach-workflow.spec.ts"].group, overlay: specs["outreach-workflow.spec.ts"].overlay }, { group: "plugin", overlay: "hour-tracking" });
+  for (const [file, overlay] of [["outreach-workflow.spec.ts", "hour-tracking"], ["carpool-workflow.spec.ts", "carpool"]])
+    assert.deepEqual({ group: specs[file].group, overlay: specs[file].overlay }, { group: "plugin", overlay }, file);
   for (const file of ["settings-conformance.spec.ts", "plugin-management.spec.ts", "module-platform.spec.ts", "module-setup-finish-later.spec.ts", "dashboard-startup.spec.ts", "shell-conformance.spec.ts"])
     assert.ok(integration.includes(`tests-browser/${file}`), file);
 });
@@ -126,7 +127,9 @@ test("the browser runner selects a group and refuses a group in the wrong compos
 });
 
 test("parts split a group by whole files, cover it exactly once and balance measured seconds", (t) => {
-  for (const [group, parts] of [["core", 4], ["core", 5], ["plugin", 1], ["plugin", 2], ["integration", 1], ["integration", 2]]) {
+  // Without a composed run the plugin group holds only modular-reporting: the Outreach and Carpool specs come from their
+  // plugins' core-tests/, so it is split into one part here.
+  for (const [group, parts] of [["core", 4], ["core", 5], ["plugin", 1], ["integration", 1], ["integration", 2]]) {
     const split = partitionGroup(group, parts);
     assert.equal(split.length, parts);
     assert.deepEqual(split.flatMap((part) => part.files).sort(), specsForGroup(group));

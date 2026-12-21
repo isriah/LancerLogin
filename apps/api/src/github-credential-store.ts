@@ -24,9 +24,14 @@
  *
  * Transition guard: while the repository still has upgrade-web.yml, that workflow runs the repository's own scripts in a
  * job that later receives the Cloudflare credential. One token that can both change contents and start workflows could
- * rewrite those scripts and run them, so such a token is refused at save, and again before each commit made with a
- * pasted token (the owner can add Contents on GitHub later without pasting again). Required reviewers on the production
- * environment are the complete gate; this guard only removes the easy path.
+ * rewrite those scripts and run them. Such a token is still accepted at save, so an Admin needs one token pasted once,
+ * but it is kept "pending switch" (contents: "switch" in its sealed value): it starts updates and opens the one pull
+ * request that removes upgrade-web.yml (Switch to the LancerLogin workflow, the transition proposal in web-updates.ts),
+ * and nothing else writes to the repository with it. Module changes keep the earlier selection secret, or wait. Once a
+ * contents read of main shows lancerlogin.yml and no upgrade-web.yml (Check again, the next Settings >
+ * Updates load, or Settings > Modules), the marker is dropped and the token serves everything. Each commit made with a
+ * pasted token is guarded again (the owner can add Contents on GitHub later without pasting again). Required reviewers
+ * on the production environment are the complete gate; this guard only removes the easy path.
  *
  * The rest of the Worker keeps reading env.WEB_UPDATE_TOKEN and env.MODULE_SELECTION_TOKEN; withGitHubCredentials returns
  * a copy of env with those four values set from this decision. The value is never returned, logged or audited.
@@ -56,6 +61,11 @@ export type CredentialOrigin = {
   selection: "stored" | "legacy" | "none";
   /** GitHub refused the pasted token the repository's contents when it was saved. */
   savedWithoutContents: boolean;
+  /**
+   * The pasted token can reach the repository's contents but was saved while upgrade-web.yml was there: it starts updates
+   * and opens the switch pull request only, until the switch is seen merged. Absent otherwise.
+   */
+  switchPending?: true;
   /**
    * Earlier Worker secrets set again in Cloudflare after they were marked removed (by a workflow, or by hand), so Settings
    * can say why they are not used. Names only, never values. Absent when there are none, and while a pasted token is in
@@ -117,6 +127,7 @@ export async function markRemovedStatements<S extends { bind(...values: unknown[
   return Promise.all(purposes.map(async (purpose) => database.prepare(markRemoved).bind(purpose, await markerFingerprint(env[legacy.find((entry) => entry.purpose === purpose)!.token], env.INTEGRATION_KEY), now)));
 }
 
+/** contents in a sealed token: "refused" for an Actions-only token, "switch" for one pending the switch (see above). */
 type Opened = { token: string; contents?: string };
 async function open(row: Row | undefined, key: string | undefined): Promise<Opened | undefined> {
   if (!row?.ciphertext || !row.iv || !integrationKeyUsable(key)) return undefined;
@@ -181,6 +192,9 @@ async function resolveTokens(env: CredentialEnv, database: Database, rows: Map<s
   if (opened) {
     const expiry = pasted!.expires_at ?? undefined;
     resolved.WEB_UPDATE_TOKEN = opened.token; resolved.WEB_UPDATE_TOKEN_EXPIRES_AT = expiry; origin.source = "stored"; origin.savedWithoutContents = opened.contents === "refused";
+    // Pending the switch: never used for module commits. The earlier selection secret serves them while there is one;
+    // otherwise they wait for the switch.
+    if (opened.contents === "switch") { origin.switchPending = true; await useSelection(); return resolved; }
     // An Actions-only token leaves module changes with the earlier selection secret while there is one.
     if (opened.contents !== "refused" || !await useSelection()) { resolved.MODULE_SELECTION_TOKEN = opened.token; resolved.MODULE_SELECTION_TOKEN_EXPIRES_AT = expiry; origin.selection = "stored"; }
     return resolved;
@@ -228,6 +242,20 @@ function repository(env: CredentialEnv): string {
   return env.UPDATE_REPOSITORY!;
 }
 const rateLimited = (response: Response) => response.status === 429 || response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after"));
+/**
+ * A 403 for GitHub's secondary rate limit, which can come without either header: GitHub says so only in the body
+ * ("You have exceeded a secondary rate limit", earlier "abuse detection"). Taken as a refusal it would read as a token
+ * without Contents (ledger N49). The JSON message is matched, or, when the body is not JSON (an HTML page, say), its
+ * text. Reads a copy of the body, so callers can still read it.
+ */
+const secondaryLimitWording = /secondary rate limit|abuse detection/i;
+async function secondaryRateLimited(response: Response): Promise<boolean> {
+  if (response.status !== 403) return false;
+  const text = await response.clone().text().catch(() => "");
+  let message: unknown;
+  try { message = (JSON.parse(text) as { message?: unknown } | null)?.message; } catch { message = undefined; }
+  return secondaryLimitWording.test(typeof message === "string" ? message : text);
+}
 async function ask(token: string, path: string): Promise<Response> {
   const headers = new Headers({ accept: "application/vnd.github+json", "user-agent": "LancerLogin", "x-github-api-version": "2026-03-10", authorization: `Bearer ${token}` });
   let response: Response;
@@ -236,18 +264,32 @@ async function ask(token: string, path: string): Promise<Response> {
   catch { return fail(503, "provider_unavailable", "GitHub is unavailable. The token was not saved; try again."); }
   if (response.status >= 300 && response.status < 400) fail(503, "provider_unavailable", "GitHub returned an unexpected redirect. The token was not saved.");
   if (response.status === 401) fail(400, "token_rejected", "GitHub rejected this token. It was mistyped, revoked or has expired. Nothing was saved.");
-  if (rateLimited(response)) fail(429, "cooldown", "GitHub requires a cooldown. The token was not saved; try again later.");
+  if (rateLimited(response) || await secondaryRateLimited(response)) fail(429, "cooldown", "GitHub requires a cooldown. The token was not saved; try again later.");
   if (response.status >= 500) fail(503, "provider_unavailable", "GitHub is unavailable. The token was not saved; try again.");
   return response;
 }
 const workflowFiles = ["lancerlogin.yml", "upgrade-web.yml"] as const;
 const earlierWorkflow = "upgrade-web.yml";
 export const contentsWithEarlierWorkflowCode = "token_contents_with_earlier_workflow";
-/** Why one token with Contents is refused while upgrade-web.yml is still in the repository, and the two ways out. */
-export const contentsWithEarlierWorkflowMessage = (repo: string) => `${repo} still has the earlier update workflow, upgrade-web.yml, which runs the repository's own scripts in a job that receives the Cloudflare credential. A token that can both start workflows and reach the repository's contents could change those scripts, so it is not accepted while that file exists. Either replace the earlier workflows with the LancerLogin launcher (use Update repository files under Diagnostics and merge its pull request, or delete upgrade-web.yml once lancerlogin.yml is in place), or use a token with Actions only; module changes then keep using the earlier module token. A token with Contents: Read-only cannot be told apart from one that can write, so it is refused too. Required reviewers on the production environment are the complete protection either way.`;
+/** Why the pasted token does not change the repository's contents while upgrade-web.yml is still there, and the way out. */
+export const contentsWithEarlierWorkflowMessage = (repo: string) => `${repo} still has the earlier update workflow, upgrade-web.yml, which runs the repository's own scripts in a job that receives the Cloudflare credential. The GitHub token is not used to change the repository's contents while that file exists. Choose Switch to the LancerLogin workflow under Settings > Updates > Setup and merge the pull request it opens. Required reviewers on the production environment are the complete protection either way.`;
 /** Whether GitHub's answer for a workflow says its file is in the repository. Deleted files stay listed as "deleted". */
 function workflowPresent(response: Response, info: { state?: unknown } | undefined): boolean {
   return response.ok && typeof info?.state === "string" && info.state !== "deleted";
+}
+/**
+ * Whether the switch to the LancerLogin workflow is merged, by one contents read of .github/workflows on main:
+ * lancerlogin.yml is there and upgrade-web.yml is not. main, not the default branch: the Worker dispatches with ref main,
+ * commits module changes to main and opens the switch pull request against main, so main is the branch that decides.
+ * Not the Actions listing, which GitHub can keep showing a deleted workflow in for months (ledger N49). Anything but a
+ * readable folder is "not yet"; a token without Contents never reads it. Throws only what ask() throws.
+ */
+async function switchMerged(repo: string, token: string): Promise<boolean> {
+  const response = await ask(token, `/repos/${repo}/contents/.github/workflows?ref=main`);
+  const entries = response.ok ? await response.json().catch(() => undefined) : undefined;
+  if (!Array.isArray(entries)) return false;
+  const files = new Set(entries.flatMap((entry: { type?: unknown; name?: unknown }) => entry?.type === "file" && typeof entry.name === "string" ? [entry.name] : []));
+  return files.has("lancerlogin.yml") && !files.has(earlierWorkflow);
 }
 const paused = "SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1";
 /**
@@ -267,13 +309,19 @@ async function writeUnlessPaused(database: Database, purposeRow: unknown[], then
 /** Deletes the Worker's copies of earlier secrets that a pasted token now replaces. Markers stay. */
 const dropCopies = (database: Database, keepSelection: boolean) => database.prepare(`DELETE FROM installation_github_credentials WHERE installation_id = 'primary' AND purpose NOT IN ('github'${keepSelection ? ", 'selection'" : ""}) AND ciphertext IS NOT NULL AND NOT EXISTS (${paused})`);
 
-export type SavedCredential = { expiresAt: string | null; verifiedAt: string; workflow: typeof workflowFiles[number]; contents: "readable" | "refused" | "unknown"; moduleChanges: "stored" | "legacy" | "none" };
+/** switchPending: saved while upgrade-web.yml is there; the next step is Switch to the LancerLogin workflow. */
+export type SavedCredential = { expiresAt: string | null; verifiedAt: string; workflow: typeof workflowFiles[number]; contents: "readable" | "refused" | "unknown"; moduleChanges: "stored" | "legacy" | "none"; switchPending?: true };
 /**
  * Verifies a pasted token and stores it. Reads only: the repository is the configured one and private, and the launcher
  * or the earlier update workflow is active in it. A read cannot prove a write permission, so Actions and Contents write
  * show at the first dispatch or commit. At most four GitHub requests and one D1 batch.
  */
-export async function saveGitHubCredential(env: CredentialEnv, input: unknown, actorId: string): Promise<SavedCredential> {
+/**
+ * canSwitch: this Worker can propose the switch to the LancerLogin workflow (it has an installation slug). Without it, a
+ * token with Contents is refused while upgrade-web.yml is there, as before the switch, so nobody stores a token for a
+ * switch that cannot happen.
+ */
+export async function saveGitHubCredential(env: CredentialEnv, input: unknown, actorId: string, { canSwitch = true }: { canSwitch?: boolean } = {}): Promise<SavedCredential> {
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some((key) => key !== "token")) fail(400, "invalid_request", "Send only the token.");
   const raw = (input as { token?: unknown }).token;
   const token = typeof raw === "string" ? raw.trim() : "";
@@ -300,26 +348,36 @@ export async function saveGitHubCredential(env: CredentialEnv, input: unknown, a
     if (!workflow && info!.state === "active" && info!.path === `.github/workflows/${file}`) workflow = file;
   }
   if (!workflow) fail(409, "token_workflow_missing", `Neither the LancerLogin workflow nor upgrade-web.yml is active in ${repo}, or this token has no Actions permission. Nothing was saved.`);
-  // One contents read. With the earlier workflow present it reads that file, which exists, so only GitHub's refusal
-  // (403) shows a token without Contents, and anything else refuses the save. Otherwise module changes are optional:
-  // a refusal is recorded, and a missing lancerlogin.modules.json (404) says nothing.
-  const probe = await ask(token, `/repos/${repo}/contents/${earlierPresent ? `.github/workflows/${earlierWorkflow}` : "lancerlogin.modules.json"}?ref=main`);
-  const contents: SavedCredential["contents"] = probe.status === 403 ? "refused" : probe.ok ? "readable" : "unknown";
-  if (earlierPresent && contents !== "refused") fail(409, contentsWithEarlierWorkflowCode, `${contentsWithEarlierWorkflowMessage(repo)} Nothing was saved.`);
-  const sealed = await encryptIntegration(contents === "refused" ? { token, contents } : { token }, env.INTEGRATION_KEY!);
+  // One contents read: the repository's root on its default branch (no ref). A private repository with an active
+  // workflow is never empty, so a token with Contents always reads it, and 403 and 404 alike are a token without
+  // Contents, however GitHub words that (ledger N49); any other answer is unknown. (Not .github/workflows: GitHub keeps
+  // listing workflows as active after their files are gone, so that folder can be missing.) With the earlier workflow
+  // present, a token not shown to lack Contents is saved pending the switch (see the transition guard above).
+  const probe = await ask(token, `/repos/${repo}/contents`);
+  const refused = probe.status === 403 || probe.status === 404;
+  const contents: SavedCredential["contents"] = refused ? "refused" : probe.ok ? "readable" : "unknown";
+  if (earlierPresent && contents !== "refused" && !canSwitch) fail(409, contentsWithEarlierWorkflowCode, `${repo} still has the earlier update workflow, upgrade-web.yml, which runs the repository's own scripts in a job that receives the Cloudflare credential, and this installation cannot switch to the LancerLogin workflow from the dashboard because it does not know its installation slug. So a token that can reach the repository's contents is not accepted while that file exists. Use a token with Actions only; module changes then keep using the earlier module token. Required reviewers on the production environment are the complete protection either way. Nothing was saved.`);
+  const switchPending = earlierPresent && contents !== "refused";
+  const sealed = await encryptIntegration(contents === "refused" ? { token, contents } : switchPending ? { token, contents: "switch" } : { token }, env.INTEGRATION_KEY!);
   const now = new Date().toISOString(); const expiresAt = expiry === null ? null : new Date(expiry).toISOString();
-  // An Actions-only token leaves the earlier selection secret's copy in place: module changes keep using it.
-  await writeUnlessPaused(database, [sealed.ciphertext, sealed.iv, expiresAt, now, now, actorId], [dropCopies(database, contents === "refused")]);
+  // An Actions-only token, or one pending the switch, leaves the earlier selection secret's copy in place: module changes keep using it.
+  await writeUnlessPaused(database, [sealed.ciphertext, sealed.iv, expiresAt, now, now, actorId], [dropCopies(database, contents === "refused" || switchPending)]);
   // What GitHub just said about this token, for both of its uses.
   for (const kind of ["dispatch", "selection"] as const) observeCredentialResponse(kind, token, metadata);
   observeContentsAccess(token, contents === "refused" ? false : contents === "readable" ? true : undefined);
   const after = await withGitHubCredentials(unresolved(env), { fresh: true });
-  return { expiresAt, verifiedAt: now, workflow: workflow!, contents, moduleChanges: after.githubCredential?.selection ?? "none" };
+  return { expiresAt, verifiedAt: now, workflow: workflow!, contents, moduleChanges: after.githubCredential?.selection ?? "none", ...(switchPending ? { switchPending: true as const } : {}) };
 }
 
 /**
  * Before a pasted token commits to the repository: the same transition guard as at save, because Contents can be added
- * to a saved token on GitHub without pasting it again. One read; only a missing upgrade-web.yml lets the commit through.
+ * to a saved token on GitHub without pasting it again. One read when GitHub no longer lists upgrade-web.yml. When it
+ * still does, a second read: the contents check that ends the switch (switchMerged). GitHub can keep a deleted workflow
+ * listed as active for months (ledger N49), and with the one-token switch the token that commits is the same one that
+ * was saved with Contents beside upgrade-web.yml, so going by the Actions listing alone would keep module changes off for
+ * good after the switch is merged. What stays open (N49): a dispatch can name a branch other than main that
+ * still has the file, and Actions write can re-enable a disabled workflow; required reviewers on the production
+ * environment are the gate for that.
  */
 export async function requireNoEarlierWorkflow(env: CredentialEnv, token: string): Promise<void> {
   const repo = repository(env);
@@ -327,7 +385,10 @@ export async function requireNoEarlierWorkflow(env: CredentialEnv, token: string
   if (response.status === 404) return;
   const info = response.ok ? await response.json().catch(() => undefined) as { state?: unknown } | undefined : undefined;
   if (response.ok && info && !workflowPresent(response, info)) return;
-  if (response.ok && typeof info?.state === "string") fail(409, contentsWithEarlierWorkflowCode, `${contentsWithEarlierWorkflowMessage(repo)} No change was made.`);
+  if (response.ok && typeof info?.state === "string") {
+    if (await switchMerged(repo, token)) return;
+    fail(409, contentsWithEarlierWorkflowCode, `${contentsWithEarlierWorkflowMessage(repo)} No change was made.`);
+  }
   fail(503, "provider_unavailable", "GitHub did not answer the workflow check. No change was made; try again.");
 }
 
@@ -354,36 +415,46 @@ const contentsProbeIntervalMs = 60_000;
 let lastContentsProbe: { ciphertext: string; at: number } | undefined;
 /**
  * When the contents re-probe may next ask GitHub about the saved token (a past time when it may now), or null when it
- * would not ask at all: no pasted token saved without Contents. One D1 read.
+ * would not ask at all: no pasted token saved without Contents or pending the switch. One D1 read.
  */
 export async function contentsRecheckAvailableAt(env: CredentialEnv): Promise<number | null> {
   try {
     const database = env.DB; if (!database || !integrationKeyUsable(env.INTEGRATION_KEY)) return null;
     const pasted = (await readRows(database)).get("github");
-    if (!pasted?.ciphertext || (await open(pasted, env.INTEGRATION_KEY))?.contents !== "refused") return null;
-    return lastContentsProbe?.ciphertext === pasted.ciphertext ? lastContentsProbe.at + contentsProbeIntervalMs : 0;
+    const contents = pasted?.ciphertext ? (await open(pasted, env.INTEGRATION_KEY))?.contents : undefined;
+    if (contents !== "refused" && contents !== "switch") return null;
+    return lastContentsProbe?.ciphertext === pasted!.ciphertext ? lastContentsProbe.at + contentsProbeIntervalMs : 0;
   } catch { return null; }
 }
 /**
  * A pasted token that was saved without access to the repository's contents: asks GitHub again, because the owner can
  * add Contents to it without pasting. When GitHub no longer refuses and the transition guard allows it (no
  * upgrade-web.yml in the repository), records that, so the token serves module changes too, and audits it in the same
- * batch (actorId: the Admin whose request asked, if any; never the token or its ciphertext). At most two GitHub reads,
- * at most once a minute per isolate. Returns whether the state changed; never throws.
+ * batch (actorId: the Admin whose request asked, if any; never the token or its ciphertext). At most three GitHub
+ * reads, at most once a minute per isolate. Returns whether the state changed; never throws.
+ *
+ * force skips the once-a-minute limit: only for GitHub's own word that the switch is merged (repository_files_current).
+ *
+ * A pasted token pending the switch: one contents read (switchMerged). Once the switch pull request is merged, the
+ * marker is dropped the same way, so the token serves module changes too. That is the end of the switch.
  */
-export async function refreshContentsAccess(env: CredentialEnv, { actorId }: { actorId?: string } = {}): Promise<boolean> {
+export async function refreshContentsAccess(env: CredentialEnv, { actorId, force = false }: { actorId?: string; force?: boolean } = {}): Promise<boolean> {
   try {
     const database = env.DB; if (!database || !integrationKeyUsable(env.INTEGRATION_KEY)) return false;
     const pasted = (await readRows(database)).get("github");
     const opened = await open(pasted, env.INTEGRATION_KEY);
-    if (!pasted?.ciphertext || !opened || opened.contents !== "refused") return false;
-    if (lastContentsProbe?.ciphertext === pasted.ciphertext && Date.now() - lastContentsProbe.at < contentsProbeIntervalMs) return false;
+    if (!pasted?.ciphertext || !opened || (opened.contents !== "refused" && opened.contents !== "switch")) return false;
+    if (!force && lastContentsProbe?.ciphertext === pasted.ciphertext && Date.now() - lastContentsProbe.at < contentsProbeIntervalMs) return false;
     lastContentsProbe = { ciphertext: pasted.ciphertext, at: Date.now() };
     const repo = repository(env);
-    // Only GitHub's refusal (403) shows a token without Contents; a missing file (404) is an answer from a token with it.
-    const probe = await ask(opened.token, `/repos/${repo}/contents/lancerlogin.modules.json?ref=main`);
-    if (probe.status !== 200 && probe.status !== 404) return false;
-    await requireNoEarlierWorkflow(env, opened.token);
+    if (opened.contents === "switch") { if (!await switchMerged(repo, opened.token)) return false; }
+    else {
+      // The same read as at save: the repository root on the default branch, which only a token with Contents reads; 403
+      // and 404 alike are a token without it (ledger N49: GitHub may answer either).
+      const probe = await ask(opened.token, `/repos/${repo}/contents`);
+      if (probe.status !== 200) return false;
+      await requireNoEarlierWorkflow(env, opened.token);
+    }
     const sealed = await encryptIntegration({ token: opened.token }, env.INTEGRATION_KEY);
     // updated_at stays, so the table's trigger does not audit this as an Admin's save; the old ciphertext must still be
     // the one read. The record of the re-seal is written only if the re-seal was: it is keyed on the new ciphertext,
@@ -391,7 +462,7 @@ export async function refreshContentsAccess(env: CredentialEnv, { actorId }: { a
     const now = new Date().toISOString();
     const statements = [
       database.prepare(`UPDATE installation_github_credentials SET ciphertext = ?, iv = ? WHERE installation_id = 'primary' AND purpose = 'github' AND ciphertext = ? AND NOT EXISTS (${paused}) RETURNING purpose`).bind(sealed.ciphertext, sealed.iv, pasted.ciphertext),
-      database.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', (SELECT id FROM users WHERE id = ?), 'web_update.credential_contents_recorded', 'github_credential', 'github', json_object('contents', 'readable'), ? WHERE EXISTS (SELECT 1 FROM installations WHERE id = 'primary') AND EXISTS (SELECT 1 FROM installation_github_credentials WHERE installation_id = 'primary' AND purpose = 'github' AND ciphertext = ?)").bind(`github-credential:${crypto.randomUUID()}`, actorId ?? null, now, sealed.ciphertext),
+      database.prepare(`INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', (SELECT id FROM users WHERE id = ?), 'web_update.credential_contents_recorded', 'github_credential', 'github', ${opened.contents === "switch" ? "json_object('contents', 'readable', 'switch', 'merged')" : "json_object('contents', 'readable')"}, ? WHERE EXISTS (SELECT 1 FROM installations WHERE id = 'primary') AND EXISTS (SELECT 1 FROM installation_github_credentials WHERE installation_id = 'primary' AND purpose = 'github' AND ciphertext = ?)`).bind(`github-credential:${crypto.randomUUID()}`, actorId ?? null, now, sealed.ciphertext),
     ];
     const changed = database.batch ? (await database.batch(statements))[0] as Result | undefined : await (async () => { const result = await statements[0]!.all(); await statements[1]!.run(); return result; })();
     invalidateGitHubCredentials(database);

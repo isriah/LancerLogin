@@ -91,6 +91,18 @@ test("reset and vault failures remain separate from command delivery and invalid
   body = reply(); const restored = await client.poll({ fingerprints: true }); await restored.fingerprints.vault.list(undefined, async () => { reads++; return manifest(); }); assert.equal(reads, 2);
 });
 
+test("a command type this kiosk does not know is handed on to be refused by itself; the rest of the poll still works (N30)", async () => {
+  let body = { ...reply(), command: { id: "synthetic-later", type: "some_later_command", arguments: { slot: 14 } } };
+  const client = createKioskPollClient(config, { fetchImpl: async () => Response.json(body) });
+  const result = await client.poll({ fingerprints: true, configuration: true });
+  assert.deepEqual(result.command, body.command, "the command runner completes it as unsupported");
+  assert.equal(result.configuration().kiosk.id, config.kioskId); assert.equal((await result.fingerprints.roster()).members.length, 1);
+  // A command without a usable id or type is still a malformed reply.
+  for (const command of [{ id: "synthetic" }, { id: "synthetic", type: 7 }, { id: "bad id!", type: "reload_display" }, { id: "synthetic", type: "x".repeat(65) }]) {
+    body = { ...reply(), command }; await assert.rejects(client.poll(), /unavailable/, JSON.stringify(command));
+  }
+});
+
 test("malformed or out-of-order manifests cannot enter the cache", async () => {
   const client = createKioskPollClient(config, { fetchImpl: async () => Response.json(reply()) });
   const result = await client.poll({ fingerprints: true }); let reads = 0;

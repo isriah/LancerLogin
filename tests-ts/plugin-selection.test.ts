@@ -66,6 +66,8 @@ class GitHub {
   conflictNextPut = false; putStatus?: number;
   /** Which update workflows the private repository has: the earlier upgrade-web.yml, and the launcher. */
   earlierWorkflow = true; launcher = false;
+  /** Whether upgrade-web.yml is in .github/workflows on the default branch; by default as earlierWorkflow says. GitHub can keep listing it after it is gone. */
+  earlierWorkflowFile?: boolean;
   /** The plugin repository's published releases, newest publication first, and what each tag resolves to. */
   releases: object[] | number = [
     { tag_name: "v1.1.0-nightly.20261025", draft: false, prerelease: true, immutable: true, html_url: "https://github.com/example/lancerlogin-carpool/releases/tag/v1.1.0-nightly.20261025" },
@@ -87,10 +89,21 @@ class GitHub {
       assert.equal(url.origin, "https://api.github.com");
       const path = url.pathname;
       if (path === "/repos/example/private-install") return Response.json({ private: true });
+      // The repository root on the default branch, which the pasted token's Contents probe reads (ledger N49). The probe
+      // names no ref; a read that names one is not answered here.
+      if (path === "/repos/example/private-install/contents" && !url.search) {
+        assert.equal(headers.get("authorization"), `Bearer ${selectionToken}`);
+        return Response.json([{ type: "dir", name: ".github", path: ".github" }, { type: "file", name: "lancerlogin.modules.json", path: "lancerlogin.modules.json" }]);
+      }
       const file = /^\/repos\/example\/private-install\/contents\/(.+)$/.exec(path);
       if (file) {
         assert.equal(headers.get("authorization"), `Bearer ${selectionToken}`);
         const name = decodeURIComponent(file[1]!);
+        // The switch's contents read of the workflows folder on main.
+        if (name === ".github/workflows" && method === "GET" && url.search === "?ref=main") {
+          const names = [...(this.launcher ? ["lancerlogin.yml"] : []), ...(this.earlierWorkflowFile ?? this.earlierWorkflow ? ["upgrade-web.yml"] : [])];
+          return names.length ? Response.json(names.map((entry) => ({ type: "file", name: entry, path: `.github/workflows/${entry}` }))) : new Response(null, { status: 404 });
+        }
         if (method === "PUT") {
           assert.equal(name, "lancerlogin.modules.json");
           if (this.putStatus) return new Response(null, { status: this.putStatus });
@@ -774,7 +787,7 @@ test("metadata that cannot be read or checked here does not refuse a commit; com
 
 test("a beta Core satisfies the ranges the pinned official and known plugins declare, at commit as in composition", async () => {
   // The Core ranges declared at the commits in scripts/official-modules.json and scripts/known-modules.json.
-  const declared = { "hour-tracking": ">=2.1.0-beta.7 <3.0.0", carpool: ">=2.0.0-beta.11 <3.0.0" };
+  const declared = { "hour-tracking": ">=2.1.0-beta.7 <3.0.0", carpool: ">=2.1.0-beta.23 <3.0.0" };
   const version = (JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version;
   await withGitHub(async (github) => {
     const base = github.pluginPackage as { lancerlogin: Record<string, unknown> };
@@ -782,7 +795,7 @@ test("a beta Core satisfies the ranges the pinned official and known plugins dec
       github.files.delete("lancerlogin.modules.json"); github.pluginPackage = { ...base, lancerlogin: { ...base.lancerlogin, core: range } };
       return commitPluginChange({ ...environment(), RELEASE_VERSION: core } as ReturnType<typeof environment>, fresh, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed);
     };
-    for (const core of [version, "2.1.0-beta.10", "2.1.0"]) for (const range of Object.values(declared)) {
+    for (const core of [version, "2.1.0-beta.23", "2.1.0"]) for (const range of Object.values(declared)) {
       await commitOn(core, range);
       assert.equal(JSON.parse(github.files.get("lancerlogin.modules.json")!).modules[0].commit, pluginCommit, `${core} ${range}`);
     }
@@ -1371,7 +1384,7 @@ test("one pasted token commits a module selection and starts the update; without
     // While the repository still has upgrade-web.yml, which runs the repository's own scripts beside the Cloudflare
     // credential, one token that can commit and start workflows is refused before anything is written.
     await assert.rejects(commitPluginChange(resolved, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed),
-      (error: { code?: string; message?: string }) => error.code === "token_contents_with_earlier_workflow" && /Actions only/.test(error.message ?? "") && /Required reviewers on the production environment/.test(error.message ?? "") && /No change was made/.test(error.message ?? ""));
+      (error: { code?: string; message?: string }) => error.code === "token_contents_with_earlier_workflow" && /Switch to the LancerLogin workflow/.test(error.message ?? "") && /Required reviewers on the production environment/.test(error.message ?? "") && /No change was made/.test(error.message ?? ""));
     assert.equal(github.calls.some((entry) => entry.method === "PUT"), false); assert.equal(github.files.has("lancerlogin.modules.json"), false);
     // With the launcher in place and the earlier workflow gone, the same token commits.
     github.earlierWorkflow = false; github.launcher = true;
@@ -1439,6 +1452,39 @@ test("before an expired earlier module token fails a module request, the pasted 
     // Nothing was pasted again and no save was audited; the re-seal is recorded once, for the Admin whose request asked.
     assert.equal(env.DB.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE target_type = 'github_credential' AND action != 'web_update.credential_contents_recorded'").get()?.n, 1);
     assert.deepEqual(env.DB.sqlite.prepare("SELECT actor_user_id AS actor FROM audit_log WHERE action = 'web_update.credential_contents_recorded'").all().map((row) => ({ ...row })), [{ actor: "admin" }]);
+  });
+  resetCredentialObservations(); resetContentsProbe();
+});
+
+test("a token saved pending the switch never commits module changes, and commits them once the switch is merged", async () => {
+  const { encryptIntegration } = await import("../apps/api/src/integration-crypto.ts");
+  const { withGitHubCredentials, resetContentsProbe } = await import("../apps/api/src/github-credential-store.ts");
+  // One token with Contents, saved while upgrade-web.yml was in the repository, and no earlier module token.
+  const env = { ...environment(), INTEGRATION_KEY: secret, INSTALLATION_SLUG: "example", WEB_UPDATE_TOKEN: undefined, WEB_UPDATE_TOKEN_EXPIRES_AT: undefined, MODULE_SELECTION_TOKEN: undefined, MODULE_SELECTION_TOKEN_EXPIRES_AT: undefined } as Env & { DB: D1 };
+  const sealed = await encryptIntegration({ token: selectionToken, contents: "switch" }, secret);
+  env.DB.sqlite.prepare("INSERT INTO installation_github_credentials (purpose, ciphertext, iv, expires_at, verified_at, updated_at, updated_by) VALUES ('github', ?, ?, ?, ?, ?, 'admin')").run(sealed.ciphertext, sealed.iv, new Date(Date.now() + 30 * 86_400_000).toISOString(), new Date().toISOString(), new Date().toISOString());
+  resetCredentialObservations(); resetContentsProbe();
+  const cookie = `lancerlogin_session=${await createSessionCodec(secret).issue({ userId: "admin", role: "admin" })}`;
+  const call = (path: string, body?: unknown) => worker.fetch(new Request(`https://api.example.test${path}`, { method: body === undefined ? "GET" : "POST", headers: { cookie, origin, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), env);
+  await withGitHub(async (github) => {
+    const pending = await withGitHubCredentials(env, { fresh: true });
+    // Updates use it; module changes do not, and say why.
+    assert.equal(pending.WEB_UPDATE_TOKEN, selectionToken); assert.equal(pending.MODULE_SELECTION_TOKEN, undefined);
+    assert.deepEqual(pending.githubCredential && [pending.githubCredential.selection, pending.githubCredential.switchPending], ["none", true]);
+    await assert.rejects(commitPluginChange(pending, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed),
+      (error: { code?: string; message?: string }) => error.code === "selection_switch_pending" && /Switch to the LancerLogin workflow/.test(error.message ?? ""));
+    const review = await call("/admin/plugins/review", add);
+    assert.equal(review.status, 409); assert.equal((await review.json()).code, "selection_switch_pending");
+    assert.equal(github.calls.some((entry) => entry.method === "PUT"), false, "nothing was committed");
+    // Merged: the launcher is in place and upgrade-web.yml left the default branch, though GitHub still lists it.
+    github.launcher = true; github.earlierWorkflowFile = false; resetContentsProbe();
+    assert.equal((await call("/admin/plugins")).status, 200);
+    const switched = await withGitHubCredentials(env, { fresh: true });
+    assert.equal(switched.MODULE_SELECTION_TOKEN, selectionToken);
+    assert.deepEqual(switched.githubCredential && [switched.githubCredential.selection, switched.githubCredential.switchPending], ["stored", undefined]);
+    const committed = await commitPluginChange(switched, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed);
+    assert.equal(committed.committed.selectionSha, blob(github.files.get("lancerlogin.modules.json")!));
+    assert.deepEqual(env.DB.sqlite.prepare("SELECT actor_user_id AS actor, metadata_json AS metadata FROM audit_log WHERE action = 'web_update.credential_contents_recorded'").all().map((row) => ({ ...row })), [{ actor: "admin", metadata: JSON.stringify({ contents: "readable", switch: "merged" }) }]);
   });
   resetCredentialObservations(); resetContentsProbe();
 });

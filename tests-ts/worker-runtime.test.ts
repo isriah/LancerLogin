@@ -580,8 +580,9 @@ test("paired kiosk receives configured authentication method without credential 
 
 test("Admin queues only fixed recovery and latest-stable update commands", async () => {
   const database = new FakeDatabase();
-  database.rows.set("FROM kiosks", { id: "kiosk-1", name: "Front desk", active: 1, releaseVersion: "0.21.0", lastSeenAt: "2026-09-05T12:00:00.000Z" });
+  // The command read names kiosks too (Remove link waits for a held list), so its fragment is matched first.
   database.rows.set("FROM kiosk_commands", { id: "command-1", type: "reload_display", createdAt: "2026-09-01T20:00:00.000Z" });
+  database.rows.set("FROM kiosks", { id: "kiosk-1", name: "Front desk", active: 1, releaseVersion: "0.21.0", lastSeenAt: "2026-09-05T12:00:00.000Z" });
   const env = { APP_MODE: "configured", ALLOWED_ORIGIN: "https://dashboard.example.test", SESSION_KEY: sessionSecret, DB: database } as unknown as Env;
   const operator = await worker.fetch(request("/admin/kiosks/kiosk-1/commands", { command: "reboot" }, { cookie: await sessionCookie("operator") }), env);
   assert.equal(operator.status, 403);

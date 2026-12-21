@@ -403,12 +403,14 @@ let repositoryGraph;
 const graph = () => repositoryGraph ??= buildTestClosures(readRepository, () => repositoryFiles);
 
 // PR #108 bumped the Outreach pin and broke two suites that Quick check, matching text one
-// hop deep, did not run; #109 fixed tests-ts/fixtures/backup-database.ts and again missed carpool-platform.
+// hop deep, did not run; #109 fixed tests-ts/fixtures/backup-database.ts and again missed carpool-platform, which
+// reached it through a literal import(). carpool-platform now comes from the Carpool plugin's core-tests/, so
+// api-data-integrity, which also loads backup-database.ts with a literal import(), stands in for it.
 test("the closures reach what #108 and #109 changed", { skip: !repositoryFiles && "no git checkout" }, () => {
   const { closures } = graph();
   assert.ok(closures.get("tests-ts/module-plugin-worker.test.ts").has("scripts/official-modules.json"));
-  assert.ok(closures.get("tests-ts/carpool-platform.test.ts").has("scripts/official-modules.json"));
-  assert.ok(closures.get("tests-ts/carpool-platform.test.ts").has("tests-ts/fixtures/backup-database.ts"));
+  assert.ok(closures.get("tests-ts/api-data-integrity.test.ts").has("scripts/official-modules.json"));
+  assert.ok(closures.get("tests-ts/api-data-integrity.test.ts").has("tests-ts/fixtures/backup-database.ts"));
 });
 
 test("the closure walk stays fast", { skip: !repositoryFiles && "no git checkout" }, () => {

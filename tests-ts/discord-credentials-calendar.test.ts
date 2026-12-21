@@ -17,7 +17,7 @@ import { encryptIntegration } from "../apps/api/src/integration-crypto.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
 import { BackupDatabase, sessionSecret } from "./fixtures/backup-database.ts";
 import { countingDatabase } from "./fixtures/report-query-budget.ts";
-import { SchedulerBudgetError } from "../apps/api/src/scheduler-budget.ts";
+import { SchedulerBudget, SchedulerBudgetError, type PassCost } from "../apps/api/src/scheduler-budget.ts";
 
 const origin = "https://dashboard.example.test";
 const serverA = "123456789012345678"; const serverB = "523456789012345678";
@@ -26,7 +26,8 @@ const day = 86_400_000;
 const keys = generateKeyPairSync("ed25519");
 const publicKey = (keys.publicKey.export({ format: "der", type: "spki" }) as Buffer).subarray(-32).toString("hex");
 const credentials = (guildId: string, botToken: string) => ({ botToken, applicationId, guildId, channelId: channel, publicKey });
-type RemoteEvent = { name: string; location?: string };
+/** `creator` is the Application that made the event, as Discord's `creator_id` names it; the saved bot's for its creates. */
+type RemoteEvent = { name: string; location?: string; creator?: string };
 
 async function fixture(context: TestContext) {
   const db = new BackupDatabase(); context.after(() => db.close());
@@ -53,11 +54,11 @@ async function fixture(context: TestContext) {
       const events = remote.servers.get(server!);
       if (!events || remote.unknownServers.has(server!)) return answer(Response.json({ message: "Unknown Guild", code: 10004 }, { status: 404 }));
       if (!reaches(token, server!)) return answer(Response.json({ message: "Missing Access", code: 50001 }, { status: 403 }));
-      if (!event && method === "GET") return answer(Response.json([...events].map(([id, value]) => ({ id, name: value.name, entity_metadata: { location: value.location } }))));
-      if (!event) { const id = String(900000000000000000n + BigInt(remote.ids += 1)); events.set(id, { name: body.name, location: body.entity_metadata?.location }); return answer(Response.json({ id })); }
+      if (!event && method === "GET") return answer(Response.json([...events].map(([id, value]) => ({ id, name: value.name, entity_metadata: { location: value.location }, ...(value.creator ? { creator_id: value.creator } : {}) }))));
+      if (!event) { const id = String(900000000000000000n + BigInt(remote.ids += 1)); events.set(id, { name: body.name, location: body.entity_metadata?.location, creator: applicationId }); return answer(Response.json({ id })); }
       if (!events.has(event)) return answer(Response.json({ message: "Unknown Guild Scheduled Event", code: 10070 }, { status: 404 }));
       if (method === "DELETE") { events.delete(event); return answer(new Response(null, { status: 204 })); }
-      events.set(event, { name: body.name, location: body.entity_metadata?.location }); return answer(Response.json({ id: event }));
+      events.set(event, { ...events.get(event)!, name: body.name, location: body.entity_metadata?.location }); return answer(Response.json({ id: event }));
     }
     // Other scheduled jobs (commands, channel upkeep) talk to Discord too; they are not under test.
     if (url.startsWith("https://discord.com/api/v10/")) return method === "GET" ? Response.json([]) : Response.json({ id: "999999999999999999" });
@@ -401,6 +402,148 @@ test("an event created on A while the server was being changed is linked again w
   assert.equal(calls(app, serverA), "PATCH"); assert.deepEqual(app.events(serverA), [event]);
 });
 
+/** Discord creates the meeting's event, and then the delivery stops before its closing batch: a create in doubt. */
+async function createInDoubt(app: Fixture) {
+  const database = app.env.DB as { batch: (statements: never[]) => Promise<unknown> }; const batch = database.batch; let stopped = false;
+  database.batch = (statements) => {
+    if (!stopped && (statements as { sql?: string }[]).some((statement) => statement.sql?.startsWith("UPDATE discord_calendar_event_mappings SET event_id = ?"))) { stopped = true; return Promise.reject(new SchedulerBudgetError("D1 query")); }
+    return batch(statements);
+  };
+  for (let slot = 0; slot < 9 && !stopped; slot += 1) await app.cronPass(slot);
+  database.batch = batch; assert.ok(stopped);
+}
+const orphanChecks = (app: Fixture) => app.rows("SELECT external_id AS server FROM integration_state WHERE provider = 'discord' AND state_key LIKE 'calendar-orphan:%'");
+const makeOrphanChecksDue = (app: Fixture) => app.db.sqlite.exec("UPDATE integration_state SET updated_at = '2026-01-01T00:00:00.000Z' WHERE state_key LIKE 'calendar-orphan:%'");
+
+test("a create in doubt when the connection moves to another server is looked for on the old server and its event removed there (N7 leftover)", async (context) => {
+  const app = await fixture(context); seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  // A person's event on the old server at a location that only looks like LancerLogin's stays.
+  app.remote.servers.get(serverA)!.set("900000000000000888", { name: "Test Team Social", location: "LancerLogin · somewhere" });
+  await createInDoubt(app);
+  const [created] = app.events(serverA).filter((event) => !event.startsWith("900000000000000888")); assert.ok(created, "Discord created the event on A");
+  const saved = await app.save(serverB, "test-token-1");
+  assert.equal(saved.body.previousServerEvents, 0, "the save cannot know of an event that has no id yet");
+  assert.deepEqual(orphanChecks(app), [{ server: serverA }], "the create in doubt is remembered under the server being left");
+  await app.verify(serverB); await app.deliver();
+  assert.equal(app.events(serverB).length, 1, "the meeting gets its event on the new server");
+  makeOrphanChecksDue(app);
+  for (let slot = 0; slot < 3; slot += 1) await app.cronPass(slot);
+  await app.deliver();
+  assert.deepEqual(app.events(serverA), ["900000000000000888 Test Team Social"], "the event the create made on the old server is removed there, and nothing else");
+  assert.equal(app.events(serverB).length, 1, "the new server's event of the same meeting is kept");
+  assert.deepEqual(orphanChecks(app), [], "the check is done");
+  assert.equal(app.remote.requests.filter((request) => request.method === "DELETE").every((request) => request.server === serverA), true, "no removal was sent to the new server");
+  assert.deepEqual(app.rows("SELECT json_extract(metadata_json, '$.serverId') AS server FROM audit_log WHERE action = 'discord.calendar_orphan_found'"), [{ server: serverA }]);
+});
+
+test("a create in doubt left on a server the new bot cannot see is dropped with an audit entry, and the new server's work is not held (N7 leftover)", async (context) => {
+  const app = await fixture(context); seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all");
+  await createInDoubt(app); assert.equal(app.events(serverA).length, 1);
+  await app.request("DELETE", "/admin/integrations/discord");
+  assert.deepEqual(orphanChecks(app), [{ server: serverA }], "removing the connection remembers the create in doubt too");
+  app.remote.reach.set("test-token-other-bot", new Set([serverB]));
+  await setUpAgain(app, serverB, "test-token-other-bot");
+  makeOrphanChecksDue(app);
+  for (let slot = 0; slot < 3; slot += 1) await app.cronPass(slot);
+  await app.deliver();
+  assert.equal(app.events(serverB).length, 1, "the new server gets its event");
+  assert.equal(app.events(serverA).length, 1, "the old server's event could not be looked for");
+  assert.deepEqual(orphanChecks(app), [], "the check is dropped");
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'calendar.event_removal_abandoned' AND json_extract(metadata_json, '$.serverId') = ?", serverA), 1, "and recorded with the server it was for");
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE provider = 'discord' AND state_key = 'calendar-hold'"), 0, "nothing was held");
+});
+
+// PR 484 review: the orphan checks' creator check, mapped-event guard and allowance, through synthetic checks of meetings
+// that are gone, recorded under the connected server (A) or a server that was left (B, C).
+const serverC = "623456789012345678"; const otherApplication = "423456789012345678";
+/** The correlation location LancerLogin gives a meeting's Discord event (discordCalendarCorrelationLocation). */
+const correlationLocation = (meetingId: string, generation = 1) => `LancerLogin · ${createHash("sha256").update(`discord-calendar:primary:${meetingId}:${generation}`).digest("base64url").slice(0, 24)}`;
+/** An orphan check that is due, for a meeting and generation, under `server` (null: the connected one). */
+const rememberCreate = (app: Fixture, meetingId: string, server: string | null) => app.db.sqlite.prepare("INSERT INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) VALUES ('primary', 'discord', ?, ?, '0', '2026-01-01T00:00:00.000Z')").run(`calendar-orphan:${meetingId}:1`, server);
+const orphanCheckRows = (app: Fixture) => app.rows<{ key: string; checks: string; due: number }>("SELECT state_key AS key, content_hash AS checks, updated_at <= '2026-01-01T00:00:00.000Z' AS due FROM integration_state WHERE provider = 'discord' AND state_key LIKE 'calendar-orphan:%' ORDER BY state_key");
+const abandoned = (app: Fixture) => app.rows<{ server: string | null; event: string | null }>("SELECT json_extract(metadata_json, '$.serverId') AS server, json_extract(metadata_json, '$.eventId') AS event FROM audit_log WHERE action = 'calendar.event_removal_abandoned' ORDER BY event");
+
+test("an event at the exact location that another bot made is never removed; on a server that was left it is recorded for an Admin (PR 484 review)", async (context) => {
+  const app = await fixture(context);
+  const put = (server: string, id: string, name: string, meetingId: string, creator: string) => app.remote.servers.get(server)!.set(id, { name, location: correlationLocation(meetingId), creator });
+  put(serverA, "900000000000000101", "Test Other Bot Here", "test-gone-a", otherApplication);
+  put(serverA, "900000000000000102", "Test Ours Here", "test-gone-b", applicationId);
+  put(serverB, "900000000000000201", "Test Other Bot Left", "test-gone-c", otherApplication);
+  put(serverB, "900000000000000202", "Test Ours Left", "test-gone-d", applicationId);
+  rememberCreate(app, "test-gone-a", null); rememberCreate(app, "test-gone-b", serverA); rememberCreate(app, "test-gone-c", serverB); rememberCreate(app, "test-gone-d", serverB);
+  for (let slot = 0; slot < 3; slot += 1) await app.cronPass(slot);
+  await app.deliver();
+  assert.deepEqual(app.events(serverA), ["900000000000000101 Test Other Bot Here"], "on the connected server only the saved bot's event goes");
+  assert.deepEqual(app.events(serverB), ["900000000000000201 Test Other Bot Left"], "and on the server that was left as well");
+  assert.deepEqual(app.rows("SELECT json_extract(metadata_json, '$.eventId') AS event, json_extract(metadata_json, '$.serverId') AS server FROM audit_log WHERE action = 'discord.calendar_orphan_found' ORDER BY event"), [{ event: "900000000000000102", server: serverA }, { event: "900000000000000202", server: serverB }]);
+  assert.deepEqual(abandoned(app), [{ server: serverB, event: "900000000000000201" }], "the other bot's event on the server that was left is recorded with its server, not left with no trace");
+  assert.match(app.rows<{ error: string }>("SELECT json_extract(metadata_json, '$.error') AS error FROM audit_log WHERE action = 'calendar.event_removal_abandoned'")[0]!.error, /different bot/);
+  assert.deepEqual(orphanCheckRows(app), [], "every check is done");
+});
+
+test("an event on a server that was left is not queued for removal while a mapping holds it (PR 484 review)", async (context) => {
+  const app = await fixture(context); seedMeetings(app, 1); await app.request("POST", "/admin/integrations/discord/calendar/sync-all"); await app.deliver();
+  const [held] = app.mappings().map((mapping) => mapping.event!); assert.ok(held);
+  // The same event id at the location of a create in doubt on server B, and an unheld one there too.
+  app.remote.servers.get(serverB)!.set(held, { name: "Test Held Event", location: correlationLocation("test-gone-e"), creator: applicationId });
+  app.remote.servers.get(serverB)!.set("900000000000000301", { name: "Test Unheld Event", location: correlationLocation("test-gone-e"), creator: applicationId });
+  rememberCreate(app, "test-gone-e", serverB);
+  for (let slot = 0; slot < 3; slot += 1) await app.cronPass(slot);
+  await app.deliver();
+  assert.deepEqual(app.events(serverB), [`${held} Test Held Event`], "the unheld event goes; the one a mapping holds stays");
+  assert.equal(app.remote.requests.some((request) => request.method === "DELETE" && request.event === held), false, "no removal was ever sent for it");
+  // The sweep itself never queued it (the removal's own lease check would also stop a DELETE, so look at the sweep's record).
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'discord.calendar_orphan_found' AND metadata_json LIKE ?", `%${held}%`), 0, "the sweep did not queue the held event");
+  assert.equal(app.count("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'discord.calendar_orphan_found' AND metadata_json LIKE ?", "%900000000000000301%"), 1, "while it did record the unheld one");
+  assert.equal(app.events(serverA).length, 1, "the connected server's event is untouched");
+  assert.deepEqual(orphanCheckRows(app), []);
+});
+
+test("two servers that were left in one pass: the second list the pass cannot afford stays due (PR 484 review)", async (context) => {
+  const app = await fixture(context); app.remote.servers.set(serverC, new Map());
+  app.remote.servers.get(serverB)!.set("900000000000000401", { name: "Test Left On B", location: correlationLocation("test-gone-f"), creator: applicationId });
+  app.remote.servers.get(serverC)!.set("900000000000000402", { name: "Test Left On C", location: correlationLocation("test-gone-g"), creator: applicationId });
+  rememberCreate(app, "test-gone-f", serverB); rememberCreate(app, "test-gone-g", serverC);
+  // The pass affords the sweep's own cost, and then nothing more of it.
+  const allows = SchedulerBudget.prototype.allows; let sweeps = 0;
+  const mocked = context.mock.method(SchedulerBudget.prototype, "allows", function (this: SchedulerBudget, cost: PassCost) { if (cost.d1 === 1 && cost.external === 3) { sweeps += 1; if (sweeps > 1) { this.exhausted = true; return false; } } return allows.call(this, cost); });
+  await app.cronPass(0); mocked.mock.restore();
+  assert.equal(sweeps, 2, "the second server's list was asked for and refused");
+  const lists = app.remote.requests.filter((request) => request.method === "GET"); assert.equal(lists.length, 1, "one server was listed");
+  const [listed, unlisted] = lists[0]!.server === serverB ? ["test-gone-f", "test-gone-g"] : ["test-gone-g", "test-gone-f"];
+  assert.deepEqual(orphanCheckRows(app), [{ key: `calendar-orphan:${unlisted}:1`, checks: "0", due: 1 }], `the listed server's check is done (${listed}); the other is neither postponed nor counted`);
+  for (let slot = 1; slot < 4; slot += 1) await app.cronPass(slot);
+  await app.deliver();
+  assert.deepEqual([app.events(serverB), app.events(serverC), orphanCheckRows(app)], [[], [], []], "the next pass lists the other server");
+});
+
+for (const answer of [
+  { status: 500, dropped: false }, { status: 429, dropped: false }, { status: 401, dropped: false },
+  { status: 403, dropped: true }, { status: 404, dropped: true },
+] as const) {
+  test(`a ${answer.status} for the list of a server that was left ${answer.dropped ? "drops the check with an audit entry" : "postpones the check a day"} (PR 484 review)`, async (context) => {
+    const app = await fixture(context);
+    app.remote.servers.get(serverB)!.set("900000000000000501", { name: "Test Left Event", location: correlationLocation("test-gone-h"), creator: applicationId });
+    rememberCreate(app, "test-gone-h", serverB);
+    const mocked = globalThis.fetch; context.after(() => { globalThis.fetch = mocked; });
+    const refusal = () => answer.status === 429 ? Response.json({ message: "You are being rate limited.", retry_after: 120, global: false }, { status: 429, headers: { "retry-after": "120" } })
+      : answer.status === 401 ? Response.json({ message: "401: Unauthorized", code: 0 }, { status: 401 })
+      : answer.status === 403 ? Response.json({ message: "Missing Access", code: 50001 }, { status: 403 })
+      : answer.status === 404 ? Response.json({ message: "Unknown Guild", code: 10004 }, { status: 404 })
+      : Response.json({ message: "Internal Server Error" }, { status: 500 });
+    globalThis.fetch = async (input, init) => (init?.method ?? "GET") === "GET" && String(input).endsWith(`/guilds/${serverB}/scheduled-events`) ? refusal() : mocked(input, init);
+    await app.cronPass(0);
+    assert.deepEqual(app.events(serverB), ["900000000000000501 Test Left Event"]);
+    if (answer.dropped) {
+      assert.deepEqual(orphanCheckRows(app), [], "the check is dropped");
+      assert.deepEqual(abandoned(app), [{ server: serverB, event: null }], "with an audit entry naming the server");
+    } else {
+      assert.deepEqual(orphanCheckRows(app), [{ key: "calendar-orphan:test-gone-h:1", checks: "1", due: 0 }], "the check waits a day and counts the try");
+      assert.deepEqual(abandoned(app), [], "nothing is given up");
+    }
+    assert.equal(app.count("SELECT COUNT(*) AS n FROM integration_state WHERE provider = 'discord' AND state_key = 'calendar-hold'"), 0, "the connected server is not held");
+  });
+}
 
 // With the unreadable-credentials handling of ledger N16 merged in.
 test("saved Discord credentials that cannot be read are replaced without losing the calendar, unless the encryption key itself is unusable", async (context) => {

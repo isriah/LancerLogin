@@ -26,16 +26,23 @@ function environment(db: BackupDatabase, values: Record<string, unknown> = {}): 
   return { APP_MODE: "configured", ALLOWED_ORIGIN: origin, SESSION_KEY: sessionSecret, INTEGRATION_KEY: sessionSecret, RELEASE_VERSION: "2.1.0-beta.1", INSTALLATION_SLUG: "example",
     UPDATE_REPOSITORY: repository, DB: db, ...values } as unknown as Env;
 }
-/** legacy "deleted": GitHub still lists the workflow after its file was deleted. contents: the status of the one contents read. */
-type GitHubOptions = { private?: boolean; repositoryStatus?: number; expires?: string | null; launcher?: "active" | "missing" | "disabled" | "forbidden"; legacy?: "active" | "missing" | "disabled" | "deleted"; contents?: number; rejected?: string[]; onCall?: (call: Call) => void };
-type Call = { path: string; method: string; authorization: string | null; redirect?: string };
+/** legacy "deleted": GitHub still lists the workflow after its file was deleted. contents: 403 denies the workflows-folder probe, anything else reads it (and is the selection file's status); contentsDenied: the probe's status for a token without Contents. */
+type GitHubOptions = { private?: boolean; repositoryStatus?: number; expires?: string | null; launcher?: "active" | "missing" | "disabled" | "forbidden"; legacy?: "active" | "missing" | "disabled" | "deleted"; contents?: number; contentsDenied?: number; workflowsFolder?: string[]; defaultBranchFolder?: string[]; secondaryLimit?: keyof typeof secondaryLimitBodies; rejected?: string[]; onCall?: (call: Call) => void };
+/** Bodies GitHub may send with a secondary rate limit's 403: its JSON message, the earlier wording, or not JSON at all. */
+const secondaryLimitBodies = {
+  json: JSON.stringify({ message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", documentation_url: "https://docs.github.com/rest" }),
+  abuse: JSON.stringify({ message: "You have triggered an abuse detection mechanism. Please wait a few minutes before you try again." }),
+  html: "<!DOCTYPE html><html><body><p>You have exceeded a secondary rate limit. Please wait a few minutes.</p></body></html>",
+} as const;
+/** contentType: the setup checks send one on every request; the credential store's own reads send none. */
+type Call = { path: string; search: string; method: string; authorization: string | null; redirect?: string; contentType?: string | null };
 /** A synthetic api.github.com for the private repository. Every call must go to that host and refuse redirects. */
 async function withGitHub<T>(options: GitHubOptions, run: (calls: Call[]) => Promise<T>): Promise<T> {
   const previous = globalThis.fetch; const calls: Call[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input)); const authorization = new Headers(init?.headers).get("authorization");
     assert.equal(url.origin, "https://api.github.com"); assert.equal(init?.redirect, "manual");
-    calls.push({ path: url.pathname, method: init?.method ?? "GET", authorization, redirect: init?.redirect });
+    calls.push({ path: url.pathname, search: url.search, method: init?.method ?? "GET", authorization, redirect: init?.redirect, contentType: new Headers(init?.headers).get("content-type") });
     options.onCall?.(calls.at(-1)!);
     if (options.rejected?.some((token) => authorization === `Bearer ${token}`)) return new Response(null, { status: 401 });
     const headers = options.expires === null ? {} : { "github-authentication-token-expiration": options.expires ?? "2027-06-30 12:00:00 UTC" };
@@ -44,8 +51,20 @@ async function withGitHub<T>(options: GitHubOptions, run: (calls: Call[]) => Pro
     if (url.pathname === `/repos/${repository}/actions/workflows/lancerlogin.yml`) return workflow(options.launcher ?? "active", "lancerlogin.yml");
     if (url.pathname === `/repos/${repository}/actions/workflows/upgrade-web.yml`) return workflow(options.legacy ?? "missing", "upgrade-web.yml");
     if (url.pathname === `/repos/${repository}/contents/lancerlogin.modules.json`) return new Response(null, { status: options.contents ?? 404 });
-    // The earlier workflow's own file: it exists, so a token with Contents reads it.
-    if (url.pathname === `/repos/${repository}/contents/.github/workflows/upgrade-web.yml`) return new Response(null, { status: options.contents ?? 200 });
+    // The workflows folder on main (workflowsFolder), which the switch reads, and on a default branch that is not main
+    // (defaultBranchFolder, read without a ref), which it must not go by. 404 when not given.
+    const folder = (names?: string[]) => names ? Response.json(names.map((name) => ({ type: "file", name, path: `.github/workflows/${name}` }))) : new Response(null, { status: 404 });
+    if (url.pathname === `/repos/${repository}/contents/.github/workflows` && url.search === "?ref=main") return folder(options.workflowsFolder);
+    if (url.pathname === `/repos/${repository}/contents/.github/workflows` && !url.search) return folder(options.defaultBranchFolder);
+    // The workflows folder exists, so it reads as the contents permission allows: `contents` 404 meant a missing file to a
+    // token with Contents; `contentsDenied` is GitHub's answer to a token without it (403 or 404, ledger N49).
+    // The probe reads the default branch, whatever it is called: never a ref. A read with a ref (the setup checks' own
+    // listing) is not answered here, so a probe that named one would find nothing.
+    if (url.pathname === `/repos/${repository}/contents` && !url.search) {
+      // GitHub's secondary rate limit: 403 with neither rate-limit header, said only in the body (ledger N49).
+      if (options.secondaryLimit) return new Response(secondaryLimitBodies[options.secondaryLimit], { status: 403, headers: { "content-type": options.secondaryLimit === "html" ? "text/html" : "application/json" } });
+      return options.contentsDenied ? new Response(null, { status: options.contentsDenied }) : options.contents === 403 ? new Response(null, { status: 403 }) : Response.json([]);
+    }
     return new Response(null, { status: 404 });
   }) as typeof fetch;
   resetCredentialObservations(); resetControllerCache(); resetReleaseCaches(); resetContentsProbe();
@@ -183,7 +202,9 @@ test("a saved token is verified, encrypted and never returned, logged, audited o
     assert.deepEqual({ saved: saved.saved, expiresAt: saved.expiresAt, workflow: saved.workflow, contents: saved.contents, moduleChanges: saved.moduleChanges }, { saved: true, expiresAt: "2027-06-30T12:00:00.000Z", workflow: "lancerlogin.yml", contents: "readable", moduleChanges: "stored" });
     assert.equal(text.includes(pasted), false); assert.equal(output.includes(pasted), false);
     // Reads only, with the pasted token, and four of them: the earlier workflow is looked for even with the launcher active.
-    assert.deepEqual(calls.map((call) => [call.method, call.path]), [["GET", `/repos/${repository}`], ["GET", `/repos/${repository}/actions/workflows/lancerlogin.yml`], ["GET", `/repos/${repository}/actions/workflows/upgrade-web.yml`], ["GET", `/repos/${repository}/contents/lancerlogin.modules.json`]]);
+    assert.deepEqual(calls.map((call) => [call.method, call.path]), [["GET", `/repos/${repository}`], ["GET", `/repos/${repository}/actions/workflows/lancerlogin.yml`], ["GET", `/repos/${repository}/actions/workflows/upgrade-web.yml`], ["GET", `/repos/${repository}/contents`]]);
+    // The contents read is of the default branch, whatever it is called (ledger N49): no ref.
+    assert.equal(calls.at(-1)!.search, "");
     assert.ok(calls.every((call) => call.authorization === `Bearer ${pasted}`));
     const rows = stored(db);
     assert.equal(rows.length, 1); assert.equal(rows[0]!.purpose, "github"); assert.equal(rows[0]!.updated_by, "admin"); assert.equal(rows[0]!.expires_at, "2027-06-30T12:00:00.000Z"); assert.equal(rows[0]!.verified_at, saved.verifiedAt);
@@ -328,39 +349,180 @@ test("saving, removing and the copy of an earlier secret all wait while an updat
   assert.deepEqual(stored(db).map((row) => row.purpose), ["dispatch"]);
 });
 
-test("while upgrade-web.yml is in the repository, a token that can reach its contents is refused, and an Actions-only one is saved", async (t) => {
-  const db = database(t); const env = environment(db);
-  const guard = async (options: GitHubOptions) => withGitHub(options, async (calls) => {
-    const response = await put(env, pasted); const body = await response.json() as { code: string; error: string };
-    assert.equal(response.status, 409, JSON.stringify(body)); assert.equal(body.code, "token_contents_with_earlier_workflow");
-    // The message says why, both ways out, that read-only Contents is refused too, and what the complete gate is.
-    for (const part of [/upgrade-web\.yml/, /Cloudflare credential/, /replace the earlier workflows with the LancerLogin launcher/, /a token with Actions only/, /Contents: Read-only cannot be told apart/, /Required reviewers on the production environment are the complete protection/, /Nothing was saved\./]) assert.match(body.error, part);
-    assert.equal(body.error.includes(pasted), false);
-    assert.deepEqual(stored(db), []);
-    // The earlier workflow is looked for even though the launcher is active, and the one contents read is of its file.
-    assert.deepEqual(calls.map((call) => call.path), [`/repos/${repository}`, `/repos/${repository}/actions/workflows/lancerlogin.yml`, `/repos/${repository}/actions/workflows/upgrade-web.yml`, `/repos/${repository}/contents/.github/workflows/upgrade-web.yml`]);
-  });
-  await guard({ legacy: "active" });
-  await guard({ legacy: "disabled" });
-  await guard({ launcher: "missing", legacy: "active" });
-  // Only GitHub's refusal shows a token without Contents: any other answer to the read refuses the save.
-  await guard({ legacy: "active", contents: 404 });
-  assert.equal(db.count("SELECT COUNT(*) AS n FROM audit_log WHERE target_type = 'github_credential'"), 0);
-  // GitHub refuses the contents read: an Actions-only token. It is saved, for updates.
-  await withGitHub({ launcher: "missing", legacy: "active", contents: 403 }, async () => {
-    const response = await put(env, pasted); const body = await response.json() as { workflow: string; contents: string; moduleChanges: string };
-    assert.equal(response.status, 200, JSON.stringify(body));
-    assert.deepEqual({ workflow: body.workflow, contents: body.contents, moduleChanges: body.moduleChanges }, { workflow: "upgrade-web.yml", contents: "refused", moduleChanges: "stored" });
-    const resolved = await withGitHubCredentials(env, { fresh: true });
-    assert.equal(resolved.WEB_UPDATE_TOKEN, pasted); assert.equal(resolved.githubCredential?.savedWithoutContents, true);
-    // With no earlier module token it is also the only token for module changes, and the status says what they need.
-    const status = await (await send(env, "/admin/web-updates/status")).json() as { setup: { credential: { state: string; moduleChanges: string } } };
-    assert.equal(status.setup.credential.state, "ready"); assert.equal(status.setup.credential.moduleChanges, "contents_refused");
-    assert.equal(JSON.stringify(db.rows(`SELECT * FROM ${table}`)).includes(pasted), false);
-  });
+test("while upgrade-web.yml is in the repository, a token that can reach its contents is saved pending the switch, and an Actions-only one for updates", async (t) => {
+  const pending = async (options: GitHubOptions, contents: string, secrets: Record<string, unknown> = {}) => {
+    const db = database(t); const env = environment(db, secrets);
+    await withGitHub(options, async (calls) => {
+      const response = await put(env, pasted); const body = await response.json() as { contents: string; moduleChanges: string; switchPending?: boolean };
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.deepEqual({ contents: body.contents, switchPending: body.switchPending }, { contents, switchPending: true });
+      assert.equal(JSON.stringify(body).includes(pasted), false);
+      // The earlier workflow is looked for even though the launcher is active, and the one contents read is of the
+      // repository's top level on the default branch (ledger N49). Saving writes nothing to the repository.
+      assert.deepEqual(calls.map((call) => [call.method, call.path]), [["GET", `/repos/${repository}`], ["GET", `/repos/${repository}/actions/workflows/lancerlogin.yml`], ["GET", `/repos/${repository}/actions/workflows/upgrade-web.yml`], ["GET", `/repos/${repository}/contents`]]);
+      // It starts updates. It never serves module changes before the switch: the earlier module token does, or nothing.
+      const resolved = await withGitHubCredentials(env, { fresh: true });
+      assert.equal(resolved.WEB_UPDATE_TOKEN, pasted); assert.equal(resolved.githubCredential?.switchPending, true);
+      assert.notEqual(resolved.MODULE_SELECTION_TOKEN, pasted);
+      assert.equal(resolved.MODULE_SELECTION_TOKEN, secrets.MODULE_SELECTION_TOKEN);
+      assert.equal(body.moduleChanges, secrets.MODULE_SELECTION_TOKEN ? "legacy" : "none");
+      // The status the Setup card reads says so.
+      const status = await (await send(env, "/admin/web-updates/status")).json() as { setup: { credential: { state: string; switchPending?: boolean; moduleChanges: string } } };
+      assert.equal(status.setup.credential.state, "ready"); assert.equal(status.setup.credential.switchPending, true);
+      assert.equal(status.setup.credential.moduleChanges, secrets.MODULE_SELECTION_TOKEN ? "ready" : "not_set_up");
+      assert.equal(JSON.stringify(db.rows(`SELECT * FROM ${table}`)).includes(pasted), false);
+    });
+    return db;
+  };
+  // The folder reads (200): a token with Contents.
+  await pending({ legacy: "active" }, "readable");
+  await pending({ legacy: "disabled" }, "readable");
+  await pending({ launcher: "missing", legacy: "active" }, "readable");
+  await pending({ legacy: "active", contents: 200 }, "readable");
+  // An answer that shows neither (here 422) is treated as Contents: pending too.
+  await pending({ legacy: "active", contentsDenied: 422 }, "unknown");
+  // Beside the earlier module token: that keeps serving module changes, and its copy stays.
+  const kept = await pending({ legacy: "active" }, "readable", { WEB_UPDATE_TOKEN: legacyDispatch, MODULE_SELECTION_TOKEN: legacySelection });
+  assert.deepEqual(stored(kept).map((row) => row.purpose), ["github", "selection"]);
+  // GitHub refuses the folder, with 403 or with 404 (its docs do not say which): an Actions-only token. It is saved, for updates.
+  for (const contentsDenied of [403, 404]) {
+    const fresh = database(t); const freshEnv = environment(fresh);
+    await withGitHub({ launcher: "missing", legacy: "active", contentsDenied }, async () => {
+      const response = await put(freshEnv, pasted); const body = await response.json() as { workflow: string; contents: string; moduleChanges: string };
+      assert.equal(response.status, 200, `${contentsDenied}: ${JSON.stringify(body)}`);
+      assert.deepEqual({ workflow: body.workflow, contents: body.contents, moduleChanges: body.moduleChanges }, { workflow: "upgrade-web.yml", contents: "refused", moduleChanges: "stored" });
+      const resolved = await withGitHubCredentials(freshEnv, { fresh: true });
+      assert.equal(resolved.WEB_UPDATE_TOKEN, pasted); assert.equal(resolved.githubCredential?.savedWithoutContents, true);
+      // With no earlier module token it is also the only token for module changes, and the status says what they need.
+      const status = await (await send(freshEnv, "/admin/web-updates/status")).json() as { setup: { credential: { state: string; moduleChanges: string } } };
+      assert.equal(status.setup.credential.state, "ready"); assert.equal(status.setup.credential.moduleChanges, "contents_refused");
+      assert.equal(JSON.stringify(fresh.rows(`SELECT * FROM ${table}`)).includes(pasted), false);
+    });
+  }
   // A workflow GitHub still lists after its file was deleted is not in the repository any more.
   const gone = database(t);
   await withGitHub({ legacy: "deleted", contents: 200 }, async () => { assert.equal((await put(environment(gone), pasted)).status, 200); });
+});
+
+test("a token pending the switch serves module changes once Check again or a page load sees the switch merged on the default branch", async (t) => {
+  const db = database(t); const env = environment(db);
+  const resolved = async () => { const value = await withGitHubCredentials(env, { fresh: true }); return [value.MODULE_SELECTION_TOKEN, value.githubCredential?.selection, value.githubCredential?.switchPending]; };
+  await withGitHub({ legacy: "active", contents: 200 }, async () => { assert.equal((await put(env, pasted)).status, 200); });
+  assert.deepEqual(await resolved(), [undefined, "none", true]);
+  // The switch's read of main, told apart from the setup checks' own listing of the folder by their content-type header.
+  const folderReads = (calls: Call[]) => calls.filter((call) => call.path === `/repos/${repository}/contents/.github/workflows` && !call.contentType);
+  // The pull request is open, not merged: upgrade-web.yml is still on the default branch. One read, with the pasted token.
+  await withGitHub({ legacy: "active", workflowsFolder: ["lancerlogin.yml", "upgrade-web.yml"] }, async (calls) => {
+    const response = await send(env, "/admin/web-updates/setup/recheck", { method: "POST", body: {} });
+    assert.equal(response.status, 200);
+    assert.equal(((await response.json()) as { setup: { credential: { switchPending?: boolean } } }).setup.credential.switchPending, true);
+    assert.deepEqual(folderReads(calls).map((call) => [call.search, call.authorization]), [["?ref=main", `Bearer ${pasted}`]]);
+  });
+  assert.deepEqual(await resolved(), [undefined, "none", true]);
+  // A launcher missing from the folder is not a finished switch either.
+  resetContentsProbe();
+  await withGitHub({ legacy: "active", workflowsFolder: ["provision-template.yml"] }, async () => { assert.equal(await refreshContentsAccess(env as never), false); });
+  // Merged. GitHub's Actions API still lists the deleted upgrade-web.yml; the default branch decides. The next page load
+  // (no click) notices, at most once a minute.
+  resetContentsProbe();
+  await withGitHub({ legacy: "active", workflowsFolder: ["lancerlogin.yml"] }, async (calls) => {
+    const status = await (await send(env, "/admin/web-updates/status")).json() as { setup: { credential: { switchPending?: boolean; moduleChanges: string; selection: string } } };
+    assert.equal(status.setup.credential.switchPending, undefined); assert.equal(status.setup.credential.selection, "stored"); assert.equal(status.setup.credential.moduleChanges, "ready");
+    assert.equal(folderReads(calls).length, 1);
+    await send(env, "/admin/web-updates/status"); assert.equal(folderReads(calls).length, 1, "nothing to ask once switched");
+  });
+  assert.deepEqual(await resolved(), [pasted, "stored", undefined]);
+  assert.equal(await open(stored(db).find((row) => row.purpose === "github")!), pasted);
+  // Recorded once, for the Admin whose page load noticed it, without the token; no save was audited.
+  const recorded = db.rows<{ actor: string | null; metadata: string }>("SELECT actor_user_id AS actor, metadata_json AS metadata FROM audit_log WHERE action = 'web_update.credential_contents_recorded'");
+  assert.deepEqual(recorded.map((row) => ({ actor: row.actor, metadata: JSON.parse(row.metadata) })), [{ actor: "admin", metadata: { contents: "readable", switch: "merged" } }]);
+  assert.equal(db.count("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'web_update.credential_saved'"), 1);
+});
+
+test("the switch is judged on main, the branch the Worker dispatches from and commits to, not on another default branch", async (t) => {
+  const state = async (folders: Pick<GitHubOptions, "workflowsFolder" | "defaultBranchFolder">) => {
+    const db = database(t); const env = environment(db);
+    await withGitHub({ legacy: "active", contents: 200 }, async () => { assert.equal((await put(env, pasted)).status, 200); });
+    await withGitHub({ legacy: "active", ...folders }, async (calls) => {
+      await refreshContentsAccess(env as never);
+      assert.ok(calls.every((call) => call.path !== `/repos/${repository}/contents/.github/workflows` || call.search === "?ref=main"), "only main is read");
+    });
+    return (await withGitHubCredentials(env, { fresh: true })).githubCredential?.switchPending;
+  };
+  // The default branch has switched but main has not: still pending (no false positive).
+  assert.equal(await state({ defaultBranchFolder: ["lancerlogin.yml"], workflowsFolder: ["lancerlogin.yml", "upgrade-web.yml"] }), true);
+  // main has switched, the default branch has not: switched (no false negative).
+  assert.equal(await state({ defaultBranchFolder: ["lancerlogin.yml", "upgrade-web.yml"], workflowsFolder: ["lancerlogin.yml"] }), undefined);
+});
+
+test("a Worker that cannot switch (no installation slug) refuses a token with Contents while upgrade-web.yml is there, as before, and says so in setup", async (t) => {
+  const custom = "https://attendance.example.test";
+  const db = database(t); const env = environment(db, { INSTALLATION_SLUG: undefined, ALLOWED_ORIGIN: custom });
+  await withGitHub({ legacy: "active", contents: 200 }, async () => {
+    const response = await put(env, pasted, { origin: custom }); const body = await response.json() as { code: string; error: string };
+    assert.equal(response.status, 409, JSON.stringify(body)); assert.equal(body.code, "token_contents_with_earlier_workflow");
+    assert.match(body.error, /cannot switch to the LancerLogin workflow/); assert.match(body.error, /Actions only/); assert.match(body.error, /Nothing was saved\./);
+    assert.deepEqual(stored(db), []);
+    const status = await (await send(env, "/admin/web-updates/status", { origin: custom })).json() as { setup: { switchAvailable?: boolean } };
+    assert.equal(status.setup.switchAvailable, false);
+  });
+  // An Actions-only token is still saved, for updates.
+  await withGitHub({ legacy: "active", contentsDenied: 403 }, async () => {
+    const response = await put(env, pasted, { origin: custom });
+    assert.equal(response.status, 200); assert.equal((await response.json() as { contents: string }).contents, "refused");
+  });
+  // With a slug, setup says nothing about it.
+  const withSlug = database(t);
+  await withGitHub({}, async () => { assert.equal(((await (await send(environment(withSlug), "/admin/web-updates/status")).json()) as { setup: { switchAvailable?: boolean } }).setup.switchAvailable, undefined); });
+});
+
+test("choosing the switch after it was merged checks at once, inside the minute the merge check otherwise waits", async (t) => {
+  const db = database(t); const env = environment(db);
+  await withGitHub({ legacy: "active", contents: 200 }, async () => { assert.equal((await put(env, pasted)).status, 200); });
+  const github: GitHubOptions = { legacy: "active", workflowsFolder: ["lancerlogin.yml", "upgrade-web.yml"] };
+  await withGitHub(github, async () => {
+    // A check a moment ago, before the merge, starts the once-a-minute wait.
+    assert.equal(await refreshContentsAccess(env as never), false);
+    // Merged now. Within the minute the ordinary check does not ask again.
+    github.workflowsFolder = ["lancerlogin.yml"];
+    assert.equal(await refreshContentsAccess(env as never), false);
+    assert.equal((await withGitHubCredentials(env, { fresh: true })).githubCredential?.switchPending, true);
+    // force, used only when the switch answers repository_files_current, asks at once.
+    assert.equal(await refreshContentsAccess(env as never, { force: true }), true);
+  });
+  assert.equal((await withGitHubCredentials(env, { fresh: true })).githubCredential?.switchPending, undefined);
+});
+
+test("a secondary rate limit on the contents read is a cooldown, not a token without Contents, whatever its body (ledger N49)", async (t) => {
+  // GitHub can answer a secondary rate limit with 403 and neither rate-limit header; only the body says so, as JSON,
+  // in its earlier "abuse detection" wording, or as a page that is not JSON. Taken as a refusal, a token with Contents
+  // would be saved as Actions-only while upgrade-web.yml is there.
+  for (const secondaryLimit of ["json", "abuse", "html"] as const) {
+    const db = database(t);
+    await withGitHub({ legacy: "active", secondaryLimit }, async (calls) => {
+      const response = await put(environment(db), pasted); const body = await response.json() as { code: string };
+      assert.equal(response.status, 429, `${secondaryLimit}: ${JSON.stringify(body)}`); assert.equal(body.code, "cooldown");
+      assert.deepEqual(stored(db), []);
+      assert.equal(calls.at(-1)!.path, `/repos/${repository}/contents`, "stopped at the root probe");
+    });
+  }
+  // The same on Check again's re-probe: nothing is recorded, and the guard is not asked.
+  const saved = database(t); const savedEnv = environment(saved);
+  await withGitHub({ contentsDenied: 403 }, async () => { assert.equal((await put(savedEnv, pasted)).status, 200); });
+  for (const secondaryLimit of ["json", "html"] as const) {
+    resetContentsProbe();
+    await withGitHub({ secondaryLimit }, async (calls) => {
+      assert.equal(await refreshContentsAccess(savedEnv as never), false);
+      assert.equal(calls.length, 1);
+      assert.equal((await withGitHubCredentials(savedEnv, { fresh: true })).githubCredential?.savedWithoutContents, true);
+    });
+  }
+  // A plain 403 without that wording is still a token without Contents.
+  const plain = database(t);
+  await withGitHub({ launcher: "missing", legacy: "active", contentsDenied: 403 }, async () => {
+    const response = await put(environment(plain), pasted);
+    assert.equal(response.status, 200); assert.equal((await response.json() as { contents: string }).contents, "refused");
+  });
 });
 
 test("an Actions-only token leaves module changes with the earlier module token, and Remove does not strand it", async (t) => {
@@ -411,7 +573,7 @@ test("a save or removal that reaches its write after an update paused writes cha
   const pause = () => db.raw.exec("INSERT OR REPLACE INTO web_update_requests (id,installation_id,release_tag,release_sha,release_notes,previous_version,state,created_at,expires_at,updated_at,maintenance) VALUES ('11111111-1111-4111-8111-111111111111','primary','v2.1.0','" + "b".repeat(40) + "','n','2.1.0-beta.1','running','2026-01-01','2999-01-01','2026-01-01',1)");
   const resume = () => db.raw.exec("DELETE FROM web_update_requests");
   // The router saw no maintenance; the update claimed it while the save was asking GitHub.
-  await withGitHub({ onCall: (call) => { if (call.path.includes("/contents/")) pause(); } }, async (calls) => {
+  await withGitHub({ onCall: (call) => { if (call.path.endsWith("/contents")) pause(); } }, async (calls) => {
     const response = await put(env, pasted); const body = await response.json() as { code: string };
     assert.equal(response.status, 503, JSON.stringify(body)); assert.equal(body.code, "update_maintenance");
     assert.equal(calls.length, 4, "the save had passed every GitHub check");
@@ -475,11 +637,20 @@ test("a token saved without Contents is asked again on Check again, and serves m
   // Still refused on GitHub: nothing changes, after one read.
   await withGitHub({ contents: 403 }, async (calls) => {
     assert.equal((await recheck()).status, 200);
-    assert.equal(calls[0]!.path, `/repos/${repository}/contents/lancerlogin.modules.json`); assert.equal(calls[0]!.authorization, `Bearer ${pasted}`);
+    assert.equal(calls[0]!.path, `/repos/${repository}/contents`); assert.equal(calls[0]!.search, "", "the default branch: no ref");
+    assert.equal(calls[0]!.authorization, `Bearer ${pasted}`);
+    assert.deepEqual(await selection(), [legacySelection, "legacy", true]);
+  });
+  // GitHub may answer a token without Contents with 404 instead (ledger N49): that is no Contents either.
+  resetContentsProbe();
+  await withGitHub({ contentsDenied: 404 }, async (calls) => {
+    assert.equal(await refreshContentsAccess(env as never), false);
+    assert.deepEqual(calls.map((call) => call.path + call.search), [`/repos/${repository}/contents`], "one read with no ref, and no guard read after it");
     assert.deepEqual(await selection(), [legacySelection, "legacy", true]);
   });
   // The owner added Contents on GitHub, but upgrade-web.yml is still there: the guard keeps the earlier module token.
-  await withGitHub({ legacy: "active", contents: 404 }, async () => {
+  resetContentsProbe();
+  await withGitHub({ legacy: "active", contents: 200 }, async () => {
     assert.equal((await recheck()).status, 200);
     assert.deepEqual(await selection(), [legacySelection, "legacy", true]);
   });
@@ -500,10 +671,17 @@ test("a token saved without Contents is asked again on Check again, and serves m
   assert.equal(JSON.stringify(db.rows("SELECT * FROM audit_log")).includes(stored(db).find((row) => row.purpose === "github")!.ciphertext!), false);
   assert.equal(JSON.stringify(db.rows(`SELECT * FROM ${table}`)).includes(pasted), false);
 
-  // Through Check again itself, with the launcher only and a missing selection file (404 is an answer, not a refusal).
+  // Through Check again itself, with the launcher only. Saved after a 404 (GitHub's other way of saying no Contents), and
+  // a Check again answered 404 still changes nothing: only a read of the folder (200) shows Contents.
   const fresh = database(t); const freshEnv = environment(fresh);
-  await withGitHub({ contents: 403 }, async () => { assert.equal((await put(freshEnv, pasted)).status, 200); });
-  await withGitHub({ contents: 404 }, async () => {
+  await withGitHub({ contentsDenied: 404 }, async () => {
+    const saved = await put(freshEnv, pasted); assert.equal(saved.status, 200);
+    assert.equal((await saved.json() as { contents: string }).contents, "refused");
+    const response = await send(freshEnv, "/admin/web-updates/setup/recheck", { method: "POST", body: {} });
+    const after = await response.json() as { setup: { credential: { moduleChanges: string; savedWithoutContents: boolean } } };
+    assert.equal(after.setup.credential.moduleChanges, "contents_refused"); assert.equal(after.setup.credential.savedWithoutContents, true);
+  });
+  await withGitHub({ contents: 200 }, async () => {
     const before = await (await send(freshEnv, "/admin/web-updates/status")).json() as { setup: { credential: { moduleChanges: string } } };
     assert.equal(before.setup.credential.moduleChanges, "contents_refused");
     const response = await send(freshEnv, "/admin/web-updates/setup/recheck", { method: "POST", body: {} });
@@ -528,7 +706,7 @@ test("Check again rereads each part when its own limit allows, and says how long
   await withGitHub({ contents: 403 }, async () => { assert.equal((await put(env, pasted)).status, 200); });
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T12:00:00Z") });
   await withGitHub({ contents: 403 }, async (calls) => {
-    const contentsReads = () => calls.filter((call) => call.path.endsWith("/contents/lancerlogin.modules.json")).length;
+    const contentsReads = () => calls.filter((call) => call.path.endsWith("/contents") && call.search === "").length;
     const setupReads = () => calls.filter((call) => call.path.includes("/actions/workflows/")).length;
     // Both parts run; the setup checks can run again first, in 30 seconds.
     const first = await recheck();

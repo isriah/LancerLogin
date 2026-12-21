@@ -436,6 +436,29 @@ test("Remove link erases a held slot, and the heartbeat lists held links only on
   await runtime.stop();
 });
 
+test("after a restart the first heartbeat already names the held-link field, so the Worker keeps a waiting Remove link (N30 review)", { timeout: 20000 }, async t => {
+  const f = await fixture(t, { modern: true, heartbeatFeatures: ["fingerprintLinkReview"], mappings: heldMappings });
+  let runtime = await f.start();
+  const saved = () => readFile(join(f.root, "fingerprint-link-review-features.json"), "utf8").then(JSON.parse).catch(() => undefined);
+  for (let n = 0; n < 300 && !(await saved()); n++) await wait(30);
+  await runtime.stop();
+  assert.equal((await saved())?.rosterIdAccepted, "synthetic-kiosk:synthetic-pairing", "the Worker's answer is kept per pairing");
+  const before = f.heartbeatReports.length;
+  runtime = await f.start();
+  await until(() => f.heartbeatReports.length > before);
+  assert.ok("fingerprintLinkReview" in f.heartbeatReports[before].attention, "the first heartbeat after the restart names the field (null until the roster is read)");
+  await runtime.stop();
+});
+
+test("a command type this release does not know is completed as unsupported, and the kiosk keeps polling (N30 review)", { timeout: 20000 }, async t => {
+  const f = await fixture(t, { modern: true, commandType: "some_later_command" });
+  const runtime = await f.start();
+  f.queueCommand();
+  for (let n = 0; n < 400 && !f.commandResults.length; n++) await wait(30);
+  assert.deepEqual(f.commandResults[0], { success: false, message: "Unsupported kiosk command. This kiosk's release does not know it; update the kiosk and try again." });
+  await runtime.stop();
+});
+
 test("Remove link refuses a slot linked to another member meanwhile, and an older Worker never receives held links", { timeout: 20000 }, async t => {
   const f = await fixture(t, { modern: true, mappings: heldMappings, commandType: "remove_fingerprint_link", commandArguments: { slot: 6, memberId: "synthetic-member", rosterId: "roster-other" } });
   const runtime = await f.start();

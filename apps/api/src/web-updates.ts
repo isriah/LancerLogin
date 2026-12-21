@@ -373,6 +373,11 @@ export type UpdateSetup = {
    * that workflow: absent on the launcher unless the earlier environment secrets are what the Worker runs on.
    */
   refreshRun?: RefreshRun;
+  /**
+   * false when this Worker cannot switch the repository to the LancerLogin workflow (it has no installation slug, so the
+   * transition pull request is never proposed): Setup keeps the earlier card. Absent otherwise.
+   */
+  switchAvailable?: false;
 };
 const controllerTtlMs = 10 * 60_000; const controllerRetryMs = 60_000;
 let controllerCache: { key: string; repo: string; until: number; state: ControllerState; workflow: UpdateWorkflow } | undefined;
@@ -380,7 +385,7 @@ let filesCache: { key: string; until: number; value: RepositoryFiles } | undefin
 let refreshRunCache: { key: string; until: number; value: RefreshRun } | undefined;
 /** Check again may skip the caches at most once per isolate every 30 seconds, so repeated clicks or several tabs cannot hammer GitHub. */
 const recheckIntervalMs = 30_000; let lastRecheck = 0;
-/** Test hook: forget the cached controller, repository file and refresh run checks. */
+/** Forget the cached controller, repository file and refresh run checks: a test hook, and once the switch is seen merged. */
 export function resetControllerCache(): void { controllerCache = undefined; filesCache = undefined; refreshRunCache = undefined; lastRecheck = 0; }
 const probe = (env: WebUpdateEnv): GitHubCall => (path, init) => github(path, env, init, "probe");
 /**
@@ -390,9 +395,11 @@ const probe = (env: WebUpdateEnv): GitHubCall => (path, init) => github(path, en
 const repositoryFileOptions = (env: WebUpdateEnv) => ({ retire: Boolean(installationSlug(env)) });
 /** Bounded to one comparison per isolate every ten minutes; a proposal clears it. */
 async function repositoryFilesState(env: WebUpdateEnv, repo: string): Promise<RepositoryFiles> {
+  // The switch marker is in the key: the first read after the switch is seen merged is fresh in every isolate.
   const key = `${repo}
 ${env.WEB_UPDATE_TOKEN}
-${env.RELEASE_VERSION}`;
+${env.RELEASE_VERSION}
+${env.githubCredential?.switchPending ?? ""}`;
   if (filesCache?.key === key && Date.now() < filesCache.until) return filesCache.value;
   const value = await repositoryFilesStatus(probe(env), repo, env.RELEASE_VERSION, repositoryFileOptions(env));
   filesCache = { key, until: Date.now() + (value.state === "unknown" ? controllerRetryMs : controllerTtlMs), value };
@@ -413,14 +420,19 @@ ${env.WEB_UPDATE_TOKEN}`;
  *
  * The transition guard (github-credential-store.ts) and this pull request. Opening it needs Contents, Pull requests and
  * Workflows on the token, so with a pasted token and upgrade-web.yml in the repository it is exactly the combination the
- * guard refuses everywhere else. The guard exists so that a token that can change the repository's files is not used
- * while upgrade-web.yml, which runs those files beside the Cloudflare credential, is there. One pull request is the
- * sanctioned exception: the launcher's transition, which deletes upgrade-web.yml. It is the only way out from the
- * dashboard (the guard's own message points to it), it writes only to its own branch, and merging it is what ends the
- * exposure. Every other proposal made with a pasted token that would leave upgrade-web.yml in the repository is refused
- * before anything is written, so the exposure never outlasts that one pull request. The pull request asks for a prompt
- * merge and for Pull requests and Workflows to be taken off the token afterwards. Module commits and the contents re-check
- * keep the guard until the file is gone. The earlier Worker secrets were never under the guard and are not here either.
+ * guard keeps from changing the repository everywhere else. The guard exists so that a token that can change the
+ * repository's files is not used to change them while upgrade-web.yml, which runs those files beside the Cloudflare
+ * credential, is there. One pull request is the sanctioned exception: the launcher's transition, which deletes
+ * upgrade-web.yml. It is Switch to the LancerLogin workflow on the Setup card for a token saved pending the switch (and
+ * Update repository files under Diagnostics), it writes only to its own branch, and merging it is what ends the exposure.
+ * Every other proposal made with a pasted token that would leave upgrade-web.yml in the repository is refused before
+ * anything is written, so the exposure never outlasts that one pull request. Module commits keep the guard until the file
+ * is gone. The earlier Worker secrets were never under the guard and are not here either.
+ *
+ * At most about 20 GitHub requests (Workers Free allows 50 subrequests): three folder listings each of the repository and
+ * the release, the launcher's state, the open pull request, main's ref and commit, the three listings again at that
+ * commit, the launcher's blob, tree, commit, branch (and a forced update if it exists), the pull request (and one read
+ * when GitHub says it exists).
  */
 export async function updateRepositoryFiles(env: WebUpdateEnv): Promise<RepositoryFilesProposal> {
   const repo = repository(env); credential(env);
@@ -436,7 +448,7 @@ function configuredRepository(env: WebUpdateEnv): string | null {
 /** Read-only check of the fixed update workflows, bounded to two GitHub requests per isolate every ten minutes. */
 async function controllerState(env: WebUpdateEnv, repo: string | null): Promise<{ state: ControllerState; workflow: UpdateWorkflow }> {
   if (!repo || !credentialUsable("dispatch", env.WEB_UPDATE_TOKEN, env.WEB_UPDATE_TOKEN_EXPIRES_AT)) return { state: "unknown", workflow: "unknown" };
-  const key = `${repo}\n${env.WEB_UPDATE_TOKEN}`;
+  const key = `${repo}\n${env.WEB_UPDATE_TOKEN}\n${env.githubCredential?.switchPending ?? ""}`;
   if (controllerCache?.key === key && Date.now() < controllerCache.until) return { state: controllerCache.state, workflow: controllerCache.workflow };
   let state: ControllerState = "unknown"; let workflow: UpdateWorkflow = "unknown";
   try {
@@ -483,6 +495,7 @@ export async function updateSetup(env: WebUpdateEnv): Promise<UpdateSetup> {
     credential: { ...dispatchCredential, ...origin, moduleChanges },
     dispatchCredential, selectionCredential,
     controller: controller.state, workflow, repositoryFiles, ...(reportRefresh ? { refreshRun } : {}),
+    ...(installationSlug(env) ? {} : { switchAvailable: false as const }),
   };
 }
 /** When Check again may next skip the caches in this isolate; 0 when it may now. */

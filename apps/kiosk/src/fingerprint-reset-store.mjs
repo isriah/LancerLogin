@@ -1,8 +1,9 @@
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { acquireFingerprintStateLock } from "./fingerprint-state-lock.mjs";
+import { replaceFile } from "./replace-file.mjs";
 
 const identifier = value => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
 const privateMode = stat => process.platform === "win32" || (stat.mode & 0o077) === 0 && stat.uid === process.getuid();
@@ -61,7 +62,7 @@ export function createFingerprintResetStore(path, binding, { legacyPath } = {}) 
     const temporary = `${path}.${randomUUID()}.tmp`; let file;
     try {
       file = await open(temporary, "wx", 0o600); await file.writeFile(JSON.stringify(state)); await file.sync(); await file.close(); file = undefined;
-      await chmod(temporary, 0o600); await rename(temporary, path);
+      await chmod(temporary, 0o600); await replaceFile(temporary, path);
       if (process.platform !== "win32") { const parent = await open(dirname(path), constants.O_RDONLY); try { await parent.sync(); } finally { await parent.close(); } }
     } finally { await file?.close(); await unlink(temporary).catch(() => undefined); }
   }

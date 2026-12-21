@@ -1,9 +1,10 @@
 import { fingerprintDiagnosticError, fingerprintDiagnosticOperation } from "./fingerprint-diagnostics.mjs";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { acquireFingerprintStateLock } from "./fingerprint-state-lock.mjs";
+import { replaceFile } from "./replace-file.mjs";
 
 const id = (value) => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
 const memberId = value => typeof value === "string" && value.length > 0 && value.length <= 100 && value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value);
@@ -57,7 +58,7 @@ export function createFingerprintJournal(path, binding, { allowSuperseded = fals
     try {
       file = await open(temporary, "wx", 0o600);
       await file.writeFile(JSON.stringify(state)); await file.sync(); await file.close(); file = undefined;
-      await chmod(temporary, 0o600); await rename(temporary, path);
+      await chmod(temporary, 0o600); await replaceFile(temporary, path);
       if (process.platform !== "win32") {
         const parent = await open(dirname(path), constants.O_RDONLY);
         try { await parent.sync(); } finally { await parent.close(); }

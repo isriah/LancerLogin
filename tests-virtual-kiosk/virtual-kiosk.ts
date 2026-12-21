@@ -119,11 +119,18 @@ export async function useAuthenticationMethod(request: APIRequestContext, method
   const api = await adminApi(request);
   const { kioskId, url } = await kiosk(request);
   const current = async () => (await (await request.get(`${url}health`)).json()).authenticationMethod;
-  if (await current() === method) return api;
-  await api.patch(`/admin/kiosks/${kioskId}/authentication-method`, { authenticationMethod: method });
-  // The kiosk picks up its configured method on its next configuration poll: seconds on the virtual kiosk, at most a
-  // minute with production timers (LANCERLOGIN_VIRTUAL_TIMERS=production).
-  await expect.poll(current, { timeout: 75_000 }).toBe(method);
+  if (await current() !== method) {
+    await api.patch(`/admin/kiosks/${kioskId}/authentication-method`, { authenticationMethod: method });
+    // The kiosk picks up its configured method on its next configuration poll: seconds on the virtual kiosk, at most a
+    // minute with production timers (LANCERLOGIN_VIRTUAL_TIMERS=production).
+    await expect.poll(current, { timeout: 75_000 }).toBe(method);
+  }
+  // The kiosk reports member ID entry before its roster has arrived: it loads the roster next, and until then it has no
+  // member to ask "Is this you?" about. Every seeded member ID is digits, and a kiosk offers the digit keypad only once
+  // its cached roster is all digits, so the keypad says the roster is there. A load that failed is made again with the
+  // next configuration poll. Checked also when the kiosk already uses member ID entry: an earlier scenario may have
+  // left it there before the roster arrived.
+  if (method === "member_id") await expect.poll(async () => (await (await request.get(`${url}display-state`)).json()).memberIdKeypad, { timeout: 75_000 }).toBe(true);
   return api;
 }
 

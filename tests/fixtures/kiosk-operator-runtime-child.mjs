@@ -66,6 +66,12 @@ process.on("message", message => {
   if (message.releaseIdentity) { releaseIdentity?.(); releaseIdentity = undefined; }
   process.send({ id: message.id, enrollCalls, present, slot, identityCalls, noFingerReads, captureTicks, occupied: [...occupied].sort((a, b) => a - b) });
 });
+// A test can shorten the command and configuration polls, so it need not wait out a production minute for the next one.
+if (process.env.LANCERLOGIN_TEST_POLL_MS) {
+  const { configureKioskPlatform, kioskPlatform } = await import("../../apps/kiosk/src/kiosk-platform.mjs");
+  const ms = Number(process.env.LANCERLOGIN_TEST_POLL_MS);
+  configureKioskPlatform({ timing: { ...kioskPlatform.timing, pollIntervals: { ...kioskPlatform.timing.pollIntervals, commandsMs: ms, configurationMs: ms } } });
+}
 const { server } = await import("../../apps/kiosk/src/service.mjs");
 if (!server.listening) await once(server, "listening");
 process.send({ ready: true, port: server.address().port });

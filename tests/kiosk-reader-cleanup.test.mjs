@@ -11,6 +11,7 @@ import { createMappingStore } from "../apps/kiosk/src/mapping-store.mjs";
 import { createR503 } from "../apps/kiosk/src/r503.mjs";
 import { createSerialExchange } from "../apps/kiosk/src/serial-transport.mjs";
 import { createVirtualR503 } from "../scripts/virtual-kiosk/virtual-r503.mjs";
+import { replaceFile } from "../apps/kiosk/src/replace-file.mjs";
 
 const hex = (character) => character.repeat(64);
 const binding = { installationId: hex("a"), kioskId: "synthetic-kiosk", pairingId: "synthetic-pairing" };
@@ -155,6 +156,30 @@ test("reset, then Erase unlinked, on the virtual reader: a re-enrolled member ke
   assert.deepEqual(await reader.scan(), { status: "match", slot: 3, score: 180 });
   assert.equal(await mappings.memberForSlot(3), "1003");
   for (const finger of ["member:1001:1", "member:1002:1", "member:1003:1"]) { virtual.present(finger); assert.deepEqual(await reader.scan(), { status: "not_found" }, `${finger} is no longer stored`); }
+});
+
+test("a save on Windows outlasts a scanner holding the file for a moment; on Linux a refused rename fails at once (N9)", async () => {
+  const refused = code => Object.assign(new Error(code), { code });
+  const attempt = (failures, platform, code = "EPERM") => {
+    const calls = [], waits = [];
+    const renameFile = async (from, to) => { calls.push([from, to]); if (calls.length <= failures) throw refused(code); };
+    return { calls, waits, run: () => replaceFile("state.json.tmp", "state.json", { platform, renameFile, wait: async ms => { waits.push(ms); } }) };
+  };
+  for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+    const windows = attempt(3, "win32", code);
+    await windows.run();
+    assert.equal(windows.calls.length, 4, `${code}: retried until the file was free`);
+    assert.deepEqual(windows.waits, [10, 20, 30]);
+  }
+  const locked = attempt(Infinity, "win32");
+  await assert.rejects(locked.run(), { code: "EPERM" }, "a file that stays locked is still a failure");
+  assert.equal(locked.calls.length, 10);
+  const linux = attempt(1, "linux");
+  await assert.rejects(linux.run(), { code: "EPERM" });
+  assert.deepEqual([linux.calls.length, linux.waits.length], [1, 0], "the kiosks' own platform never retries");
+  const other = attempt(1, "win32", "ENOENT");
+  await assert.rejects(other.run(), { code: "ENOENT" });
+  assert.equal(other.calls.length, 1, "only sharing refusals are retried");
 });
 
 test("with the mappings file missing, a completed reset releases nothing and cleanup erases what it always did", async t => {

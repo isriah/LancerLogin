@@ -57,7 +57,8 @@ function requestRows(value: unknown): { rows: MeetingCsvRow[]; dryRun: boolean; 
 }
 
 type MeetingImportResult = { dryRun: true; timeZone: string; rows: MeetingImportRowResult[]; summary: Record<string, number> } | Awaited<ReturnType<typeof commit>>;
-export async function runMeetingImport(body: unknown, deps: MeetingImportDeps, retried = false): Promise<MeetingImportResult> {
+/** `retried` is set on the second run after the overlap guard stopped a commit: the row numbers the first run would have written. */
+export async function runMeetingImport(body: unknown, deps: MeetingImportDeps, retried?: ReadonlySet<number>): Promise<MeetingImportResult> {
   const { rows, dryRun, actions } = requestRows(body); const { db } = deps; const now = deps.now ?? Date.now();
   const settings = await db.prepare("SELECT time_zone AS timeZone, late_scan_minutes AS lateScanMinutes, early_scan_minutes AS earlyScanMinutes FROM organization_settings WHERE installation_id = 'primary'").first<{ timeZone?: string; lateScanMinutes?: number; earlyScanMinutes?: number }>();
   const timeZone = settings?.timeZone && deps.validTimeZone(settings.timeZone) ? settings.timeZone : "UTC"; const lateScanMs = (settings?.lateScanMinutes ?? 30) * 60_000; const earlyScanMs = (settings?.earlyScanMinutes ?? DEFAULT_EARLY_SCAN_MINUTES) * 60_000;
@@ -180,6 +181,11 @@ export async function runMeetingImport(body: unknown, deps: MeetingImportDeps, r
   for (const row of results) summary[row.action] += 1;
   if (dryRun) return { dryRun: true, timeZone, rows: results, summary };
   const apply = planned.filter((plan) => plan.result.action === "add" || plan.result.action === "update");
+  // A row the first run would have written that is now an error was refused by a write that landed during the commit (a
+  // meeting saved beside it, or longer scan allowances), not by the file. Rows that are now skipped matched what the other
+  // write saved, such as the same file committed twice at once, and answer as a commit sent after it would.
+  const overtaken = retried && planned.some((plan) => plan.result.action === "error" && retried.has(plan.result.rowNumber));
+  if (!apply.length && overtaken) throw new HttpError(409, "Meetings or the scan allowances changed while this import was saved, so no row can be imported now. Preview the file again");
   if (!apply.length) throw new HttpError(400, "No rows can be imported. Fix the file and preview again");
   // The commit repeats the overlap check for the windows it adds or moves (meetingOverlapGuard). When another write got
   // there first, such as the same file committed twice at once, nothing was written: the import runs once more against
@@ -189,7 +195,7 @@ export async function runMeetingImport(body: unknown, deps: MeetingImportDeps, r
   catch (error) {
     if (!isMeetingOverlapAbort(error)) throw error;
     if (retried) throw new HttpError(409, "Meetings changed while this import was saved. Preview the file again");
-    return runMeetingImport(body, deps, true);
+    return runMeetingImport(body, deps, new Set(apply.map((plan) => plan.result.rowNumber)));
   }
 }
 
@@ -197,7 +203,9 @@ async function commit(deps: MeetingImportDeps, apply: Planned[], results: Meetin
   const { db } = deps; const at = new Date(now).toISOString(); const statements: D1Statement[] = guard ? [guard] : []; const ready = await deps.calendarReady();
   const ids = new Map(apply.map((plan) => [plan, plan.match?.id ?? crypto.randomUUID()]));
   const google: { meetingId: string; eventId: string; startsAt: string; endsAt: string }[] = []; const googleMappings: { meetingId: string; eventId: string }[] = [];
-  const discord: { meetingId: string; generation: number; startsAt: string }[] = []; const discordNew: string[] = []; const discordRegenerated: string[] = [];
+  // Which meetings get a Discord upsert is decided from the earlier read; the generation it is for is read from the mapping
+  // inside the batch, as calendar-queue.ts does, so writes that land between the read and the batch cannot strand it.
+  const discord: { meetingId: string; startsAt: string }[] = []; const discordMapped: string[] = [];
   const retract: string[] = []; const expire: string[] = []; const skippedNotices: string[] = [];
   for (const plan of apply) {
     const id = ids.get(plan)!; const input = plan.input!; const audience = plan.audience!; const match = plan.match; const past = Date.parse(input.endsAt) <= now;
@@ -216,9 +224,8 @@ async function commit(deps: MeetingImportDeps, apply: Planned[], results: Meetin
     if (match?.googleActive) google.push({ meetingId: id, eventId: match.googleEventId!, startsAt: input.startsAt, endsAt: input.endsAt });
     else if (!match?.googleEventId && ready.google) { const eventId = await deps.googleEventId(id, 1); googleMappings.push({ meetingId: id, eventId }); google.push({ meetingId: id, eventId, startsAt: input.startsAt, endsAt: input.endsAt }); }
     // Discord skips meetings that have ended, as its delivery job would.
-    if (!past && match?.discordActive) discord.push({ meetingId: id, generation: Number(match.discordGeneration), startsAt: input.startsAt });
-    else if (!past && ready.discord && match?.discordGeneration == null) { discordNew.push(id); discord.push({ meetingId: id, generation: 1, startsAt: input.startsAt }); }
-    else if (!past && ready.discord) { discordRegenerated.push(id); discord.push({ meetingId: id, generation: Number(match!.discordGeneration) + 1, startsAt: input.startsAt }); }
+    if (!past && (match?.discordActive || ready.discord)) discord.push({ meetingId: id, startsAt: input.startsAt });
+    if (!past && ready.discord) discordMapped.push(id);
   }
   // Imported meetings that have ended never get an automatic Discord absence notice.
   if (skippedNotices.length) statements.push(db.prepare("INSERT INTO discord_attendance_notifications (installation_id, meeting_id, status, attempts, updated_at, processed_at) SELECT 'primary', value, 'skipped', 0, ?, ? FROM json_each(?) WHERE true ON CONFLICT(installation_id, meeting_id) DO NOTHING").bind(at, at, JSON.stringify(skippedNotices)));
@@ -226,13 +233,20 @@ async function commit(deps: MeetingImportDeps, apply: Planned[], results: Meetin
   // Calendar delivery is queued as the meeting editor queues it (calendar-queue.ts); the scheduled Google and Discord jobs deliver it.
   // A Discord upsert for a meeting beyond the 60-day horizon falls due when the meeting comes within range.
   if (googleMappings.length) statements.push(db.prepare("INSERT OR IGNORE INTO google_calendar_event_mappings (installation_id, meeting_id, event_id, generation, active, updated_at) SELECT 'primary', json_extract(value, '$.meetingId'), json_extract(value, '$.eventId'), 1, 1, ? FROM json_each(?)").bind(at, JSON.stringify(googleMappings)));
-  if (google.length) statements.push(db.prepare("INSERT INTO google_calendar_operations (installation_id, meeting_id, event_id, action, starts_at, ends_at, status, attempts, next_attempt_at, updated_at) SELECT 'primary', json_extract(value, '$.meetingId'), json_extract(value, '$.eventId'), 'upsert', json_extract(value, '$.startsAt'), json_extract(value, '$.endsAt'), 'pending', 0, ?, ? FROM json_each(?) WHERE true ON CONFLICT(installation_id, event_id) DO UPDATE SET action = 'upsert', starts_at = excluded.starts_at, ends_at = excluded.ends_at, status = 'pending', next_attempt_at = excluded.next_attempt_at, last_error = NULL, updated_at = excluded.updated_at").bind(at, at, JSON.stringify(google)));
+  // The event id comes from the mapping as the batch finds it (a restore in the meantime gives a meeting a new one), and a
+  // meeting whose mapping is no longer active gets no operation, as one read that way would not.
+  if (google.length) statements.push(db.prepare("INSERT INTO google_calendar_operations (installation_id, meeting_id, event_id, action, starts_at, ends_at, status, attempts, next_attempt_at, updated_at) SELECT 'primary', g.meeting_id, g.event_id, 'upsert', json_extract(j.value, '$.startsAt'), json_extract(j.value, '$.endsAt'), 'pending', 0, ?, ? FROM json_each(?) j JOIN google_calendar_event_mappings g ON g.installation_id = 'primary' AND g.meeting_id = json_extract(j.value, '$.meetingId') AND g.active = 1 WHERE true ON CONFLICT(installation_id, event_id) DO UPDATE SET action = 'upsert', starts_at = excluded.starts_at, ends_at = excluded.ends_at, status = 'pending', next_attempt_at = excluded.next_attempt_at, last_error = NULL, updated_at = excluded.updated_at").bind(at, at, JSON.stringify(google)));
   // Rows that only update a meeting are not covered by the overlap guard, so the same file committed twice at once writes
   // them twice. The meeting, Google and operation statements give the same result both times; these two are written, as
   // calendar-queue.ts writes them, so that they do as well: a mapping is added once and regenerated only while inactive.
-  if (discordNew.length) statements.push(db.prepare("INSERT OR IGNORE INTO discord_calendar_event_mappings (installation_id, meeting_id, event_id, generation, active, updated_at) SELECT 'primary', value, NULL, 1, 1, ? FROM json_each(?)").bind(at, JSON.stringify(discordNew)));
-  if (discordRegenerated.length) statements.push(db.prepare("UPDATE discord_calendar_event_mappings SET event_id = NULL, generation = generation + 1, active = 1, synced_at = NULL, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND active = 0 AND meeting_id IN (SELECT value FROM json_each(?))").bind(at, JSON.stringify(discordRegenerated)));
-  if (discord.length) statements.push(db.prepare("INSERT INTO discord_calendar_operations (installation_id, meeting_id, generation, action, event_id, status, attempts, starts_at, next_attempt_at, actor_user_id, updated_at) SELECT 'primary', json_extract(value, '$.meetingId'), json_extract(value, '$.generation'), 'upsert', NULL, 'pending', 0, json_extract(value, '$.startsAt'), " + discordCalendarDueSql("json_extract(value, '$.startsAt')", "(SELECT d.event_id FROM discord_calendar_event_mappings d WHERE d.installation_id = 'primary' AND d.meeting_id = json_extract(value, '$.meetingId') AND d.generation = json_extract(value, '$.generation'))") + ", ?, ? FROM json_each(?) WHERE true ON CONFLICT(installation_id, meeting_id, generation, action) DO UPDATE SET revision = discord_calendar_operations.revision + 1, status = CASE WHEN discord_calendar_operations.status = 'processing' AND discord_calendar_operations.lease_expires_at > excluded.updated_at THEN 'processing' ELSE 'pending' END, next_attempt_at = CASE WHEN discord_calendar_operations.status = 'processing' AND discord_calendar_operations.lease_expires_at > excluded.updated_at THEN discord_calendar_operations.next_attempt_at ELSE excluded.next_attempt_at END, starts_at = excluded.starts_at, last_error = NULL, actor_user_id = COALESCE(excluded.actor_user_id, discord_calendar_operations.actor_user_id), updated_at = excluded.updated_at").bind(at, deps.actorUserId, at, JSON.stringify(discord)));
+  // Each is decided as the batch runs, not from the earlier read: a meeting that has no mapping by then gets one, one whose
+  // mapping is inactive by then (whatever the read saw) gets a new generation, and the upsert is queued for the generation
+  // the mapping then has. Deleted meetings are left alone, as the editor leaves them.
+  if (discordMapped.length) statements.push(
+    db.prepare("INSERT OR IGNORE INTO discord_calendar_event_mappings (installation_id, meeting_id, event_id, generation, active, updated_at) SELECT 'primary', value, NULL, 1, 1, ? FROM json_each(?) WHERE value IN (SELECT id FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL)").bind(at, JSON.stringify(discordMapped)),
+    db.prepare("UPDATE discord_calendar_event_mappings SET event_id = NULL, generation = generation + 1, active = 1, synced_at = NULL, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND active = 0 AND meeting_id IN (SELECT value FROM json_each(?)) AND meeting_id IN (SELECT id FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL)").bind(at, JSON.stringify(discordMapped)),
+  );
+  if (discord.length) statements.push(db.prepare("INSERT INTO discord_calendar_operations (installation_id, meeting_id, generation, action, event_id, status, attempts, starts_at, next_attempt_at, actor_user_id, updated_at) SELECT 'primary', d.meeting_id, d.generation, 'upsert', NULL, 'pending', 0, json_extract(j.value, '$.startsAt'), " + discordCalendarDueSql("json_extract(j.value, '$.startsAt')", "d.event_id") + ", ?, ? FROM json_each(?) j JOIN discord_calendar_event_mappings d ON d.installation_id = 'primary' AND d.meeting_id = json_extract(j.value, '$.meetingId') AND d.active = 1 WHERE true ON CONFLICT(installation_id, meeting_id, generation, action) DO UPDATE SET revision = discord_calendar_operations.revision + 1, status = CASE WHEN discord_calendar_operations.status = 'processing' AND discord_calendar_operations.lease_expires_at > excluded.updated_at THEN 'processing' ELSE 'pending' END, next_attempt_at = CASE WHEN discord_calendar_operations.status = 'processing' AND discord_calendar_operations.lease_expires_at > excluded.updated_at THEN discord_calendar_operations.next_attempt_at ELSE excluded.next_attempt_at END, starts_at = excluded.starts_at, last_error = NULL, actor_user_id = COALESCE(excluded.actor_user_id, discord_calendar_operations.actor_user_id), updated_at = excluded.updated_at").bind(at, deps.actorUserId, at, JSON.stringify(discord)));
   const added = apply.filter((plan) => !plan.match).map((plan) => ids.get(plan)!); const updated = apply.filter((plan) => plan.match).map((plan) => ids.get(plan)!);
   statements.push(db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', ?, 'meetings.imported', 'meeting', NULL, ?, ?)").bind(crypto.randomUUID(), deps.actorUserId, JSON.stringify({ ...summary, addedIds: added, updatedIds: updated, skippedNotices: skippedNotices.length, googleQueued: google.length, discordQueued: discord.length }), at));
   await db.batch(statements);

@@ -2,7 +2,7 @@ import { attendanceDisableCalendar, attendanceDisableCalendarStatement, type Att
 import { createSessionCodec, passwordHashFromCredential } from "../runtime-security.ts";
 import { bootstrapClaimKey, clearFailedLogins, lockActive, recordFailedLogin, setupResetCookie, setupResetGrantKey } from "../auth-protection.ts";
 import { encryptIntegration } from "../integration-crypto.ts";
-import { WebUpdateError, cancelWebUpdate, prepareWebUpdate, startWebUpdate, webUpdateStatus, webUpdateMaintenance, updateRepositoryFiles, recheckUpdateSetup, setupRecheckAvailableAt, updateSetup, updateWorkflowUrl } from "../web-updates.ts";
+import { WebUpdateError, cancelWebUpdate, prepareWebUpdate, startWebUpdate, webUpdateStatus, webUpdateMaintenance, updateRepositoryFiles, recheckUpdateSetup, resetControllerCache, installationSlug, setupRecheckAvailableAt, updateSetup, updateWorkflowUrl } from "../web-updates.ts";
 import { CredentialSaveError, contentsRecheckAvailableAt, refreshContentsAccess, removeGitHubCredential, saveGitHubCredential, withGitHubCredentials } from "../github-credential-store.ts";
 import { credentialRejected } from "../github-credential.ts";
 import { commitPluginChange, currentSelectionSha, freshUntil, lookupPluginRelease, pluginManagementState, requireNoModuleMigration, readSelection, resolveReleasePins, reviewPluginChange, selectionCredentialState, type SelectionSnapshot } from "../plugin-selection.ts";
@@ -210,8 +210,13 @@ function withModuleLabels<T extends { request: unknown; activeRequest: unknown; 
 }
 export async function webUpdates(request: Request, bare: Env): Promise<Response> {
   const principal = await requireRole(request, bare, ["admin"]);
-  const env = await withGitHubCredentials(bare, { fresh: true });
-  if (request.method === "GET") return response(withModuleLabels(await webUpdateStatus(env)));
+  let env = await withGitHubCredentials(bare, { fresh: true });
+  if (request.method === "GET") {
+    // A token pending the switch: the page load is where a merged switch pull request is noticed (one contents read, at
+    // most once a minute per isolate), so module changes move to the token without a click.
+    if (env.githubCredential?.switchPending && await refreshContentsAccess(bare, { actorId: principal.userId })) { resetControllerCache(); env = await withGitHubCredentials(bare, { fresh: true }); }
+    return response(withModuleLabels(await webUpdateStatus(env)));
+  }
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Web updates require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 2_048);
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new HttpError(400, "Invalid web update request");
@@ -256,7 +261,14 @@ export async function repositoryFiles(request: Request, bare: Env): Promise<Resp
   if (request.headers.get("origin") !== env.ALLOWED_ORIGIN) throw new HttpError(403, "Repository file updates require the dashboard origin");
   const input = await parseJson<Record<string, unknown>>(request, 1_024);
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length) throw new HttpError(400, "Repository file updates accept no parameters");
-  const result = await updateRepositoryFiles(env);
+  let result: Awaited<ReturnType<typeof updateRepositoryFiles>>;
+  try { result = await updateRepositoryFiles(env); }
+  catch (error) {
+    // Switch to the LancerLogin workflow clicked after the merge, within the minute the merge check waits: the files
+    // already match, which is GitHub saying the switch is merged. Check now, so the card's next read shows it done.
+    if (error instanceof WebUpdateError && error.code === "repository_files_current" && env.githubCredential?.switchPending && await refreshContentsAccess(bare, { actorId: principal.userId, force: true })) resetControllerCache();
+    throw error;
+  }
   if (result.created) {
     // The files the pull request adds or changes, and apart from them the ones it removes (the launcher's transition removes the earlier workflows).
     const removed = result.removed ?? [];
@@ -280,10 +292,12 @@ export async function recheckSetup(request: Request, env: Env): Promise<Response
   const now = Date.now();
   const setupDue = setupRecheckAvailableAt() <= now; const contentsAt = await contentsRecheckAvailableAt(env);
   const contentsDue = contentsAt !== null && contentsAt <= now;
-  // A token saved without Contents may have been given it on GitHub since: ask again, so nothing needs pasting again.
-  if (contentsDue) await refreshContentsAccess(env, { actorId: principal.userId });
+  // A token saved without Contents may have been given it on GitHub since: ask again, so nothing needs pasting again. A
+  // token pending the switch: whether its pull request is merged. Either change reads the workflow checks afresh.
+  const changed = contentsDue && await refreshContentsAccess(env, { actorId: principal.userId });
+  if (changed) resetControllerCache();
   const resolved = await withGitHubCredentials(env, { fresh: true });
-  const setup = setupDue ? await recheckUpdateSetup(resolved) : await updateSetup(resolved);
+  const setup = setupDue || changed ? await recheckUpdateSetup(resolved) : await updateSetup(resolved);
   // The earliest part that can be read again; a contents re-check that is no longer needed (recorded just now) does not count.
   const next = Math.min(setupRecheckAvailableAt(), (await contentsRecheckAvailableAt(env)) ?? Infinity);
   const retryAfterMs = Math.max(0, Math.ceil(next - Date.now()));
@@ -304,7 +318,7 @@ export async function updateCredential(request: Request, env: Env): Promise<Resp
       if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length) throw new HttpError(400, "Removing the GitHub token accepts no parameters");
       return response({ removed: true, ...await removeGitHubCredential(env, principal.userId) });
     }
-    return response({ saved: true, ...await saveGitHubCredential(env, input, principal.userId) });
+    return response({ saved: true, ...await saveGitHubCredential(env, input, principal.userId, { canSwitch: Boolean(installationSlug(env)) }) });
   } catch (error) { if (error instanceof CredentialSaveError) throw new WebUpdateError(error.status, error.code, error.message); throw error; }
 }
 export async function pluginManagement(request: Request, bare: Env, action: "state" | "review" | "change" | "reauthenticate" | "reauthenticate/params" | "release"): Promise<Response> {
@@ -313,9 +327,11 @@ export async function pluginManagement(request: Request, bare: Env, action: "sta
   let env = action.startsWith("reauthenticate") ? bare : await withGitHubCredentials(bare, { fresh: true });
   // A pasted token saved without Contents leaves module changes with the earlier module token. Before that token's
   // absence, expiry or rejection fails a request, ask GitHub whether the pasted token has been given Contents since.
-  const unusable = (code?: string) => ["selection_credential_required", "selection_credential_expired", "selection_credential_rejected", "selection_credential_permission"].includes(code ?? "");
-  const pastedMayServe = async () => env.githubCredential?.source === "stored" && env.githubCredential.savedWithoutContents && await refreshContentsAccess(bare, { actorId: principal.userId }) ? (env = await withGitHubCredentials(bare, { fresh: true }), true) : false;
-  if (["state", "review", "change"].includes(action) && env.githubCredential?.savedWithoutContents && (env.githubCredential.selection !== "legacy" || selectionCredentialState(env).state !== "ready" || Boolean(env.MODULE_SELECTION_TOKEN && credentialRejected("selection", env.MODULE_SELECTION_TOKEN)))) await pastedMayServe();
+  const unusable = (code?: string) => ["selection_credential_required", "selection_switch_pending", "selection_credential_expired", "selection_credential_rejected", "selection_credential_permission"].includes(code ?? "");
+  const pastedMayServe = async () => env.githubCredential?.source === "stored" && (env.githubCredential.savedWithoutContents || env.githubCredential.switchPending) && await refreshContentsAccess(bare, { actorId: principal.userId }) ? (resetControllerCache(), env = await withGitHubCredentials(bare, { fresh: true }), true) : false;
+  // A token pending the switch: whether its pull request has been merged since, so module changes move to it.
+  if (["state", "review", "change"].includes(action) && env.githubCredential?.switchPending) await pastedMayServe();
+  else if (["state", "review", "change"].includes(action) && env.githubCredential?.savedWithoutContents && (env.githubCredential.selection !== "legacy" || selectionCredentialState(env).state !== "ready" || Boolean(env.MODULE_SELECTION_TOKEN && credentialRejected("selection", env.MODULE_SELECTION_TOKEN)))) await pastedMayServe();
   const retried = async <T>(run: () => Promise<T>): Promise<T> => {
     try { return await run(); }
     catch (error) { if (error instanceof WebUpdateError && unusable(error.code) && await pastedMayServe()) return run(); throw error; }

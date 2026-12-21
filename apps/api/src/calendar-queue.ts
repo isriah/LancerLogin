@@ -276,7 +276,10 @@ export function discordCalendarLeftPruning(db: D1Database, now: string, when: Ca
  *    Removals already waiting with no server recorded are given it too, so none is later sent to another server.
  * 2. Each active mapping of a meeting that has not ended is remembered with its event and generation (LEFT_PREFIX),
  *    with or without an event, so that a meeting keeps its generation if the server comes back.
- * 3. The mappings, operations and `calendar:%` state go.
+ * 3. Each create in doubt (an upsert leased, or failed after an attempt, whose mapping has no event) is remembered as an
+ *    orphan check under the server (discordCalendarOrphanChecks), so the event it may have made there is looked for by
+ *    its exact correlation location while the bot can still see that server (sweepDiscordCalendarOrphans).
+ * 4. The mappings, operations and `calendar:%` state go.
  *
  * `guildId` is the server being left when the caller could read it from the credentials; when it could not (null), the
  * server the last save recorded is used, and when there is none either, nothing can be recorded or remembered, so
@@ -295,6 +298,7 @@ export function discordCalendarLeave(db: D1Database, now: string, guildId: strin
       removal("discord_calendar_operations x WHERE x.installation_id = 'primary' AND x.action = 'delete' AND x.status != 'delivered' AND x.event_id IS NOT NULL"),
       statement(db, "UPDATE calendar_event_removals SET target = ", server, " WHERE installation_id = 'primary' AND provider = 'discord' AND target IS NULL AND ", server, " IS NOT NULL AND ", when),
       statement(db, `INSERT OR REPLACE INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) SELECT 'primary', 'discord', '${LEFT_PREFIX}' || `, server, ` || ':' || x.meeting_id, COALESCE(x.event_id, ''), CAST(x.generation AS TEXT), ? FROM ${live} AND x.active = 1 AND `, { sql: "", values: [now, now] }, server, " IS NOT NULL AND ", when),
+      orphanChecks(db, now, server, [" AND ", server, " IS NOT NULL AND ", when]),
       statement(db, "DELETE FROM discord_calendar_operations WHERE installation_id = 'primary' AND ", server, " IS NOT NULL AND ", when),
       statement(db, "DELETE FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND ", server, " IS NOT NULL AND ", when),
       statement(db, `DELETE FROM ${discordState}state_key LIKE 'calendar:%' AND `, server, " IS NOT NULL AND ", when),
@@ -528,7 +532,15 @@ export const discordCalendarHoldStatusSql = `(SELECT external_id FROM ${discordS
  */
 export const DISCORD_ORPHAN_PREFIX = "calendar-orphan:";
 export function discordCalendarOrphanChecks(db: D1Database, now: string, guildId: string | null, keep?: string): D1Statement {
-  return db.prepare(`INSERT OR IGNORE INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) SELECT 'primary', 'discord', '${DISCORD_ORPHAN_PREFIX}' || o.meeting_id || ':' || o.generation, COALESCE(?, ${discordCalendarServerSql}), '0', ? FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.action = 'upsert' AND (o.status != 'delivered' OR o.event_id IS NULL) AND (o.lease_token IS NOT NULL OR o.attempts > 0) AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings x WHERE x.installation_id = 'primary' AND x.meeting_id = o.meeting_id AND x.generation = o.generation AND x.event_id IS NOT NULL)${keep === undefined ? "" : " AND o.meeting_id NOT IN (SELECT value FROM json_each(?))"}`).bind(guildId, now, ...(keep === undefined ? [] : [keep]));
+  return orphanChecks(db, now, { sql: `COALESCE(?, ${discordCalendarServerSql})`, values: [guildId] }, keep === undefined ? [] : [" AND o.meeting_id NOT IN (SELECT value FROM json_each(", bound(keep), "))"]);
+}
+/**
+ * The orphan checks of every create in doubt, under `server`, with `more` added to the condition. discordCalendarLeave
+ * records them under the server it leaves (ledger N7): the meetings stay, but their mappings and operations go, so a
+ * create in doubt would otherwise never be looked for on that server.
+ */
+function orphanChecks(db: D1Database, now: string, server: Fragment, more: (string | Fragment)[]): D1Statement {
+  return statement(db, `INSERT OR IGNORE INTO integration_state (installation_id, provider, state_key, external_id, content_hash, updated_at) SELECT 'primary', 'discord', '${DISCORD_ORPHAN_PREFIX}' || o.meeting_id || ':' || o.generation, `, server, `, '0', ? FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.action = 'upsert' AND (o.status != 'delivered' OR o.event_id IS NULL) AND (o.lease_token IS NOT NULL OR o.attempts > 0) AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings x WHERE x.installation_id = 'primary' AND x.meeting_id = o.meeting_id AND x.generation = o.generation AND x.event_id IS NOT NULL)`, { sql: "", values: [now] }, ...more);
 }
 
 /**

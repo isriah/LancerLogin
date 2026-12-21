@@ -81,7 +81,7 @@ const reviewedNativeControls: Record<string, Counts> = {
   "user-settings.tsx": { button: 11, input: 9, select: 4, summary: 1 },
   "web-kiosk-pairing.tsx": { button: 1, input: 1 },
   "web-update-card.tsx": { button: 8, summary: 2 },
-  "web-update-setup.tsx": { button: 8, input: 1, summary: 1 },
+  "web-update-setup.tsx": { button: 10, input: 1, summary: 1 },
 };
 
 test("raw dashboard controls remain in the reviewed UI inventory", async () => {

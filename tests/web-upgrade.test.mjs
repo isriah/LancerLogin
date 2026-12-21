@@ -627,6 +627,114 @@ test("post-deployment health requires exactly the composed modules and this run'
   assert.throws(() => assertNewPagesDeployment(project("new-pages"), { pagesDeploymentId: "old-pages" }, "c".repeat(40)), /pages_commit_mismatch/);
 });
 
+// Live beta.24 update, 2026-12-21: Pages made the new deployment canonical five seconds after verification read the
+// project, so the single read after the health loop saw the previous deployment and the update needed recovery.
+test("post-deployment checks that lag behind a fresh deployment are retried within the health budget", async () => {
+  const { verifyDeployedRelease, postDeployHealthRetry } = await import("../scripts/run-web-upgrade.mjs");
+  const marker = "33333333-3333-4333-8333-333333333333"; const sha = "b".repeat(40);
+  const endpoints = { api: { ok: true, mode: "ready", releaseVersion: "2.0.0", modules: ["attendance"], deployment: marker }, pages: { releaseVersion: "2.0.0" }, proxy: { ok: true, releaseVersion: "2.0.0" } };
+  const project = (id, commit = sha) => ({ canonical_deployment: { id, deployment_trigger: { metadata: { commit_hash: commit } } } });
+  const previous = project("old-pages", "a".repeat(40));
+  const customAnswer = (version) => ({ pages: { releaseVersion: version }, proxy: { ok: true, releaseVersion: version } });
+  let waits = [];
+  const verify = (options) => verifyDeployedRelease({ readEndpoints: async () => endpoints, version: "2.0.0", expectedModules: ["attendance"], marker,
+    checkpoint: { pagesDeploymentId: "old-pages" }, sha, wait: async (ms) => { waits.push(ms); }, ...options });
+  // The Pages project answers the previous canonical deployment for the first reads, then this run's.
+  let reads = 0;
+  assert.deepEqual(await verify({ readPagesProject: async () => (++reads <= 3 ? previous : project("new-pages")) }), { pages: project("new-pages") });
+  assert.equal(reads, 4); assert.deepEqual(waits, [postDeployHealthRetry.delayMs, postDeployHealthRetry.delayMs, postDeployHealthRetry.delayMs]);
+  // One that never updates fails after the whole budget, naming the check.
+  reads = 0; waits = [];
+  await assert.rejects(verify({ readPagesProject: async () => { reads++; return previous; } }), { message: "pages_commit_mismatch" });
+  assert.equal(reads, postDeployHealthRetry.attempts); assert.equal(waits.length, postDeployHealthRetry.attempts - 1);
+  assert.ok(waits.reduce((sum, ms) => sum + ms, 0) <= 180_000, "about three minutes, as before");
+  // A plugin-changes deploy keeps the commit: the deployment itself must change.
+  await assert.rejects(verify({ readPagesProject: async () => project("old-pages") }), { message: "pages_deployment_unchanged" });
+  // A failed Cloudflare read is retried as well, and its fixed code kept; any other error is reported by the check's code.
+  reads = 0;
+  assert.deepEqual(await verify({ readPagesProject: async () => { if (++reads < 2) throw new Error("cloudflare_request_failed"); return project("new-pages"); } }), { pages: project("new-pages") });
+  await assert.rejects(verify({ readPagesProject: async () => { throw new Error("cloudflare_request_failed"); } }), { message: "cloudflare_request_failed" });
+  await assert.rejects(verify({ readPagesProject: async () => { throw new TypeError("fetch failed: https://secret.example"); } }), { message: "pages_project_unreadable" });
+  // The code kept is from the furthest check reached, and there a mismatch over a failed read: a late timeout or an
+  // old Worker answering again does not hide that Pages kept the previous deployment.
+  reads = 0;
+  await assert.rejects(verify({ readPagesProject: async () => { if (++reads < 30) return previous; throw new Error("cloudflare_request_failed"); } }), { message: "pages_commit_mismatch" });
+  let round = 0;
+  await assert.rejects(verify({ readEndpoints: async () => { if (++round > 3) throw new Error("provider_request_failed"); return endpoints; }, readPagesProject: async () => previous }), { message: "pages_commit_mismatch" });
+  round = 0;
+  await assert.rejects(verify({ readEndpoints: async () => (++round > 2 ? { ...endpoints, api: { ...endpoints.api, deployment: "other" } } : endpoints), readPagesProject: async () => project("new-pages"), readCustomDashboard: async () => { throw new Error("provider_request_failed"); } }), { message: "provider_request_failed" });
+  round = 0;
+  await assert.rejects(verify({ readEndpoints: async () => { if (++round > 3) throw new Error("provider_request_failed"); return endpoints; }, readPagesProject: async () => project("new-pages"), readCustomDashboard: async () => customAnswer("1.9.0") }), { message: "custom_dashboard_health_mismatch" });
+  // The window is time as well as rounds: reads that hang until their timeout end it after about three minutes, not 36 rounds.
+  let clock = 0; const timeouts = []; let customReads = 0;
+  await assert.rejects(verify({ now: () => clock, wait: async (ms) => { clock += ms; }, readPagesProject: async ({ timeoutMs }) => { timeouts.push(timeoutMs); return project("new-pages"); },
+    readCustomDashboard: async ({ timeoutMs }) => { customReads++; clock += timeoutMs; throw new Error("The operation was aborted due to timeout"); } }), { message: "custom_dashboard_unreadable" });
+  assert.equal(postDeployHealthRetry.budgetMs, 180_000); assert.ok(timeouts.every((ms) => ms === postDeployHealthRetry.requestTimeoutMs) && postDeployHealthRetry.requestTimeoutMs <= 10_000);
+  assert.equal(customReads, 13); assert.ok(clock < postDeployHealthRetry.budgetMs + 2 * postDeployHealthRetry.requestTimeoutMs, `stopped at ${clock} ms`);
+  // The custom dashboard domain can serve the previous deployment for a while too.
+  let custom = 0;
+  await verify({ readPagesProject: async () => project("new-pages"), readCustomDashboard: async () => customAnswer(++custom < 3 ? "1.9.0" : "2.0.0") });
+  assert.equal(custom, 3);
+  await assert.rejects(verify({ readPagesProject: async () => project("new-pages"), readCustomDashboard: async () => customAnswer("1.9.0") }), { message: "custom_dashboard_health_mismatch" });
+  // Health endpoints that never report this deployment keep the earlier code; Pages is not read until they do.
+  reads = 0;
+  await assert.rejects(verify({ readEndpoints: async () => ({ ...endpoints, api: { ...endpoints.api, deployment: "other" } }), readPagesProject: async () => { reads++; return project("new-pages"); } }), { message: "health_mismatch" });
+  assert.equal(reads, 0);
+  // The live adapter runs its lagging checks through it and keeps the settings and secret checks single-shot after it.
+  const source = await readFile("scripts/run-web-upgrade.mjs", "utf8");
+  const health = source.slice(source.indexOf("    async health() {"), source.indexOf("    async recordFailure("));
+  assert.match(health, /await verifyDeployedRelease\(\{/);
+  assert.doesNotMatch(health, /for \(let attempt/);
+  assert.ok(health.indexOf("verifyDeployedRelease(") < health.indexOf("/settings`"));
+});
+
+test("a stopped update keeps its stage code and records which check stopped it", async () => {
+  const { io, installation } = syntheticUpgradeIO();
+  const recorded = []; const states = [];
+  const failing = { ...io, state: async (...args) => { states.push(args); await io.state(...args); },
+    health: async () => { throw new Error("pages_commit_mismatch"); }, recordFailure: async (...args) => { recorded.push(args); } };
+  await assert.rejects(executeWebUpgrade({ runId: "123", tag: "v1.0.0" }, failing), { message: "health_failed" });
+  // Older dashboards know only the stage code.
+  assert.deepEqual(states.at(-1), ["recovery_required", "health", 1, "health_failed"]); assert.equal(installation.state, "recovery_required");
+  assert.deepEqual(recorded, [["health", "pages_commit_mismatch"]]);
+  // Only fixed codes are recorded, and a failure to record changes nothing else.
+  recorded.length = 0;
+  const unsafe = syntheticUpgradeIO();
+  await assert.rejects(executeWebUpgrade({ runId: "123", tag: "v1.0.0" }, { ...unsafe.io, health: async () => { throw new Error("Bearer cfat_secret leaked"); }, recordFailure: async (...args) => { recorded.push(args); } }), { message: "health_failed" });
+  assert.deepEqual(recorded, []);
+  const broken = syntheticUpgradeIO();
+  await assert.rejects(executeWebUpgrade({ runId: "123", tag: "v1.0.0" }, { ...broken.io, health: async () => { throw new Error("health_mismatch"); }, recordFailure: async () => { throw new Error("database_request_failed"); } }), { message: "health_failed" });
+  assert.equal(broken.installation.state, "recovery_required");
+});
+
+test("the live adapter logs the failed check and adds it to the request's recovery record", async () => {
+  const source = await mkdtemp(join(tmpdir(), "lancerlogin-upgrade-failure-"));
+  const originalFetch = globalThis.fetch, originalLog = console.log; const queries = [], logged = [];
+  try {
+    globalThis.fetch = async (url, init) => { queries.push(JSON.parse(init.body)); return Response.json({ success: true, result: [{ success: true, results: [], meta: { changes: 1 } }] }); };
+    console.log = (message) => logged.push(message);
+    const io = await createLiveUpgradeIO(validateUpgradeEnvironment(env), { PATH: process.env.PATH }, source);
+    // Before a checkpoint there is no recovery record to add to: the run log alone names the check.
+    await io.recordFailure("build", "dashboard_build_missing");
+    assert.equal(queries.length, 0);
+    // A checkpoint the request did not store is never written later by recordFailure.
+    const answer = globalThis.fetch;
+    globalThis.fetch = async (url, init) => { queries.push(JSON.parse(init.body)); return Response.json({ success: true, result: [{ success: true, results: [], meta: { changes: 0 } }] }); };
+    await assert.rejects(io.saveRecovery({ databaseBookmark: "unsaved", workerVersionIds: ["worker"], pagesDeploymentId: "old-pages" }), { message: "checkpoint_save_failed" });
+    await io.recordFailure("checkpoint", "checkpoint_save_failed");
+    assert.equal(queries.length, 1); queries.length = 0; logged.length = 0;
+    globalThis.fetch = answer;
+    await io.saveRecovery({ databaseBookmark: "bookmark", workerVersionIds: ["worker"], pagesDeploymentId: "old-pages" });
+    await io.recordFailure("health", "pages_commit_mismatch");
+    assert.equal(queries.length, 2);
+    assert.match(queries[1].sql, /^UPDATE web_update_requests SET recovery_json = \?.* AND state IN \('failed','recovery_required'\)$/);
+    assert.deepEqual(JSON.parse(queries[1].params[0]), { databaseBookmark: "bookmark", workerVersionIds: ["worker"], pagesDeploymentId: "old-pages", failure: { stage: "health", code: "pages_commit_mismatch" } });
+    assert.equal(logged.length, 1);
+    assert.match(logged[0], /^::error title=health_failed::The health stage stopped at the check pages_commit_mismatch\./);
+    assert.equal(errorAnnotation("health_failed", "x").startsWith("::error title=health_failed::"), true);
+  } finally { globalThis.fetch = originalFetch; console.log = originalLog; await rm(source, { recursive: true, force: true }); }
+});
+
 // Steps are split the way GitHub lists them; job-level env is everything before the first step.
 const stepsOf = (workflow) => workflow.replace(/\r\n/g, "\n").split(/\n(?= {6}- )/);
 test("installation and update workflows give secrets only to the steps that use them", async () => {

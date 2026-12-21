@@ -410,6 +410,27 @@ test("token setup is five numbered steps naming the repository and both permissi
   // Without a valid repository the steps still read, without naming one.
   assert.match(tokenSteps("not a repository")[1]!.text, /the account that owns the deployment repository/);
   assert.match(tokenSteps(null, "Paste it under Settings > Updates > Setup and choose Save.")[4]!.text, /Settings > Updates > Setup/);
+  // While upgrade-web.yml is still there, the steps are the switch: one token with all four permissions, Save, the
+  // button, merge. Nothing asks to take permissions off again.
+  const switchSteps = tokenSteps("example/private-install", undefined, true);
+  assert.deepEqual(switchSteps.map((step) => step.text), [
+    "Create a fine-grained GitHub token for example/private-install with Actions, Contents, Pull requests and Workflows set to Read and write, and a long expiration.",
+    "Paste it below and choose Save.",
+    "Choose Switch to the LancerLogin workflow.",
+    "Merge the pull request it opens on GitHub.",
+  ]);
+  assert.deepEqual(switchSteps.map((step) => step.link?.href), [tokenCreationUrl, undefined, undefined, "https://github.com/example/private-install/pulls"]);
+  assert.doesNotMatch(switchSteps.map((step) => step.text).join(" "), /Remove|Check again|Actions only|Update repository files/);
+  assert.equal(tokenSteps(null, "Paste it under Settings > Updates > Setup and choose Save.", true, "On Settings > Updates")[2]!.text, "On Settings > Updates, choose Switch to the LancerLogin workflow.");
+  assert.equal(tokenSteps(null, undefined, true)[3]!.link, undefined, "no pull request link without a known repository");
+  const { earlierWorkflowPresent } = await import("../apps/dashboard/src/web-update.ts");
+  const outdated = (paths: string[]) => ({ state: "outdated" as const, release: "v2.1.0", outdated: paths, removed: paths, pullRequest: null });
+  assert.equal(earlierWorkflowPresent({ workflow: "legacy" }), true);
+  assert.equal(earlierWorkflowPresent({ workflow: "launcher", repositoryFiles: outdated([".github/workflows/upgrade-web.yml"]) }), true);
+  assert.equal(earlierWorkflowPresent({ workflow: "launcher", repositoryFiles: outdated([".github/workflows/refresh-web-update-credential.yml"]) }), false);
+  assert.equal(earlierWorkflowPresent({ workflow: "launcher" }), false);
+  assert.equal(earlierWorkflowPresent({ workflow: "unknown" }), false);
+  assert.equal(earlierWorkflowPresent(undefined), false);
   // A Worker older than the pasted token reports only the two earlier credentials; Setup reads them as the earlier pair.
   const missing = { state: "missing" as const, expiresAt: null }; const ready = { state: "ready" as const, expiresAt: null };
   assert.deepEqual(setupCredential({ repository: null, dispatchCredential: ready, selectionCredential: missing, controller: "unknown" }), { ...ready, source: "legacy", verifiedAt: null, removed: false, unreadable: false, moduleChanges: "not_set_up" });

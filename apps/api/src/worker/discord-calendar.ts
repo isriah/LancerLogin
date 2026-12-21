@@ -92,7 +92,11 @@ type DiscordOrphanCheck = { key: string; server: string | null; checks: number }
  * meeting id, so an event another installation or a person made never matches, whatever it is called or where it is.
  * When the event names its creator and the saved Application ID is known, they must match as well. No removal is queued
  * for an event that a mapping holds, or while the meeting and generation have a mapping or an upsert again (a restore
- * brought it back: its own delivery reconciles it). Returns the hold to start when Discord refused the list.
+ * brought it back: its own delivery reconciles it). Checks recorded for another server (the connection moved or was
+ * removed with a create in doubt, discordCalendarLeave) are made on that server with its own list, while the bot now
+ * saved can see it; a refusal there drops them with an audit entry and holds nothing, and so does an event there at the
+ * exact location that another bot created (it is not removed). Returns the hold to start when
+ * the connected server refused its list.
  */
 /**
  * Statements that put orphan checks that could not run off for a day, counting the try; after ORPHAN_CHECK_ATTEMPTS
@@ -104,36 +108,79 @@ function postponeDiscordOrphanChecks(db: D1Database, postponed: DiscordOrphanChe
     ? [db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ?").bind(check.key), db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', NULL, 'calendar.event_removal_abandoned', 'integration', 'discord', ?, ?)").bind(crypto.randomUUID(), JSON.stringify({ check: check.key, ...(check.server ? { serverId: check.server } : {}), error }), now)]
     : [db.prepare("UPDATE integration_state SET content_hash = ?, updated_at = ? WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ?").bind(String(check.checks + 1), later, check.key)]);
 }
-async function sweepDiscordCalendarOrphans(db: D1Database, config: Record<string, string>, checks: DiscordOrphanCheck[], listEvents: () => Promise<DiscordScheduledEvent[]>): Promise<DiscordCalendarQueueHold | null> {
+async function sweepDiscordCalendarOrphans(db: D1Database, config: Record<string, string>, checks: DiscordOrphanCheck[], listEvents: () => Promise<DiscordScheduledEvent[]>, canAfford: () => boolean): Promise<DiscordCalendarQueueHold | null> {
   const now = new Date().toISOString(); const later = new Date(Date.now() + 86_400_000).toISOString();
-  // A check for another server cannot be made with this connection; it waits a day, as one Discord could not answer.
-  const here = checks.filter((check) => !check.server || check.server === config.guildId); const elsewhere = checks.filter((check) => !here.includes(check));
+  const here = checks.filter((check) => !check.server || check.server === config.guildId);
+  // A check for another server (recorded when the connection moved to another server or was removed with a create in
+  // doubt, or when meeting data was deleted before such a move) is made there, as a removal recorded for an earlier
+  // server is: it can only work while the bot now saved can still see that server. One list per server.
+  const elsewhere = new Map<string, DiscordOrphanCheck[]>();
+  for (const check of checks) if (!here.includes(check)) elsewhere.set(check.server!, [...(elsewhere.get(check.server!) ?? []), check]);
   const postpone = (postponed: DiscordOrphanCheck[], error: string) => postponeDiscordOrphanChecks(db, postponed, error);
-  let events: DiscordScheduledEvent[] = []; let held: DiscordCalendarQueueHold | null = null; let listed = false;
-  if (here.length) try { events = await listEvents(); listed = true; } catch (error) {
+  const statements: D1Statement[] = []; let held: DiscordCalendarQueueHold | null = null;
+  const settle = async (server: string, pending: DiscordOrphanCheck[], events: DiscordScheduledEvent[], connected: boolean) => {
+    for (const check of pending) {
+      const separator = check.key.lastIndexOf(":"); const meetingId = check.key.slice(DISCORD_ORPHAN_PREFIX.length, separator); const generation = Number(check.key.slice(separator + 1));
+      const location = await discordCalendarCorrelationLocation(meetingId, generation);
+      const atLocation = events.filter((event) => event.entity_metadata?.location === location && typeof event.id === "string" && /^\d{10,24}$/.test(event.id));
+      const otherBot = (event: DiscordScheduledEvent) => Boolean(event.creator_id && config.applicationId && event.creator_id !== config.applicationId);
+      const found = atLocation.filter((event) => !otherBot(event));
+      // On another server nothing will look again once the check is dropped below, and a different bot there usually means
+      // the server was left with another Application: an event at the exact location kept only because another bot made
+      // it is recorded for an Admin, as one that server refuses is, instead of staying with no trace. It is never removed:
+      // the creator check stays strict.
+      if (!connected) for (const event of atLocation.filter(otherBot)) statements.push(db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', NULL, 'calendar.event_removal_abandoned', 'integration', 'discord', ?, ?)").bind(crypto.randomUUID(), JSON.stringify({ check: check.key, serverId: server, eventId: event.id, error: "The event at this meeting's location on the server that was left was created by a different bot than the one now saved, so it was not removed" }), now));
+      // No event a mapping holds is ever removed. On the connected server the meeting and generation must be nobody's as
+      // well (a restore brought the meeting back: its own upsert reconciles by location). On another server they may be
+      // the connected server's meeting again, whose event is a different one: only the event's own mapping counts there.
+      const unclaimed = connected
+        ? { sql: "NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings m WHERE m.installation_id = 'primary' AND (m.event_id = ? OR (m.meeting_id = ? AND m.generation = ?))) AND NOT EXISTS (SELECT 1 FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.meeting_id = ? AND o.generation = ? AND o.action = 'upsert')", values: (eventId: string) => [eventId, meetingId, generation, meetingId, generation] }
+        : { sql: "NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings m WHERE m.installation_id = 'primary' AND m.event_id = ?)", values: (eventId: string) => [eventId] };
+      for (const event of found) statements.push(
+        db.prepare(`INSERT OR IGNORE INTO calendar_event_removals (installation_id, provider, event_id, target, attempts, next_attempt_at, updated_at) SELECT 'primary', 'discord', ?, ?, 0, ?, ? WHERE ${unclaimed.sql}`).bind(event.id, server, now, now, ...unclaimed.values(event.id!)),
+        db.prepare(`INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', NULL, 'discord.calendar_orphan_found', 'meeting', ?, ?, ? WHERE ${unclaimed.sql} AND EXISTS (SELECT 1 FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = 'discord' AND event_id = ?)`).bind(crypto.randomUUID(), meetingId, JSON.stringify({ eventId: event.id, serverId: server }), now, ...unclaimed.values(event.id!), event.id),
+      );
+      // On the connected server the check is done only while the meeting and generation are nobody's: when they have a
+      // mapping or an upsert again (a restore brought the meeting back), that upsert reconciles by location and settles
+      // the check itself. Until then the check waits a day, so the event is not lost if that upsert goes away again.
+      // On another server nothing else will look there again: the list was read, so the check is done.
+      statements.push(connected
+        ? db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings m WHERE m.installation_id = 'primary' AND m.meeting_id = ? AND m.generation = ?) AND NOT EXISTS (SELECT 1 FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.meeting_id = ? AND o.generation = ? AND o.action = 'upsert')").bind(check.key, meetingId, generation, meetingId, generation)
+        : db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND external_id = ?").bind(check.key, server));
+      if (connected) statements.push(
+        db.prepare("UPDATE integration_state SET updated_at = ?, content_hash = CAST(CAST(content_hash AS INTEGER) + 1 AS TEXT) WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ?").bind(later, check.key),
+        // A meeting that keeps its mapping without ever linking the event (it ended first, say) does not keep the check forever.
+        db.prepare(`DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND CAST(content_hash AS INTEGER) >= ${ORPHAN_CHECK_ATTEMPTS}`).bind(check.key),
+      );
+    }
+  };
+  if (here.length) try {
+    const events = await listEvents();
+    // A list Discord answered is a request it accepted: holds in a row are counted from nothing again.
+    statements.push(discordCalendarHoldCountClear(db)); await settle(config.guildId, here, events, true);
+  } catch (error) {
     if (error instanceof SchedulerBudgetError) throw error;
-    held = discordCalendarQueueHold(error, "delete");
+    held = discordCalendarQueueHold(error, "delete"); statements.push(...postpone(here, "Discord's event list could not be read"));
   }
-  // A list Discord answered is a request it accepted: holds in a row are counted from nothing again.
-  const statements = [...postpone(elsewhere, "The server this event may be on is no longer the connected one"), ...(listed ? [discordCalendarHoldCountClear(db)] : postpone(here, "Discord's event list could not be read"))];
-  if (listed) for (const check of here) {
-    const separator = check.key.lastIndexOf(":"); const meetingId = check.key.slice(DISCORD_ORPHAN_PREFIX.length, separator); const generation = Number(check.key.slice(separator + 1));
-    const location = await discordCalendarCorrelationLocation(meetingId, generation);
-    const found = events.filter((event) => event.entity_metadata?.location === location && typeof event.id === "string" && /^\d{10,24}$/.test(event.id) && !(event.creator_id && config.applicationId && event.creator_id !== config.applicationId));
-    const unclaimed = "NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings m WHERE m.installation_id = 'primary' AND (m.event_id = ? OR (m.meeting_id = ? AND m.generation = ?))) AND NOT EXISTS (SELECT 1 FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.meeting_id = ? AND o.generation = ? AND o.action = 'upsert')";
-    for (const event of found) statements.push(
-      db.prepare(`INSERT OR IGNORE INTO calendar_event_removals (installation_id, provider, event_id, target, attempts, next_attempt_at, updated_at) SELECT 'primary', 'discord', ?, ?, 0, ?, ? WHERE ${unclaimed}`).bind(event.id, config.guildId, now, now, event.id, meetingId, generation, meetingId, generation),
-      db.prepare(`INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) SELECT ?, 'primary', NULL, 'discord.calendar_orphan_found', 'meeting', ?, ?, ? WHERE ${unclaimed} AND EXISTS (SELECT 1 FROM calendar_event_removals WHERE installation_id = 'primary' AND provider = 'discord' AND event_id = ?)`).bind(crypto.randomUUID(), meetingId, JSON.stringify({ eventId: event.id, serverId: config.guildId }), now, event.id, meetingId, generation, meetingId, generation, event.id),
-    );
-    // The check is done only while the meeting and generation are nobody's: when they have a mapping or an upsert again
-    // (a restore brought the meeting back), that upsert reconciles by location and settles the check itself. Until then
-    // the check waits a day, so the event is not lost if that upsert goes away again.
-    statements.push(
-      db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND NOT EXISTS (SELECT 1 FROM discord_calendar_event_mappings m WHERE m.installation_id = 'primary' AND m.meeting_id = ? AND m.generation = ?) AND NOT EXISTS (SELECT 1 FROM discord_calendar_operations o WHERE o.installation_id = 'primary' AND o.meeting_id = ? AND o.generation = ? AND o.action = 'upsert')").bind(check.key, meetingId, generation, meetingId, generation),
-      db.prepare("UPDATE integration_state SET updated_at = ?, content_hash = CAST(CAST(content_hash AS INTEGER) + 1 AS TEXT) WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ?").bind(later, check.key),
-      // A meeting that keeps its mapping without ever linking the event (it ended first, say) does not keep the check forever.
-      db.prepare(`DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND CAST(content_hash AS INTEGER) >= ${ORPHAN_CHECK_ATTEMPTS}`).bind(check.key),
-    );
+  let first = !here.length;
+  for (const [server, pending] of elsewhere) {
+    // The first list is paid for by the sweep's own cost; each further server's list needs its own. What the pass cannot
+    // afford stays due for the next pass.
+    if (!first && !canAfford()) break; first = false;
+    // A target that is not a server id cannot be asked at all, as for a removal (dropCalendarRemoval).
+    if (!/^\d{10,24}$/.test(server)) { statements.push(...postpone(pending.map((check) => ({ ...check, checks: ORPHAN_CHECK_ATTEMPTS })), "The server this event may be on is no longer the connected one")); continue; }
+    try {
+      const listed = await discordRequest<DiscordScheduledEvent[]>(config, `/guilds/${server}/scheduled-events`, { method: "GET" });
+      if (!Array.isArray(listed.body)) throw new DiscordResponseError(502, "Discord did not return a scheduled event list");
+      await settle(server, pending, listed.body, false);
+    } catch (error) {
+      if (error instanceof SchedulerBudgetError) throw error;
+      // That server refused this bot or does not know it: the check cannot be made, and it is dropped with an audit entry
+      // naming the server, as such a removal is. A rate limit, a rejected token or an outage waits a day, as a check
+      // Discord could not answer does. Neither says anything about the connected server, so nothing of its work is held.
+      const refused = error instanceof DiscordPermissionError || (error instanceof DiscordResponseError && error.discordStatus < 500);
+      statements.push(...(refused ? postpone(pending.map((check) => ({ ...check, checks: ORPHAN_CHECK_ATTEMPTS })), "The server this event may be on is no longer the connected one, and this bot cannot see it") : postpone(pending, "Discord's event list for an earlier server could not be read")));
+    }
   }
   if (statements.length) await db.batch(statements);
   return held;
@@ -210,7 +257,7 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
         // orphanCheck: this meeting and generation were remembered as a create in doubt when the meeting's data was
         // deleted, and the meeting is back (a restore): Discord may have its event at this location already (ledger N7).
         const orphanKey = `${DISCORD_ORPHAN_PREFIX}${operation.meetingId}:${operation.generation}`;
-        const mapping = await db.prepare("SELECT x.*, EXISTS (SELECT 1 FROM integration_state s WHERE s.installation_id = 'primary' AND s.provider = 'discord' AND s.state_key = ?) AS orphanCheck FROM (SELECT event_id AS eventId, active FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ?) x").bind(orphanKey, operation.meetingId, operation.generation).first<{ eventId?: string | null; active: number; orphanCheck: number }>();
+        const mapping = await db.prepare("SELECT x.*, EXISTS (SELECT 1 FROM integration_state s WHERE s.installation_id = 'primary' AND s.provider = 'discord' AND s.state_key = ? AND (s.external_id IS NULL OR s.external_id = ?)) AS orphanCheck FROM (SELECT event_id AS eventId, active FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ?) x").bind(orphanKey, config.guildId, operation.meetingId, operation.generation).first<{ eventId?: string | null; active: number; orphanCheck: number }>();
         if (!meeting || !mapping?.active) { await db.prepare("UPDATE discord_calendar_operations SET status = 'delivered', next_attempt_at = NULL, lease_token = NULL, lease_expires_at = NULL, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND action = 'upsert' AND lease_token = ?").bind(now, operation.meetingId, operation.generation, operation.leaseToken).run(); summary.skipped += 1; summary.outcomes.push({ meetingId: operation.meetingId, title, status: "skipped", reason: "Meeting is no longer active" }); continue; }
         title = meeting.title;
         if (Date.parse(meeting.endsAt) < Date.now()) { await db.prepare("UPDATE discord_calendar_operations SET status = 'delivered', next_attempt_at = NULL, lease_token = NULL, lease_expires_at = NULL, last_error = NULL, updated_at = ? WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND action = 'upsert' AND lease_token = ?").bind(now, operation.meetingId, operation.generation, operation.leaseToken).run(); summary.skipped += 1; summary.outcomes.push({ meetingId: operation.meetingId, title, status: "skipped", reason: "Meeting has already ended" }); continue; }
@@ -248,7 +295,8 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
           ...discordCalendarUnlinkedEvent(db, config.guildId || null, operation.meetingId, operation.generation, eventId, completedAt),
           discordCalendarHoldCountClear(db),
           // The meeting's event is linked now (found by its location, or created when there was none): its check is settled.
-          db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND EXISTS (SELECT 1 FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND event_id = ?)").bind(orphanKey, operation.meetingId, operation.generation, eventId),
+          // Only a check on this server: one left on an earlier server is about an event there, which this never saw.
+          db.prepare("DELETE FROM integration_state WHERE installation_id = 'primary' AND provider = 'discord' AND state_key = ? AND (external_id IS NULL OR external_id = ?) AND EXISTS (SELECT 1 FROM discord_calendar_event_mappings WHERE installation_id = 'primary' AND meeting_id = ? AND generation = ? AND event_id = ?)").bind(orphanKey, config.guildId, operation.meetingId, operation.generation, eventId),
         ]);
         if ((completion[3]?.meta?.changes ?? 1) > 0) await db.prepare("INSERT INTO audit_log (id, installation_id, actor_user_id, action, target_type, target_id, metadata_json, created_at) VALUES (?, 'primary', ?, 'discord.calendar_synced', 'meeting', ?, ?, ?)").bind(crypto.randomUUID(), operation.actorUserId ?? null, operation.meetingId, JSON.stringify({ eventId }), completedAt).run();
       }
@@ -297,7 +345,7 @@ export async function processDiscordCalendarOperations(env: Env): Promise<Discor
       held = discordCalendarQueueHold(error, "delete"); if (held) stopped = true;
     }
   }
-  if (orphanChecks.length && !stopped && passAllows(env, DISCORD_ORPHAN_SWEEP_COST)) held = await sweepDiscordCalendarOrphans(db, config, orphanChecks, listEvents) ?? held;
+  if (orphanChecks.length && !stopped && passAllows(env, DISCORD_ORPHAN_SWEEP_COST)) held = await sweepDiscordCalendarOrphans(db, config, orphanChecks, listEvents, () => passAllows(env, DISCORD_ORPHAN_SWEEP_COST)) ?? held;
   if (held) await hold(held);
   if (full && !stopped) passMore(env);
   return summary;

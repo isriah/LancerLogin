@@ -148,12 +148,28 @@ export function cachedDirectory(input: { readonly root: string; readonly key: st
     const aside = `${entry}.broken-${randomBytes(4).toString("hex")}`;
     try { renameSync(entry, aside); rmSync(aside, { recursive: true, force: true }); } catch { /* another process moved it first */ }
   }
-  try { renameSync(staging, entry); }
+  try { renameIntoPlace(staging, entry); }
   catch { /* another process renamed its build first, or the entry is in use and cannot be replaced */ }
   if (usable()) { rmSync(staging, { recursive: true, force: true }); return entry; }
   // The entry could not be placed: use this process's own build, removed when the process exits.
   process.on("exit", () => rmSync(staging, { recursive: true, force: true }));
   return staging;
+}
+
+// Windows refuses to rename a directory while another program, such as an antivirus or the search indexer reading the files a
+// build has just written, holds a file open inside it. It reports EPERM, EACCES or EBUSY even though nothing is at the target,
+// and the lock clears within moments, so the rename is retried with short growing pauses (about 2.5 s at most). Once the
+// target exists another process has placed its build first, so the failure is final and the caller checks that entry.
+const transientRenameCodes = new Set(["EPERM", "EACCES", "EBUSY"]);
+function renameIntoPlace(staging: string, entry: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try { renameSync(staging, entry); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (process.platform !== "win32" || !transientRenameCodes.has(code) || attempt >= 8 || existsSync(entry)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * 2 ** attempt);
+    }
+  }
 }
 
 function prune(root: string): void {

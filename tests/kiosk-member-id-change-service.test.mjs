@@ -70,7 +70,8 @@ test("a fingerprint kiosk follows a member ID changed on the server: mapping, jo
 
   // The Admin changes the member's ID in the dashboard.
   const changed = await cloud.admin("/admin/members/member", { memberId: "renamed-member" }, "PATCH"); assert.equal(changed.status, 200, await changed.text());
-  await until(async () => (await kiosk.mappings())[0]?.memberId === "renamed-member", 20000, "the mapping to follow the new member ID", async () => ({ mappings: await kiosk.mappings(), vault: await vault() }));
+  // The mapping takes the new ID first and forgets the old one in a second write, once the journals have followed.
+  await until(async () => { const mapping = (await kiosk.mappings())[0]; return mapping?.memberId === "renamed-member" && mapping.formerMemberIds === undefined; }, 20000, "the mapping to follow the new member ID and forget the old one", async () => ({ mappings: await kiosk.mappings(), vault: await vault() }));
   assert.deepEqual((await kiosk.mappings())[0], { ...before, memberId: "renamed-member" }, "rosterId, enrollment, finger and the upload receipt are kept");
   assert.ok((await kiosk.journals()).every(record => record.memberId === "renamed-member"), "the journal followed before the mapping was written");
   assert.match(kiosk.output(), /Fingerprint slot 0 now follows the changed member ID of roster member member/);

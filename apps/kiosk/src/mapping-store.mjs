@@ -1,6 +1,7 @@
-import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { replaceFile } from "./replace-file.mjs";
 
 const maximumFormerMemberIds = 8;
 export const heldForReassignedId = "member_id_reassigned";
@@ -85,7 +86,7 @@ export function createMappingStore(path) {
     try {
       file = await open(temporary, "wx", 0o600);
       await file.writeFile(`${JSON.stringify(clean, null, 2)}\n`); await file.sync(); await file.close(); file = undefined;
-      await chmod(temporary, 0o600); await rename(temporary, path);
+      await chmod(temporary, 0o600); await replaceFile(temporary, path);
       if (process.platform !== "win32") {
         const directory = await open(dirname(path), "r");
         try { await directory.sync(); } finally { await directory.close(); }

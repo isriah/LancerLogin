@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pbkdf2Sync, randomBytes, webcrypto } from "node:crypto";
 import { createPinFailureStore, normalizeMemberSettings, normalizePinLockout, pinLockedUntil, reportPinFailures, validPin, verifyCachedPin } from "../apps/kiosk/src/member-pins.mjs";
-import { createRosterCache, visibleMember } from "../apps/kiosk/src/roster-cache.mjs";
+import { createRosterCache, createRosterLoadSchedule, rosterFailureReason, visibleMember } from "../apps/kiosk/src/roster-cache.mjs";
 import { identityReadyState } from "../apps/kiosk/src/identity-methods.mjs";
 import { sendAttendance } from "../apps/kiosk/src/cloud-client.mjs";
 import { createFileQueue } from "../apps/kiosk/src/file-queue.mjs";
@@ -206,13 +206,15 @@ test("the saved-file PIN check finds a PIN and is not fooled by ids, times or lo
 
 // ---- The real kiosk service, with a synthetic Worker ----
 
-async function pinRuntime(t, { settings }) {
+async function pinRuntime(t, { settings, pollMs }) {
   const root = await mkdtemp(join(tmpdir(), "kiosk-pin-runtime-")); await chmod(root, 0o700);
   const pins = new Map([["1009", serverHash("4321", 1000)], ["1011", serverHash("2468", 1000)]]);
-  const world = { online: true, settings, attendance: [], failures: [], reportIds: [] };
+  const world = { online: true, settings, attendance: [], failures: [], reportIds: [], rosterRequests: 0, rosterFailures: 0 };
   const roster = [["1009", "I"], ["1010", "J"], ["1011", "K"]].map(([memberId, letter]) => ({ memberId, rosterId: `roster-${memberId}`, firstName: "Test Student", lastName: letter, email: `test.student.${letter.toLowerCase()}@example.test` }));
   const cloud = createServer(async (request, response) => {
     if (!world.online) { request.socket.destroy(); return; }
+    // The roster alone can fail, as one request lost on an otherwise working connection.
+    if (request.url === "/kiosk/roster") { world.rosterRequests += 1; if (world.rosterFailures > 0) { world.rosterFailures -= 1; request.socket.destroy(); return; } }
     const chunks = []; for await (const chunk of request) chunks.push(chunk);
     const input = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
     response.setHeader("content-type", "application/json");
@@ -237,7 +239,7 @@ async function pinRuntime(t, { settings }) {
   await new Promise(resolve => cloud.listen(0, "127.0.0.1", resolve));
   const children = [];
   t.after(async () => { for (const child of children) if (child.exitCode === null && child.signalCode === null) { const done = once(child, "exit"); child.kill(); await done; } cloud.closeAllConnections(); await new Promise(resolve => cloud.close(resolve)); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
-  const env = { ...process.env, NODE_ENV: "development", LANCERLOGIN_KIOSK_PORT: "0", LANCERLOGIN_KIOSK_HOST: "127.0.0.1", LANCERLOGIN_SENSOR_PATH: "synthetic" };
+  const env = { ...process.env, NODE_ENV: "development", LANCERLOGIN_KIOSK_PORT: "0", LANCERLOGIN_KIOSK_HOST: "127.0.0.1", LANCERLOGIN_SENSOR_PATH: "synthetic", ...(pollMs ? { LANCERLOGIN_TEST_POLL_MS: String(pollMs) } : {}) };
   for (const [key, name] of Object.entries({ CONFIG: "pairing.json", NETWORK_PIN: "network-pin.json", QUEUE: "attendance-queue.json", MAPPINGS: "slot-mappings.json", BRANDING: "branding.json", AUTHENTICATION: "authentication.json", CREDENTIAL_MAPPINGS: "credential-mappings.json", ROSTER_CACHE: "roster-cache.json", FINGERPRINT_SYNC: "fingerprint-sync", FINGERPRINT_VAULT: "fingerprint-vault", FINGERPRINT_RESET: "fingerprint-reset", FINGERPRINT_REVIEW: "fingerprint-review" })) env[`LANCERLOGIN_${key}`] = join(root, name);
   await writeFile(env.LANCERLOGIN_CONFIG, JSON.stringify({ apiUrl: `http://127.0.0.1:${cloud.address().port}`, kioskId: "synthetic-kiosk", pairingId: "synthetic-pairing", kioskToken: "synthetic-token", kioskName: "Synthetic PIN kiosk" }), { mode: 0o600 });
   await createNetworkPinStore(env.LANCERLOGIN_NETWORK_PIN).set("123456");
@@ -333,6 +335,47 @@ test("a Require PIN kiosk confirms, checks PINs online and offline, counts offli
   assert.equal((await kiosk.json("/display-state")).body.display.message, "Enter member ID");
   assert.equal((await kiosk.json("/identity/search", { query: "test" })).status, 400);
   assert.equal((await kiosk.json("/identity/pin-requests", { memberId: "1009" })).status, 409);
+});
+
+test("an owed roster load is made with every poll, then every fifth after three failures, and the routine refresh waits five minutes", () => {
+  let time = 1_000_000; const loads = createRosterLoadSchedule({ now: () => time });
+  const poll = (outcome) => { if (!loads.due()) return false; loads.started(); if (outcome === "ok") loads.succeeded(); else loads.failed(); return true; };
+  // Nothing has been loaded in this process, so the first poll loads; failures are tried again at once, three times.
+  assert.deepEqual([poll("fail"), poll("fail"), poll("fail")], [true, true, true]);
+  // Then four polls pass and the fifth tries, until a load succeeds.
+  assert.deepEqual(Array.from({ length: 10 }, () => poll("fail")), [false, false, false, false, true, false, false, false, false, true]);
+  assert.deepEqual(Array.from({ length: 5 }, () => poll("ok")), [false, false, false, false, true]);
+  assert.equal(poll("ok"), false);
+  // A mode change owes a load again, at once and with the quick tries back.
+  loads.owe(); assert.deepEqual([poll("fail"), poll("fail"), poll("ok"), poll("ok")], [true, true, true, false]);
+  // The routine refresh: five minutes after the last load, and a failed one waits five more.
+  time += 5 * 60_000 - 1; assert.equal(poll("ok"), false);
+  time += 1; assert.equal(poll("fail"), true); assert.equal(poll("ok"), false);
+  time += 5 * 60_000; assert.equal(poll("ok"), true);
+  // A load maintenance made counts as the last load.
+  time += 4 * 60_000; loads.loaded(); time += 4 * 60_000; assert.equal(poll("ok"), false);
+});
+
+test("a failed roster load is logged as a short code, never the error's message", () => {
+  assert.equal(rosterFailureReason(Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) })), "ECONNRESET");
+  assert.equal(rosterFailureReason(new DOMException("The operation was aborted due to timeout", "TimeoutError")), "TimeoutError");
+  assert.equal(rosterFailureReason(new SyntaxError("Unexpected token '<', \"<html>secret\" is not valid JSON")), "SyntaxError");
+  assert.equal(rosterFailureReason(Object.assign(new Error("x"), { code: "a code with spaces <b>" , name: "also bad!" })), "Error");
+  assert.equal(rosterFailureReason("text from the server"), "Error");
+});
+
+test("a roster load that fails right after the kiosk changes mode is tried again with the next configuration poll", { timeout: 30000 }, async t => {
+  // The kiosk starts as a fingerprint kiosk with no roster cached; its first configuration makes it a member ID kiosk.
+  const f = await pinRuntime(t, { settings: { authenticationMethod: "member_id", memberLookup: "entry", requirePin: false }, pollMs: 500 });
+  f.world.rosterFailures = 1;
+  const kiosk = await f.start();
+  await until(async () => (await kiosk.json("/health")).body.authenticationMethod === "member_id" && f.world.rosterRequests >= 1, "the kiosk changed mode and asked for the roster");
+  // Without the roster a typed ID cannot be confirmed. The next poll loads it, not the five-minute refresh.
+  await until(async () => (await f.cached()).length === 3, "the roster was loaded by a later configuration poll");
+  assert.deepEqual((await kiosk.json("/identity", { method: "member_id", memberId: "1010" })).body, { confirm: { memberId: "1010", firstName: "Test Student", lastName: "J" } });
+  // Once loaded, the polls stop asking: the cache is refreshed every five minutes, as before.
+  const asked = f.world.rosterRequests; await wait(1600);
+  assert.equal(f.world.rosterRequests, asked);
 });
 
 test("unpairing wipes cached PIN hashes instead of archiving them", { timeout: 30000 }, async t => {

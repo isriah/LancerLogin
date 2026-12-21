@@ -359,7 +359,7 @@ export function WebUpdateCard({ current, served, running, converged, reloadAvail
         changes the pill, which describes the installation as it is now. */}
     {!modules && previousRequest && !request && ["failed", "recovery_required"].includes(previousRequest.state) && <p className="field-help web-update-last-result">Last update: {webUpdateStatus(previousRequest)}</p>}
     <FixLinks label="Fix this update problem" links={fixes} />
-    {notSetUp && !request && !reloadReady && (modules ? <DashboardUpdatesNotSetUp repository={setup!.repository} workflows={workflows} /> : newer && <UpdatesNotSetUpPointer repository={setup!.repository} workflows={workflows} />)}
+    {notSetUp && !request && !reloadReady && (modules ? <DashboardUpdatesNotSetUp repository={setup!.repository} workflows={workflows} canSwitch={setup!.switchAvailable !== false} /> : newer && <UpdatesNotSetUpPointer repository={setup!.repository} workflows={workflows} />)}
     {expiryNotice && <p className="field-help web-update-credential-notice">{expiryNotice}</p>}
     {!modules && updateButton && <div className="web-update-start">{updateButton}{startHint}</div>}
     {request?.state === "awaiting_approval" && diagnostics && <a className="web-update-approval" href={diagnostics} target="_blank" rel="noreferrer">Review approval in GitHub</a>}

@@ -11,6 +11,7 @@ Every release tag must have a matching `vX.Y.Z.md` or `vX.Y.Z-beta.N.md` file in
 
 ## LancerLogin 2 beta releases
 
+- [v2.1.0-beta.25](v2.1.0-beta.25.md) - Switch from the earlier update workflows with one GitHub token and one button, update checks that wait for Cloudflare Pages, kiosk, Discord calendar and meeting import fixes, and Outreach v1.6.0
 - [v2.1.0-beta.24](v2.1.0-beta.24.md) - Change a member's ID with kiosks, fingerprints, badges and Notion People following, one-click attendance marks, held fingerprint links to review, and Discord calendar and update fixes
 - [v2.1.0-beta.23](v2.1.0-beta.23.md) - Modules update on their own releases, one GitHub token pasted in Settings, one LancerLogin workflow, and Update all kiosks
 - [v2.1.0-beta.22](v2.1.0-beta.22.md) - Outreach 1.5.0: Discord forms, check-in and check-out, and corrections approved in one click

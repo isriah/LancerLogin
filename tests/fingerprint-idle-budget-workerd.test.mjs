@@ -29,7 +29,7 @@ test("real D1 idle cost stays within a bounded two-kiosk daily budget with a ful
       WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<128) INSERT INTO members(id,installation_id,external_id,first_name,last_name,active,created_at) SELECT 'member-'||x,'primary','synthetic-'||x,'Synthetic','Member',CASE WHEN x<=106 THEN 1 ELSE 0 END,'2026-01-01' FROM n;`.replace(/\n/g, " "));
     for (const device of ["one", "two"]) {
       await db.prepare("INSERT INTO pairing_codes(id,installation_id,code_hash,purpose,expires_at,created_by,created_at) VALUES(?,'primary',?,'hardware','2099-01-01','admin','2026-01-01')").bind(device, device).run();
-      await db.prepare("INSERT INTO kiosks(id,installation_id,name,token_hash,pairing_code_id,pairing_bound,created_at) VALUES(?,'primary',?,?,?,1,'2026-01-01')").bind(device, device, createHash("sha256").update(device).digest("base64url"), device).run();
+      await db.prepare("INSERT INTO kiosks(id,installation_id,name,token_hash,pairing_code_id,pairing_bound,created_at,release_version) VALUES(?,'primary',?,?,?,1,'2026-01-01','synthetic-budget')").bind(device, device, createHash("sha256").update(device).digest("base64url"), device).run();
     }
     const payload = Buffer.from(JSON.stringify({ userId: "admin", role: "admin", expiresAt: Date.now() + 60000 })).toString("base64url");
     const cookie = `lancerlogin_session=${payload}.${createHmac("sha256", Buffer.from(secret, "base64url")).update(payload).digest("base64url")}`;

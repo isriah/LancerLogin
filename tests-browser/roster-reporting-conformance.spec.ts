@@ -948,7 +948,8 @@ test("Admin previews and applies a separate dated label CSV; Operator sees label
   await expect(page.getByRole("heading",{ name: "Review dated label changes" })).toBeVisible();
   await expect(page.getByText(/Overall rate 50% to 100%; policies No assigned policy to Mentor: 1 of 1 meetings/)).toBeVisible();
   await page.getByRole("button",{ name: "Apply label changes" }).click();
-  expect(applied).toBe(true);
+  // A click returns before its request is sent: wait for the apply route to receive it before reloading as Operator.
+  await expect.poll(() => applied).toBe(true);
   await useReferenceContext(page,"operator");
   await page.reload();
   await expect(page.getByRole("heading",{ name: "Bulk label changes" })).toHaveCount(0);
@@ -1198,7 +1199,8 @@ for(const view of [{ width: 1280,height: 800,theme: "light" },{ width: 390,heigh
     await expectLabelButtonTheme(page,"Confirm full-server sync","primary");
     await expectResponsiveFit(page, responsiveFit);
     await page.getByRole("button",{ name: "Confirm full-server sync" }).click();
-    expect(applied).toEqual({ previewIds: ["preview-1"] });
+    // A click returns before its request is sent: wait for the apply route to receive it.
+    await expect.poll(() => applied).toEqual({ previewIds: ["preview-1"] });
     if(view.width<800) expect(await table.evaluate((element) => getComputedStyle(element.querySelector("thead")!).position)).toBe("absolute");
     // Rename, the last sync, Unlink and Retire live in the row's More menu.
     const syncedRow=table.getByRole("row").filter({ has: page.getByRole("rowheader",{ name: "FRC 321" }) });
@@ -1341,8 +1343,9 @@ for(const view of [{ width: 1280,height: 800,theme: "light" },{ width: 390,heigh
     const card=page.getByRole("region",{ name: "Turn on two-way sync" });
     await expect(card).toContainText("Everyone already matches.");
     await card.getByRole("button",{ name: "Confirm and turn on two-way sync" }).click();
-    expect(confirmed).toEqual({ previewId: "two-way-restored",choices: {},acknowledgeAttendance: false });
+    // Read what the confirm route received only after the page shows its answer: a click returns before its request is sent.
     await expect(directionPicker).toHaveValue("two_way");
+    expect(confirmed).toEqual({ previewId: "two-way-restored",choices: {},acknowledgeAttendance: false });
     await expect(banner).toHaveCount(0);
     expect(rolePreviews).toBe(0);
 

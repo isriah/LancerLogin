@@ -19,46 +19,55 @@
     "carpool-groups.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 25
     },
     "carpool-locations.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 30
     },
     "carpool-meeting-links.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 11
     },
     "carpool-navigation.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 10
     },
     "carpool-people.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 14
     },
     "carpool-settings.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 7
     },
     "carpool-share.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 27
     },
     "carpool-trust.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 21
     },
     "carpool-workflow.spec.ts": {
       "group": "plugin",
       "area": "Carpool plugin",
+      "overlay": "carpool",
       "seconds": 20
     },
     "contest-bulk.spec.ts": {

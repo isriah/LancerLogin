@@ -250,10 +250,14 @@ for (const meetingWrite of meetingWrites) for (const allowance of allowanceWrite
     assert.equal(quick.status, 200, JSON.stringify(quick.body));
     assertWindowsApart(db);
     assert.deepEqual(live(db), before, "the meeting was not added or moved beside Test Build Session");
-    assert.deepEqual(slow, await answer(saveMeeting()), "the meeting write answers as one sent after the allowances were saved");
-    // An import whose only row now overlaps has nothing left to import; every other write names the overlap.
-    if (meetingWrite.name === "a meeting imported") assert.deepEqual(slow, { status: 400, body: { error: "No rows can be imported. Fix the file and preview again" } });
-    else { assert.equal(slow.status, 409, JSON.stringify(slow.body)); assert.match(String(slow.body.error), /overlap/); }
+    // An import whose only row now overlaps has nothing left to import, and says the change happened while it was saved
+    // rather than blaming the file (ledger N8 leftovers); every other write answers as one sent after the allowances were
+    // saved, naming the overlap.
+    if (meetingWrite.name === "a meeting imported") assert.deepEqual(slow, { status: 409, body: { error: "Meetings or the scan allowances changed while this import was saved, so no row can be imported now. Preview the file again" } });
+    else {
+      assert.deepEqual(slow, await answer(saveMeeting()), "the meeting write answers as one sent after the allowances were saved");
+      assert.equal(slow.status, 409, JSON.stringify(slow.body)); assert.match(String(slow.body.error), /overlap/);
+    }
   });
 
   test(`e. ${meetingWrite.name} between the check and the write of ${allowance.name}: the allowances are refused`, async (context) => {
@@ -345,5 +349,38 @@ for (const mapping of ["no Discord event yet", "a removed Discord event"] as con
     const generation = mapping === "a removed Discord event" ? 2 : 1;
     assert.deepEqual(db.rows("SELECT generation, active FROM discord_calendar_event_mappings WHERE meeting_id = 'test-meeting'"), [{ generation, active: 1 }], "the mapping was added or regenerated once");
     assert.deepEqual(db.rows("SELECT generation, action, status FROM discord_calendar_operations WHERE meeting_id = 'test-meeting'"), [{ generation, action: "upsert", status: "pending" }], "and its one pending operation is for that generation, so the event is delivered");
+  });
+}
+
+// g. Calendar mappings changed between an import's read and its write (ledger N8 leftovers). The import used to queue the
+// Discord upsert for the generation and the Google upsert for the event id its read saw; writes in that gap left the
+// meeting's current mapping with no operation, so no event until Sync all. The batch now reads them itself.
+const calendarGaps: { name: string; mapping: string; gap: string; discord?: { generation: number; active: number } ; google?: string }[] = [
+  { name: "a removed Discord event is regenerated and removed again", mapping: "INSERT INTO discord_calendar_event_mappings(installation_id,meeting_id,event_id,generation,active,updated_at) VALUES ('primary','test-meeting',NULL,1,0,'2026-01-01')",
+    gap: "UPDATE discord_calendar_event_mappings SET generation = 2, active = 1 WHERE meeting_id = 'test-meeting'; UPDATE discord_calendar_event_mappings SET active = 0 WHERE meeting_id = 'test-meeting'", discord: { generation: 3, active: 1 } },
+  { name: "a live Discord event is removed", mapping: "INSERT INTO discord_calendar_event_mappings(installation_id,meeting_id,event_id,generation,active,updated_at) VALUES ('primary','test-meeting',NULL,1,1,'2026-01-01')",
+    gap: "UPDATE discord_calendar_event_mappings SET active = 0 WHERE meeting_id = 'test-meeting'", discord: { generation: 2, active: 1 } },
+  { name: "a Google event is given a new id", mapping: "INSERT INTO google_calendar_event_mappings(installation_id,meeting_id,event_id,generation,active,updated_at) VALUES ('primary','test-meeting','testoldevent',1,1,'2026-01-01')",
+    gap: "UPDATE google_calendar_event_mappings SET event_id = 'testnewevent', generation = 2 WHERE meeting_id = 'test-meeting'", google: "testnewevent" },
+];
+for (const gap of calendarGaps) {
+  test(`g. an import whose meeting's calendar mapping changes before its write queues delivery for the mapping it finds: ${gap.name}`, async (context) => {
+    const { db, call, answer } = await fixture(context);
+    const encrypted = await encryptIntegration({ botToken: "synthetic-token", guildId: "123456789012345678", channelId: "223456789012345678", publicKey: "a".repeat(64) }, sessionSecret);
+    db.raw.prepare("INSERT INTO encrypted_integrations(id,installation_id,provider,ciphertext,iv,verified_at,updated_at) VALUES ('discord-1','primary','discord',?,?,'2026-01-01','2026-01-01')").run(encrypted.ciphertext, encrypted.iv);
+    db.raw.exec(`UPDATE installations SET discord_enabled = 1;
+      INSERT INTO meetings(id,installation_id,title,starts_at,ends_at,created_by,created_at) VALUES ('test-meeting','primary','Test Build Session','${at(10, 18)}','${at(10, 19)}','admin','2026-01-01');
+      ${gap.mapping};`);
+    const body = { dryRun: false, actions: { 2: "update" }, rows: [{ rowNumber: 2, values: { title: "Test Build Session", date: usDate(at(10, 18)), startTime: "18:00", endTime: "19:00", audience: "", notes: "Test note: bring safety glasses" } }] };
+    const hold = db.holdWrites(/^UPDATE meetings SET/, Infinity); const pending = answer(call("/meetings/import", body));
+    for (let turn = 0; hold.arrived < 1 && turn < 2000; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(hold.arrived, 1, "the import read the mapping and reached its write");
+    db.raw.exec(gap.gap); hold.release();
+    const result = await pending; assert.equal(result.status, 200, JSON.stringify(result.body));
+    if (gap.discord) {
+      assert.deepEqual(db.rows("SELECT generation, active FROM discord_calendar_event_mappings WHERE meeting_id = 'test-meeting'"), [gap.discord]);
+      assert.deepEqual(db.rows("SELECT generation, action, status FROM discord_calendar_operations WHERE meeting_id = 'test-meeting' AND status = 'pending'"), [{ generation: gap.discord.generation, action: "upsert", status: "pending" }], "the pending upsert is for the mapping's current generation");
+    }
+    if (gap.google) assert.deepEqual(db.rows("SELECT event_id AS eventId, action, status FROM google_calendar_operations WHERE meeting_id = 'test-meeting'"), [{ eventId: gap.google, action: "upsert", status: "pending" }], "the upsert is for the mapping's current event");
   });
 }

@@ -118,3 +118,36 @@ export function createRosterRefresh({ fetchRoster, rosterCache, pinFailures, kee
     return run;
   };
 }
+
+/**
+ * When a kiosk that is not reading fingerprints loads its roster, asked once per configuration poll (due()).
+ *
+ * A load is owed from the start (this process has loaded nothing yet) and after every mode change (owe()), until one
+ * succeeds: it is made with each poll, and after quickTries failures in a row with every slowEvery-th poll, so a roster
+ * that cannot be loaded does not cost a request every poll. Otherwise the roster is loaded again refreshMs after the
+ * last load or attempt, and a failed refresh waits for the next.
+ */
+export function createRosterLoadSchedule({ now = Date.now, refreshMs = 5 * 60_000, quickTries = 3, slowEvery = 5 } = {}) {
+  let owed = true, failures = 0, waited = 0, loadedAt = 0;
+  return {
+    owe() { owed = true; failures = 0; waited = 0; },
+    due() {
+      if (owed) { if (failures < quickTries) return true; waited += 1; if (waited >= slowEvery) return true; }
+      return now() - loadedAt >= refreshMs;
+    },
+    started() { loadedAt = now(); waited = 0; },
+    /** Any load that succeeded, also one maintenance asked for: the routine refresh counts from it. */
+    loaded() { loadedAt = now(); },
+    succeeded() { owed = false; failures = 0; loadedAt = now(); },
+    failed() { failures += 1; },
+  };
+}
+
+/**
+ * What the kiosk's log says about a roster load that failed: a short code such as ECONNRESET or TimeoutError, never the
+ * error's message, which can carry text from the server's answer.
+ */
+export function rosterFailureReason(error) {
+  for (const value of [error?.cause?.code, error?.code, error?.name]) if (typeof value === "string" && /^[A-Za-z0-9_]{1,40}$/.test(value)) return value;
+  return "Error";
+}

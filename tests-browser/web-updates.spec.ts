@@ -533,7 +533,8 @@ test("without the optional GitHub token, Updates points to Setup and the workflo
   state.readiness = notSetUp({ controller: "unknown", workflow: "legacy" }); await page.reload(); await openDiagnostics(page);
   await expect(checksRow(page, "Update controller workflow")).toContainText("Not checked");
   await expect(card.locator(".update-not-set-up-pointer").getByRole("link", { name: "Run Install or upgrade LancerLogin" })).toHaveAttribute("href", `https://github.com/${repository}/actions/workflows/provision-template.yml`);
-  await expect(tokenRow(page)).toContainText('Optional. Without it, run the "Install or upgrade LancerLogin" workflow for updates');
+  // Setup itself is the switch to the LancerLogin workflow, as for any repository that still has upgrade-web.yml.
+  await expect(tokenRow(page)).toContainText("Choose Switch to the LancerLogin workflow.");
   await expect(page.locator(".update-credential-banner")).toHaveCount(0);
   expect(state.prepares).toBe(0);
 });
@@ -594,7 +595,7 @@ test("a pasted token is saved and never shown again, a refusal changes nothing, 
   await expect(removeButton(page)).toHaveCount(0); await expect(tokenSteps(page)).toHaveCount(5);
   expect(sent[2]).toEqual({ method: "DELETE", body: {} });
   // While the repository still has the earlier update workflow, a token with Contents is refused, and the Worker's reason is shown whole.
-  const guard = "example/private-install still has the earlier update workflow, upgrade-web.yml. Use a token with Actions only. Required reviewers on the production environment are the complete protection either way. Nothing was saved.";
+  const guard = "example/private-install still has the earlier update workflow, upgrade-web.yml. Choose Switch to the LancerLogin workflow under Settings > Updates > Setup. Required reviewers on the production environment are the complete protection either way. Nothing was saved.";
   reply = { status: 409, json: { code: "token_contents_with_earlier_workflow", error: guard } };
   await tokenField(page).fill(syntheticToken); await saveButton(page).click();
   await expect(tokenRow(page).getByRole("alert")).toHaveText(guard);
@@ -735,6 +736,104 @@ test("the earlier two secrets keep working behind one row, and a token without C
   await expect(tokenRow(page).getByRole("button", { name: "Check again", exact: true })).toBeVisible();
   await expect(tokenRow(page).getByRole("link", { name: "Open your fine-grained tokens" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+});
+
+test("while the repository still has upgrade-web.yml, Setup is the switch: one token, Save, Switch to the LancerLogin workflow, merge", async ({ page }, testInfo) => {
+  // A: a 2.0 installation, still on the earlier workflows and their two token secrets.
+  const state = await setup(page);
+  const before = readiness({ credential: tokenState({ source: "legacy", verifiedAt: null, moduleChanges: "ready" }), controller: "current", workflow: "legacy", repositoryFiles: filesFixture() });
+  state.readiness = before;
+  const expiresAt = "2027-12-21T12:00:00.000Z";
+  const saved = (files = filesFixture()) => readiness({ credential: tokenState({ expiresAt, selection: "legacy", switchPending: true }), dispatchCredential: { state: "ready", expiresAt }, controller: "current", workflow: "legacy", repositoryFiles: files });
+  const switched = readiness({ credential: tokenState({ expiresAt }), dispatchCredential: { state: "ready", expiresAt }, workflow: "launcher", repositoryFiles: filesFixture({ state: "current", outdated: [], removed: undefined }) });
+  let after: UpdateSetup = saved(); const sent: unknown[] = []; let rechecks = 0;
+  let proposal: { status: number; json: object } = { status: 403, json: { code: "repository_files_pull_requests_permission", error: "The dashboard update credential needs Pull requests: Read and write on example/private-install." } };
+  await page.route("**/admin/web-updates/credential", (route) => { sent.push(route.request().postDataJSON()); return route.fulfill({ json: { saved: true, expiresAt, verifiedAt: "2026-12-21T10:00:00.000Z", workflow: "upgrade-web.yml", contents: "readable", moduleChanges: "legacy", switchPending: true } }); });
+  await page.route("**/admin/web-updates/setup/recheck", (route) => { rechecks++; state.readiness = after; return route.fulfill({ json: { setup: after } }); });
+  await page.route("**/admin/web-updates/repository-files", (route) => { expect(route.request().postDataJSON()).toEqual({}); return route.fulfill(proposal); });
+  await page.goto("/settings/updates");
+  await expect(setupPill(page)).toHaveText("Earlier workflow"); await expect(setupPill(page)).toHaveAttribute("data-tone", "warning");
+  await expect(tokenBadge(page)).toHaveText("Not saved");
+  const steps = setupPanel(page).getByRole("list", { name: "Steps to switch to one token" }).getByRole("listitem");
+  await expect(steps).toHaveText([
+    "Create a fine-grained GitHub token for example/private-install with Actions, Contents, Pull requests and Workflows set to Read and write, and a long expiration. Create the token on GitHub",
+    "Paste it below and choose Save.",
+    "Choose Switch to the LancerLogin workflow.",
+    "Merge the pull request it opens on GitHub. Pull requests on GitHub",
+  ]);
+  await expect(steps.nth(0).getByRole("link", { name: "Create the token on GitHub" })).toHaveAttribute("href", "https://github.com/settings/personal-access-tokens/new");
+  await expect(steps.nth(3).getByRole("link", { name: "Pull requests on GitHub" })).toHaveAttribute("href", `https://github.com/${repository}/pulls`);
+  await expect(tokenRow(page)).toContainText("That's it. Afterwards you can delete the two earlier token secrets on GitHub.");
+  await expect(page.locator("#update-token-field-help")).toHaveText(`Saving checks that the token can reach ${repository}.`);
+  await expect(tokenLabel(page)).toHaveText("GitHub token"); await expect(removeButton(page)).toHaveCount(0);
+  // Nothing asks to take permissions off again, or for a token with Actions only.
+  await expect(setupPanel(page)).not.toContainText(/Remove Pull requests|Actions only|Actions: Read and write only|Update repository files/);
+  // B: saved pending the switch. The card says so and offers the one button; there is nothing else to do.
+  await tokenField(page).fill(syntheticToken); await saveButton(page).click();
+  await expect(tokenBadge(page)).toHaveText("Saved"); await expect(tokenBadge(page)).toHaveAttribute("data-tone", "success");
+  expect(sent).toEqual([{ token: syntheticToken }]); expect(rechecks).toBe(1);
+  await expect(tokenRow(page).locator(".update-token-saved")).toHaveText(`Token saved. Valid until ${new Date(expiresAt).toLocaleDateString("en-US")}.`);
+  const switchButton = tokenRow(page).getByRole("button", { name: "Switch to the LancerLogin workflow", exact: true });
+  await expect(switchButton).toBeVisible();
+  await expect(tokenRow(page)).toContainText("Opens a pull request that adds lancerlogin.yml and removes the earlier workflows.");
+  await expect(tokenField(page)).toHaveCount(0); await expect(setupPill(page)).toHaveText("Earlier workflow");
+  expect(await page.content()).not.toContain(syntheticToken);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    expect(await switchButton.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await setupPanel(page).scrollIntoViewIfNeeded();
+  await setupPanel(page).screenshot({ path: testInfo.outputPath("one-token-built.png") });
+  // The way out: Remove, with the usual confirmation and no field.
+  await expect(removeButton(page)).toBeVisible(); await removeButton(page).click();
+  const confirmRemove = setupPanel(page).getByRole("group", { name: /Remove the token\?/ });
+  await expect(confirmRemove.getByRole("button", { name: "Remove token", exact: true })).toBeFocused();
+  await confirmRemove.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(removeButton(page)).toBeFocused(); expect(sent.length).toBe(1);
+  // A permission the token lacks is named, with how to add it and what to choose afterwards.
+  await switchButton.click();
+  await expect(tokenRow(page).getByRole("alert")).toHaveText("The GitHub token needs Pull requests: Read and write to open a pull request with the updated files.");
+  await expect(tokenRow(page).getByRole("list", { name: "Add the missing permission" })).toContainText("Come back to this page and choose Switch to the LancerLogin workflow again.");
+  // C: the pull request is open.
+  proposal = { status: 201, json: { pullRequest, created: true, release: `v${bundledVersion}`, files: filesFixture().outdated, removed: earlierFiles } };
+  await switchButton.click();
+  await expect(tokenRow(page)).toContainText("Pull request #12 is open — merge it on GitHub to finish.");
+  await expect(tokenRow(page).getByRole("link", { name: "Open the pull request" })).toHaveAttribute("href", pullRequest.url);
+  await expect(switchButton).toHaveCount(0); await expect(tokenRow(page).getByRole("alert")).toHaveCount(0);
+  await expect(removeButton(page)).toBeVisible(); await expect(tokenField(page)).toHaveCount(0);
+  // A reload still shows it: the repository files check reports the open pull request.
+  state.readiness = saved(filesFixture({ pullRequest })); await page.reload();
+  await expect(tokenRow(page)).toContainText("Pull request #12 is open — merge it on GitHub to finish.");
+  await expect(tokenBadge(page)).toHaveText("Saved");
+  // Merged: Check again turns the card into the usual token card.
+  after = switched;
+  await tokenRow(page).getByRole("button", { name: "Check again", exact: true }).click();
+  await expect(setupPill(page)).toHaveText("Set up"); await expect(tokenBadge(page)).toHaveText("Ready");
+  await expect(tokenLabel(page)).toHaveText("Replace token"); await expect(removeButton(page)).toBeVisible();
+  await expect(tokenRow(page)).not.toContainText(/Switch to the LancerLogin workflow|Pull request #12/);
+  await expect(page.locator("#update-token-field-help")).toContainText("with Actions and Contents: Read and write. Saving checks");
+  // A stale workflow check (still "legacy") beside the switched token does not bring the steps back.
+  state.readiness = readiness({ credential: tokenState({ expiresAt }), dispatchCredential: { state: "ready", expiresAt }, workflow: "legacy", repositoryFiles: filesFixture() }); await page.reload();
+  await expect(setupPill(page)).toHaveText("Set up"); await expect(tokenLabel(page)).toHaveText("Replace token");
+  await expect(setupPanel(page).getByRole("list", { name: "Steps to switch to one token" })).toHaveCount(0);
+  // Merged moments ago, before this page knew: the button's "already current" answer reads setup again and shows it done.
+  state.readiness = saved(); after = switched; const checksBefore = rechecks;
+  proposal = { status: 409, json: { code: "repository_files_current", error: "The repository's workflow files already match the installed release." } };
+  await page.reload(); await switchButton.click();
+  await expect(setupPill(page)).toHaveText("Set up"); await expect(tokenBadge(page)).toHaveText("Ready");
+  await expect(tokenRow(page).getByRole("alert")).toHaveCount(0); expect(rechecks).toBe(checksBefore + 1);
+  // A Worker that cannot switch (no installation slug) keeps the earlier card: an Actions-only token for updates.
+  state.readiness = { ...before, switchAvailable: false }; await page.reload();
+  await expect(setupPill(page)).not.toHaveText("Earlier workflow");
+  await expect(tokenRow(page)).not.toContainText(/Switch to the LancerLogin workflow|Pull requests/);
+  await expect(tokenSteps(page).nth(2)).toHaveText("Under Repository permissions, set only Actions to Read and write. While the repository still has the earlier workflow upgrade-web.yml, Save refuses a token with Contents.");
+  await expect(page.locator("#update-token-field-help")).toContainText("with Actions: Read and write only: while the repository still has upgrade-web.yml, a token with Contents is refused.");
+  // A token pending the switch that has since expired: back to the steps and the field.
+  state.readiness = readiness({ credential: tokenState({ state: "expired", expiresAt: "2026-11-01T12:00:00.000Z", switchPending: true }), dispatchCredential: { state: "expired", expiresAt: "2026-11-01T12:00:00.000Z" }, workflow: "legacy", repositoryFiles: filesFixture() }); await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Expired"); await expect(tokenField(page)).toBeVisible(); await expect(removeButton(page)).toBeVisible();
+  await expect(setupPanel(page).getByRole("list", { name: "Steps to switch to one token" }).getByRole("listitem")).toHaveCount(4);
 });
 
 test("outdated repository workflow files open a pull request to review and merge on GitHub", async ({ page }) => {

@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createInstallationActivities, createUnpairingStore } from "./unpairing-store.mjs";
 import { createCloudRecheck, workerReachable } from "./cloud-recheck.mjs";
@@ -25,7 +25,7 @@ import { createCredentialStore } from "./credential-store.mjs";
 import { createIdentityInput } from "./identity-input.mjs";
 import { identityReadyState, identityUnknownState, memberModeLabel, normalizeDiscordCode, normalizeIdentityMethod } from "./identity-methods.mjs";
 import { resolveIdentityObservation } from "./identity-resolver.mjs";
-import { createRosterCache, createRosterRefresh, visibleMember } from "./roster-cache.mjs";
+import { createRosterCache, createRosterLoadSchedule, createRosterRefresh, rosterFailureReason, visibleMember } from "./roster-cache.mjs";
 import { rekeyFingerprintJournals } from "./fingerprint-journal.mjs";
 import { createPinFailureStore, normalizeMemberSettings, pinLockedUntil, reportPinFailures, validPin, verifyCachedPin } from "./member-pins.mjs";
 import { findMemberById, searchMembers } from "../../../packages/shared/src/member-lookup.mjs";
@@ -74,6 +74,8 @@ const fingerprintMatchPath = join(dirname(authenticationPath), "fingerprint-matc
 const credentialPath = process.env.LANCERLOGIN_CREDENTIAL_MAPPINGS ?? "/var/lib/lancerlogin/credential-mappings.json";
 // Whether this pairing's Worker keeps refused scans' roster IDs (scan-review-sync.mjs createScanReviewGate). Beside the pairing.
 const scanReviewGatePath = join(dirname(configPath), "scan-review-features.json");
+// Whether this pairing's Worker accepts held fingerprint links in the heartbeat (ledger N30), kept the same way.
+const linkReviewGatePath = join(dirname(configPath), "fingerprint-link-review-features.json");
 const rosterPath = process.env.LANCERLOGIN_ROSTER_CACHE ?? "/var/lib/lancerlogin/roster-cache.json";
 // Wrong member PIN tries made offline, until they are reported. Beside the roster cache, owner-only.
 const pinFailuresPath = process.env.LANCERLOGIN_PIN_FAILURES ?? join(dirname(rosterPath), "pin-failures.json");
@@ -94,7 +96,7 @@ const serviceStartedAt = Date.now();
 const releaseVersion = localReleaseVersion(process.env.LANCERLOGIN_VERSION);
 const installationActivities = createInstallationActivities();
 const unpairingStore = createUnpairingStore(dirname(configPath), { pinPath: networkPinPath, statePaths: [
-  configPath, brandingPath, authenticationPath, credentialPath, rosterPath, pinFailuresPath, scanReviewGatePath,
+  configPath, brandingPath, authenticationPath, credentialPath, rosterPath, pinFailuresPath, scanReviewGatePath, linkReviewGatePath,
   process.env.LANCERLOGIN_QUEUE ?? "/var/lib/lancerlogin/attendance-queue.json", enrollmentReportsPath,
   process.env.LANCERLOGIN_MAPPINGS ?? "/var/lib/lancerlogin/slot-mappings.json",
   ...["SYNC", "VAULT", "RESET", "REVIEW"].map(kind => process.env[`LANCERLOGIN_FINGERPRINT_${kind}`] ?? join(dirname(configPath), `fingerprint-${kind.toLowerCase()}`)),
@@ -111,7 +113,9 @@ let branding = { organizationName: "LancerLogin", subtitle: "", logoData: "", pr
 let authenticationMethod = "fingerprint";
 // Member lookup (entry or search), Require PIN and the cached lockout setting; meaningful only with member_id.
 let memberSettings = normalizeMemberSettings();
-let rosterCachedAt = 0;
+// When the roster is loaded with a configuration poll (applyRemoteConfiguration): owed from the start and after every
+// mode change until a load succeeds, otherwise every five minutes.
+const rosterLoads = createRosterLoadSchedule();
 let sensorOperation = Promise.resolve();
 let display = kioskState("unpaired"); let displayTimer; let displayReloadToken = 0; let commandPolling = false;
 let fingerRemovalRequired = true, removalGeneration = 0, removalCheck;
@@ -163,7 +167,9 @@ async function saveFingerprintMatch(value, reenrollValue) {
   const reenroll = validReenrollScore(reenrollValue) ? reenrollValue : 0;
   if (!validMinimumScore(value) || value === fingerprintMinimumScore && reenroll === fingerprintReenrollScore) return;
   await mkdir(dirname(fingerprintMatchPath), { recursive: true, mode: 0o700 }); const temporary = `${fingerprintMatchPath}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify({ minimumScore: value, reenrollScore: reenroll })}\n`, { mode: 0o600, flag: "wx" }); await rename(temporary, fingerprintMatchPath);
+  // A save that failed leaves no temporary file behind, which would refuse every later save (the file is opened "wx").
+  try { await writeFile(temporary, `${JSON.stringify({ minimumScore: value, reenrollScore: reenroll })}\n`, { mode: 0o600, flag: "wx" }); await rename(temporary, fingerprintMatchPath); }
+  catch (error) { await unlink(temporary).catch(() => undefined); throw error; }
   fingerprintMinimumScore = value; fingerprintReenrollScore = reenroll;
 }
 async function loadPairing() { await pairingBoundary; if (unpairingBusy || pairingRecovery) return undefined; return pairingCache.load(); }
@@ -365,10 +371,11 @@ function purgeExpiredArchives() {
   void unpairingStore.purgeArchives().catch(() => undefined);
 }
 let heartbeatRunning, lastOpenScanReviews, readerCounts;
-// The pairing whose Worker accepts held fingerprint links in the heartbeat: it says so in its reply's `features`. A
+// Whether this pairing's Worker accepts held fingerprint links in the heartbeat: it says so in its reply's `features`. A
 // Worker before 2.1.0 refuses unknown attention details, so the links are sent only after a reply named them, and a new
-// pairing asks again.
-let fingerprintLinkReviewAccepted;
+// pairing asks again. Kept on disk per pairing, so the first heartbeat after a restart or an update already names the
+// field and the Worker does not take the kiosk for a release that would not know Remove link (ledger N30).
+const linkReviewGate = createScanReviewGate(linkReviewGatePath, { feature: fingerprintLinkReviewFeature });
 // Review records wait for this pairing's first heartbeat reply since start-up, and carry a refused scan's rosterId only
 // while the Worker's reply names scanRosterIdFeature (kept on disk per pairing).
 const scanReviewGate = createScanReviewGate(scanReviewGatePath, { feature: scanRosterIdFeature });
@@ -383,19 +390,25 @@ const boundedCloudFetch = (url, options) => fetch(url, { ...options, redirect: "
 // The roster as this kiosk may keep it: emails only in Member search, PIN hashes only with Require PIN.
 const rosterKeeps = () => ({ email: authenticationMethod === "member_id" && memberSettings.memberLookup === "search", pins: authenticationMethod === "member_id" && memberSettings.requirePin });
 const fetchAndCacheRoster = createRosterRefresh({ fetchRoster: config => fetchKioskRoster(config, { fetchImpl: boundedCloudFetch }), rosterCache, pinFailures, keeps: rosterKeeps });
-async function refreshRoster(config) { const roster = await fetchAndCacheRoster(config); rosterCachedAt = Date.now(); return roster; }
+async function refreshRoster(config) { const roster = await fetchAndCacheRoster(config); rosterLoads.loaded(); return roster; }
 async function applyRemoteConfiguration(config, remote) {
   const previousMethod = authenticationMethod, previousLookup = memberSettings.memberLookup, previousRequirePin = memberSettings.requirePin;
-  if (remote.settings) { await saveBranding(remote.settings); await saveAuthenticationMethod(remote.settings); await saveFingerprintMatch(remote.settings.fingerprintMinimumScore ?? 0, remote.settings.fingerprintReenrollScore); }
+  const modeChanges = () => authenticationMethod !== previousMethod || memberSettings.memberLookup !== previousLookup || memberSettings.requirePin !== previousRequirePin;
+  // A mode change needs the roster as the new mode keeps it, and a kiosk that was reading fingerprints may have none
+  // cached: "Is this you?", member search and PINs all read the cache. The load is owed from the moment the mode is
+  // saved, also when a later save here fails, so it is made with the next configuration poll that gets that far.
+  try { if (remote.settings) { await saveBranding(remote.settings); await saveAuthenticationMethod(remote.settings); await saveFingerprintMatch(remote.settings.fingerprintMinimumScore ?? 0, remote.settings.fingerprintReenrollScore); } }
+  finally { if (modeChanges()) rosterLoads.owe(); }
   await testAuthenticator();
   // Cached PIN hashes and offline tries are kept only while Require PIN is on; emails only while searching.
   await rosterCache.retain(rosterKeeps()).catch(() => undefined);
   if (previousRequirePin && !memberSettings.requirePin) await pinFailures.clear().catch(() => undefined);
-  const modeChanged = authenticationMethod !== previousMethod || memberSettings.memberLookup !== previousLookup || memberSettings.requirePin !== previousRequirePin;
-  if (authenticationMethod !== "fingerprint" && (modeChanged || Date.now() - rosterCachedAt >= 5 * 60_000)) {
-    rosterCachedAt = Date.now();
-    try { await refreshRoster(config); }
-    catch { /* Retain the owner-only cache until the bounded next refresh. */ }
+  // An owed load is made again with each configuration poll until it succeeds; after three failures in a row, with every
+  // fifth. The routine refresh stays every five minutes, and a failed one keeps the owner-only cache until the next.
+  if (authenticationMethod !== "fingerprint" && rosterLoads.due()) {
+    rosterLoads.started();
+    try { await refreshRoster(config); rosterLoads.succeeded(); }
+    catch (error) { rosterLoads.failed(); console.warn(`Roster refresh failed: ${rosterFailureReason(error)}`); }
   }
   if (remote.kiosk?.name) await saveKioskName(config, remote.kiosk.name);
 }
@@ -438,18 +451,19 @@ async function heartbeatNow() {
     // Fingerprint links held for review, for the Kiosks page. Sent whenever the Worker accepts them, as [] when nothing is
     // held or the kiosk is not using its reader, so the list can clear. Left out while the roster or the mappings cannot
     // be read, which leaves the Worker's last list as it was.
-    const binding = pairingBinding(config), accepted = fingerprintLinkReviewAccepted === binding;
+    // null (the list is not known yet) still names the field, which keeps the Worker's last list and any waiting removal.
+    const binding = pairingBinding(config), accepted = await linkReviewGate.accepted(binding).catch(() => false);
     const fingerprintLinkReview = !accepted ? undefined : authenticationMethod !== "fingerprint" || !sensor ? []
-      : heldLinks(await mappings.read().catch(() => undefined), fingerprintLinkRoster?.binding === binding ? fingerprintLinkRoster.roster : undefined);
+      : heldLinks(await mappings.read().catch(() => undefined), fingerprintLinkRoster?.binding === binding ? fingerprintLinkRoster.roster : undefined) ?? null;
     const reviewSyncFailing = reviewSyncFailed || scanReviewSync.hasFailures(), clockConfirmed = attendanceClock.isVerified();
     state.errorCategory = reviewSyncFailing ? "cloud_sync" : !clockConfirmed || attendance.needsReview || attendance.clockPending ? "offline_queue" : attendance.pending ? "cloud_sync" : undefined;
     const reply = await sendHeartbeat(config, { fetchImpl: boundedCloudFetch, readerOnline: state.readerOnline, authenticationMethod, releaseVersion, updatePolicyVersion: await kioskUpdatePolicyVersion(), uptimeSeconds: Math.floor(process.uptime()), networkType: networkDiagnostics.type, networkSignal: networkDiagnostics.signal, lastWifiScanAt: state.lastWifiScanAt ?? null, pendingEvents: attendance.pending, lastSyncAt: state.lastSyncAt, errorCategory: state.errorCategory ?? null,
-      attention: { scansNeedReview: attendance.needsReview, clockConfirmed, clockPendingScans: attendance.clockPending, reviewSyncFailing, weakMatches, ...(readerCounts ? { readerTemplates: readerCounts.stored, linkedTemplates: readerCounts.linked } : {}), ...(fingerprintLinkReview ? { fingerprintLinkReview } : {}) }, storage }).catch(error => {
+      attention: { scansNeedReview: attendance.needsReview, clockConfirmed, clockPendingScans: attendance.clockPending, reviewSyncFailing, weakMatches, ...(readerCounts ? { readerTemplates: readerCounts.stored, linkedTemplates: readerCounts.linked } : {}), ...(fingerprintLinkReview !== undefined ? { fingerprintLinkReview } : {}) }, storage }).catch(async error => {
         // A Worker rolled back to before 2.1.0 refuses the field: stop sending it until a reply names it again.
-        if (fingerprintLinkReview && error?.message === "Invalid kiosk attention details") fingerprintLinkReviewAccepted = undefined;
+        if (fingerprintLinkReview !== undefined && error?.message === "Invalid kiosk attention details") await linkReviewGate.reply(binding, []).catch(() => undefined);
         throw error;
       }); state.cloudOnline = true;
-    fingerprintLinkReviewAccepted = Array.isArray(reply?.features) && reply.features.includes(fingerprintLinkReviewFeature) ? binding : undefined;
+    await linkReviewGate.reply(binding, reply?.features).catch(error => console.warn(`Fingerprint link review settings could not be saved: ${error instanceof Error ? error.message : error}`));
     await scanReviewGate.reply(binding, reply?.features).catch(error => console.warn(`Scan review settings could not be saved: ${error instanceof Error ? error.message : error}`));
     // The first reply for this pairing: the review records go now, and a failure is reported by a heartbeat sent at once.
     if (!reviewReady) {
@@ -498,7 +512,7 @@ async function runKioskCommand(command, config) {
     await kioskPlatform.prepareUpdate(command);
     return { message: "Verified kiosk update started", afterComplete: () => setTimeout(() => kioskPlatform.startUpdate({ onFailure: (message) => completeKioskCommand(config, command.id, { success: false, message }) }), 250).unref() };
   }
-  throw new Error("Unsupported kiosk command");
+  throw new Error("Unsupported kiosk command. This kiosk's release does not know it; update the kiosk and try again.");
 }
 // Retired and replaced fingerprints stay on the reader after their member link is removed, filling its slots (200 on a
 // standard R503). So do the templates a fingerprint reset unlinked; once that reset has completed they are erased too.

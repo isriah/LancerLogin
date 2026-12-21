@@ -27,7 +27,7 @@ export async function kioskPoll(request: Request, { db, credentialHash, secret, 
   const bindings: unknown[] = [credentialHash, new Date(Date.now() - 15 * 60_000).toISOString()];
   if (fingerprints) bindings.push(revisionText === null ? -1 : Number(revisionText));
   const row = await db.prepare(`WITH current_kiosk AS MATERIALIZED (
-      SELECT id,name,pairing_code_id AS pairingId,pairing_bound AS pairingBound,configured_authentication_method AS authenticationMethod,kind,member_lookup AS memberLookup,require_pin AS requirePin,discord_code AS discordCode,discord_code_backup AS discordCodeBackup FROM kiosks
+      SELECT id,name,pairing_code_id AS pairingId,pairing_bound AS pairingBound,configured_authentication_method AS authenticationMethod,kind,member_lookup AS memberLookup,require_pin AS requirePin,discord_code AS discordCode,discord_code_backup AS discordCodeBackup,fingerprint_link_review IS NOT NULL AS linkReviewHeld FROM kiosks
       WHERE installation_id='primary' AND token_hash=? AND active=1
     )${fingerprints ? `, maintenance_lock AS MATERIALIZED (
       SELECT 1 FROM web_update_requests WHERE installation_id='primary' AND maintenance=1 LIMIT 1
@@ -44,7 +44,7 @@ export async function kioskPoll(request: Request, { db, credentialHash, secret, 
       (SELECT json_patch(json_object('id',c.id,'type',c.command_type,'createdAt',c.created_at,'targetTag',c.requested_release_version,
         'targetCommit',c.requested_release_sha,'channel',c.update_channel),
         CASE WHEN c.command_arguments IS NULL THEN '{}' ELSE json_object('arguments',json(c.command_arguments)) END) FROM kiosk_commands c
-        WHERE c.installation_id='primary' AND c.kiosk_id=k.id AND c.completed_at IS NULL AND c.created_at>=? ORDER BY c.created_at LIMIT 1) AS command
+        WHERE c.installation_id='primary' AND c.kiosk_id=k.id AND c.completed_at IS NULL AND c.created_at>=? AND (c.command_type<>'remove_fingerprint_link' OR k.linkReviewHeld) ORDER BY c.created_at LIMIT 1) AS command
       ${configuration ? `,(SELECT json_object('organizationName',organization_name,'subtitle',subtitle,'logoData',logo_data,
         'primaryColor',primary_color,'secondaryColor',secondary_color,'logoBackdrop',logo_backdrop,'authenticationMethod',k.authenticationMethod,'kind',k.kind,'memberLookup',k.memberLookup,
         'requirePin',json(CASE WHEN k.requirePin=1 AND k.authenticationMethod='member_id' THEN 'true' ELSE 'false' END),

@@ -95,7 +95,7 @@ export async function kioskFor(request: Request, env: Env, includeRosterRevision
   const memberIdMethod = kiosk.configuredAuthenticationMethod === "member_id";
   return { ...kiosk, pairingBound: Boolean(kiosk.pairingBound), kioskKind: kiosk.kioskKind === "web" ? "web" : "pi", memberLookup: kiosk.memberLookup === "search" ? "search" : "entry", requirePin: Number(kiosk.requirePin) === 1 && memberIdMethod, discordCode: Number(kiosk.discordCode) === 1 && memberIdMethod, discordCodeBackup: normalizeDiscordCodeBackup(kiosk.discordCodeBackup), discordCodeFailures: Number(kiosk.discordCodeFailures ?? 0), discordCodeThrottleUntil: typeof kiosk.discordCodeThrottleUntil === "string" ? kiosk.discordCodeThrottleUntil : null };
 }
-type KioskAttention = { scansNeedReview: number; clockConfirmed: boolean; clockPendingScans: number; reviewSyncFailing: boolean; weakMatches?: number; readerTemplates?: number; linkedTemplates?: number; fingerprintLinkReview?: FingerprintLink[] };
+type KioskAttention = { scansNeedReview: number; clockConfirmed: boolean; clockPendingScans: number; reviewSyncFailing: boolean; weakMatches?: number; readerTemplates?: number; linkedTemplates?: number; fingerprintLinkReview?: FingerprintLink[]; linkReviewKnown?: boolean };
 // The causes behind a kiosk's error category, plus fingerprint matches below the minimum score that it asked to
 // rescan since it started. Optional: kiosks before 2.0.0-beta.14 do not send it. fingerprintLinkReview (kiosk-link-review.ts)
 // comes only from a kiosk that saw `features` name it in an earlier heartbeat reply, so an older Worker never receives it.
@@ -110,6 +110,8 @@ function kioskAttention(value: unknown): KioskAttention | undefined {
   return { scansNeedReview: Number(input.scansNeedReview), clockConfirmed: input.clockConfirmed, clockPendingScans: Number(input.clockPendingScans), reviewSyncFailing: input.reviewSyncFailing,
     ...(input.weakMatches === undefined ? {} : { weakMatches: Number(input.weakMatches) }),
     ...(fingerprintLinkReview === undefined ? {} : { fingerprintLinkReview }),
+    // The field is there (null when the kiosk cannot read its list right now): this release knows held links and Remove link.
+    ...(Object.hasOwn(input, "fingerprintLinkReview") ? { linkReviewKnown: true } : {}),
     ...(input.readerTemplates === undefined ? {} : { readerTemplates: Number(input.readerTemplates), linkedTemplates: Number(input.linkedTemplates) }) };
 }
 // Rejected scans never make a kiosk degraded: they upload and are reviewed in the background from Debug tools. Kiosks
@@ -120,6 +122,8 @@ function kioskErrorCategory(reported: "cloud_sync" | "reader" | "offline_queue" 
   if (!reported || !attention || reported === "reader") return reported || null;
   return !attention.clockConfirmed || attention.clockPendingScans ? "offline_queue" : pendingEvents ? "cloud_sync" : null;
 }
+/** The result of a Remove link withdrawn because the kiosk moved to another release before it was delivered. */
+const KIOSK_RELEASE_CHANGED_REMOVAL = "Not sent: the kiosk now runs another release, which may not support Remove link. Remove the link again once the kiosk reports it as held.";
 export async function kioskHeartbeat(request: Request, env: Env, context?: WorkerContext): Promise<Response> {
   const kiosk = await kioskFor(request, env); const input = await parseJson<{ readerOnline?: boolean; authenticationMethod?: KioskAuthenticationMethod; releaseVersion?: string; updatePolicyVersion?: number; uptimeSeconds?: number; networkType?: "wifi" | "ethernet" | "offline"; networkSignal?: number | null; lastWifiScanAt?: string | null; pendingEvents?: number; lastSyncAt?: string | null; errorCategory?: "cloud_sync" | "reader" | "offline_queue" | null; attention?: unknown; storage?: unknown }>(request);
   const attention = kioskAttention(input.attention);
@@ -130,9 +134,19 @@ export async function kioskHeartbeat(request: Request, env: Env, context?: Worke
   const db = requireDatabase(env); const reportedRelease = input.releaseVersion.trim();
   const errorCategory = kioskErrorCategory(input.errorCategory, attention, pendingEvents);
   // Held fingerprint links: a list replaces the stored one; no list keeps it (the first heartbeat after a kiosk restarts),
-  // unless the kiosk now reports another release, which may not know the field or Remove link.
+  // unless the kiosk now reports another release without naming the field (null when it cannot read its list yet): that
+  // release may not know the field or Remove link.
+  const listed = attention?.fingerprintLinkReview ? 1 : 0, known = attention?.linkReviewKnown ? 1 : 0;
   await db.prepare("UPDATE kiosks SET update_policy_version = ? WHERE installation_id = 'primary' AND id = ?").bind(input.updatePolicyVersion ?? 1, kiosk.id).run();
-  await db.prepare("UPDATE kiosks SET last_seen_at = ?, reader_online = ?, authentication_method = COALESCE(?, authentication_method), release_version = ?, uptime_seconds = ?, network_type = ?, network_signal = ?, last_wifi_scan_at = COALESCE(?, last_wifi_scan_at), pending_events = ?, last_sync_at = ?, error_category = ?, scans_need_review = ?, clock_confirmed = ?, clock_pending_scans = ?, review_sync_failing = ?, weak_matches = ?, reader_templates = ?, linked_templates = ?, storage_diagnostics = ?, fingerprint_link_review = CASE WHEN ? THEN ? WHEN release_version IS NOT ? THEN NULL ELSE fingerprint_link_review END WHERE installation_id = 'primary' AND id = ?").bind(now, input.readerOnline ? 1 : 0, input.authenticationMethod ?? null, reportedRelease, input.uptimeSeconds ?? null, input.networkType ?? null, input.networkSignal ?? null, input.lastWifiScanAt || null, pendingEvents, input.lastSyncAt || null, errorCategory, attention?.scansNeedReview ?? null, attention ? Number(attention.clockConfirmed) : null, attention?.clockPendingScans ?? null, attention ? Number(attention.reviewSyncFailing) : null, attention?.weakMatches ?? null, attention?.readerTemplates ?? null, attention?.linkedTemplates ?? null, storageDiagnosticsColumn(input.storage), attention?.fingerprintLinkReview ? 1 : 0, attention?.fingerprintLinkReview ? fingerprintLinkReviewColumn(attention.fingerprintLinkReview) : null, reportedRelease, kiosk.id).run();
+  await db.prepare("UPDATE kiosks SET last_seen_at = ?, reader_online = ?, authentication_method = COALESCE(?, authentication_method), release_version = ?, uptime_seconds = ?, network_type = ?, network_signal = ?, last_wifi_scan_at = COALESCE(?, last_wifi_scan_at), pending_events = ?, last_sync_at = ?, error_category = ?, scans_need_review = ?, clock_confirmed = ?, clock_pending_scans = ?, review_sync_failing = ?, weak_matches = ?, reader_templates = ?, linked_templates = ?, storage_diagnostics = ?, fingerprint_link_review = CASE WHEN ? THEN ? WHEN ? = 0 AND release_version IS NOT ? THEN NULL ELSE fingerprint_link_review END WHERE installation_id = 'primary' AND id = ?").bind(now, input.readerOnline ? 1 : 0, input.authenticationMethod ?? null, reportedRelease, input.uptimeSeconds ?? null, input.networkType ?? null, input.networkSignal ?? null, input.lastWifiScanAt || null, pendingEvents, input.lastSyncAt || null, errorCategory, attention?.scansNeedReview ?? null, attention ? Number(attention.clockConfirmed) : null, attention?.clockPendingScans ?? null, attention ? Number(attention.reviewSyncFailing) : null, attention?.weakMatches ?? null, attention?.readerTemplates ?? null, attention?.linkedTemplates ?? null, storageDiagnosticsColumn(input.storage), listed, attention?.fingerprintLinkReview ? fingerprintLinkReviewColumn(attention.fingerprintLinkReview) : null, known, reportedRelease, kiosk.id).run();
+  // A Remove link still waiting when the kiosk reports another release that does not name the held-link field is withdrawn
+  // (ledger N30): it was queued against links an earlier release reported; 2.1.0-beta.23 or earlier does not know Remove
+  // link and refuses its whole poll over it until the command expires (2.1.0-beta.24 knows it, but omits the field on the
+  // first heartbeat after a restart, so a move to it withdraws a waiting removal once; that fails safe). It runs after the list is cleared, so a removal
+  // queued against the old list in between is withdrawn too, and one queued after it is never delivered (the command
+  // reads skip Remove link while no list is held). Only a change of release costs this write; the release compared is
+  // the one read to authenticate the kiosk.
+  if (!known && (kiosk.releaseVersion ?? null) !== reportedRelease) await db.prepare("UPDATE kiosk_commands SET completed_at = ?, success = 0, result_message = ? WHERE installation_id = 'primary' AND kiosk_id = ? AND command_type = 'remove_fingerprint_link' AND completed_at IS NULL").bind(now, KIOSK_RELEASE_CHANGED_REMOVAL, kiosk.id).run();
   // A kiosk holding unreviewed rejected scans learns how many are still open in the cloud, so a dashboard review
   // reaches it on its next heartbeat instead of its hourly refresh. Kiosks with nothing to review cost no read.
   const openScanReviews = attention?.scansNeedReview ? (await db.prepare("SELECT COUNT(*) AS count FROM kiosk_scan_reviews WHERE installation_id = 'primary' AND review_status = 'open' AND kiosk_id = ?").bind(kiosk.id).first<{ count: number }>())?.count ?? 0 : undefined;
@@ -295,8 +309,10 @@ export async function queueKioskCommand(request: Request, env: Env, kioskId: str
   // Kiosks before 2.0.0-beta.14 reject unknown command types; only kiosks reporting reader counts understand this one.
   if (input.command === "erase_unlinked_fingerprints" && typeof kiosk.readerTemplates !== "number") throw new HttpError(409, "Update this kiosk to 2.0.0-beta.14 or later, and connect its fingerprint reader, before erasing unlinked fingerprints.");
   // Only a link the kiosk reported as held can be removed, which also keeps the command from kiosks that would not know it:
-  // a heartbeat from another release without the list clears it (kioskHeartbeat), so a kiosk moved to a release before
-  // 2.1.0 is never sent a command its poll would refuse.
+  // a heartbeat from another release without the list clears it (kioskHeartbeat), so a kiosk moved to
+  // 2.1.0-beta.23 or earlier is not sent a command its poll would refuse (those releases refuse the whole poll). One queued
+  // after the move but before that heartbeat is withdrawn by the heartbeat, and the command reads skip Remove link while
+  // no list is held; until that first heartbeat (a minute at most) the kiosk's polls may still be refused.
   if (link && (!storedFingerprintLinkReview(kiosk.fingerprintLinkReview)?.some(item => sameFingerprintLink(item, link!)) || link.rosterId === null && (await activeLegacyMemberIds(db, [link.memberId])).has(link.memberId))) throw new HttpError(409, "The kiosk no longer reports this fingerprint link as held. Refresh the page.", undefined, "fingerprint_link_not_held");
   let requestedReleaseVersion: string | null = null;
   const setting = await readUpdateChannel(env);
@@ -328,7 +344,7 @@ export async function kioskCommandStatus(request: Request, env: Env, kioskId: st
   return response({ commands: commands.results ?? [] });
 }
 export async function pendingKioskCommand(request: Request, env: Env): Promise<Response> {
-  const kiosk = await kioskFor(request, env); const notBefore = new Date(Date.now() - 15 * 60_000).toISOString(); const command = await requireDatabase(env).prepare("SELECT id, command_type AS type, created_at AS createdAt, requested_release_version AS targetTag, requested_release_sha AS targetCommit, update_channel AS channel, command_arguments AS arguments FROM kiosk_commands WHERE installation_id = 'primary' AND kiosk_id = ? AND completed_at IS NULL AND created_at >= ? ORDER BY created_at LIMIT 1").bind(kiosk.id, notBefore).first<Record<string, unknown> & { arguments?: string | null }>();
+  const kiosk = await kioskFor(request, env); const notBefore = new Date(Date.now() - 15 * 60_000).toISOString(); const command = await requireDatabase(env).prepare("SELECT id, command_type AS type, created_at AS createdAt, requested_release_version AS targetTag, requested_release_sha AS targetCommit, update_channel AS channel, command_arguments AS arguments FROM kiosk_commands WHERE installation_id = 'primary' AND kiosk_id = ? AND completed_at IS NULL AND created_at >= ? AND (command_type <> 'remove_fingerprint_link' OR EXISTS (SELECT 1 FROM kiosks WHERE installation_id = 'primary' AND id = kiosk_commands.kiosk_id AND fingerprint_link_review IS NOT NULL)) ORDER BY created_at LIMIT 1").bind(kiosk.id, notBefore).first<Record<string, unknown> & { arguments?: string | null }>();
   // Only a command that has arguments carries the field, as in the combined poll (kiosk-poll.ts).
   const { arguments: commandArguments, ...rest } = command ?? {};
   return response({ command: command ? { ...rest, ...(typeof commandArguments === "string" ? { arguments: JSON.parse(commandArguments) } : {}) } : null });

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { apiBaseUrl } from "./dashboard-api";
-import { credentialLinkKinds, deploymentLinks, fixLinks, installWorkflowPhrase, repositoryWorkflows, missingRepositoryPermission, permissionSteps, refreshFailureText, repositoryPermissions, setupCredential, tokenPermissions, tokenSettingsUrl, tokenSteps, webUpdateError, type CredentialStatus, type FixLink, type RefreshRun, type RepositoryFiles, type RepositoryFilesProposal, type SetupStep, type RepositoryWorkflows, type UpdateSetup } from "./web-update";
+import { credentialLinkKinds, deploymentLinks, earlierWorkflowPresent, earlierWorkflowTokenPermissions, fixLinks, installWorkflowPhrase, repositoryWorkflows, missingRepositoryPermission, permissionSteps, refreshFailureText, repositoryPermissions, setupCredential, switchAfterText, switchButtonLabel, tokenPermissions, tokenSettingsUrl, tokenSteps, webUpdateError, type CredentialStatus, type FixLink, type PullRequestLink, type RefreshRun, type RepositoryFiles, type RepositoryFilesProposal, type SetupStep, type RepositoryWorkflows, type UpdateSetup } from "./web-update";
 
 type Tone = "success" | "warning" | "error" | "neutral";
 const formatDate = (value: string) => new Date(value).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
@@ -35,13 +35,14 @@ export function UpdatesNotSetUpPointer({ repository, workflows }: { repository: 
 }
 
 /** Settings > Modules: without a GitHub token the installation is healthy; updates run from the deployment repository instead. */
-export function DashboardUpdatesNotSetUp({ repository, workflows }: { repository: string | null; workflows?: RepositoryWorkflows | null }) {
+export function DashboardUpdatesNotSetUp({ repository, workflows, canSwitch = true }: { repository: string | null; workflows?: RepositoryWorkflows | null; canSwitch?: boolean }) {
   return <div className="update-not-set-up" role="group" aria-labelledby="update-not-set-up-title">
     <p id="update-not-set-up-title"><strong>{notSetUpTitle}</strong></p>
     <p>{manualUpgradeText(workflows)}</p>
     <FixLinks label="Update from the deployment repository" links={fixLinks(["install"], repository, workflows)} />
     <p>{enableDashboardUpdatesText}</p>
-    <SetupSteps label="Set up dashboard updates" steps={tokenSteps(repository, "Paste it under Settings > Updates > Setup and choose Save.")} />
+    <SetupSteps label="Set up dashboard updates" steps={tokenSteps(repository, "Paste it under Settings > Updates > Setup and choose Save.", workflows === "legacy", "On Settings > Updates", canSwitch)} />
+    {workflows === "legacy" && canSwitch && <p className="field-help">{switchAfterText}</p>}
   </div>;
 }
 
@@ -66,19 +67,24 @@ export function tokenRow(setup: UpdateSetup): TokenRow {
   const credential = setupCredential(setup); const repository = setup.repository ?? "the deployment repository";
   const base = { id: "token", label: "GitHub token", kind: "Updates and module changes from the dashboard", links: [] as FixLink[], inUse: credential.source !== "none", ignored: ignoredSecretsText(credential.ignoredSecrets, credential.ignoredAfter) };
   const expiry = credential.expiresAt ? `Expires ${formatDate(credential.expiresAt)}.` : "No expiry.";
-  const note = credential.moduleChanges === "contents_refused" ? "Module changes need Contents: Read and write on this token. Edit the token on GitHub to add it; its value does not change, so there is nothing to paste again. Then choose Check again." : undefined;
+  // While upgrade-web.yml is still there, the steps are the switch to the LancerLogin workflow (switchPhase).
+  const earlierWorkflow = earlierWorkflowPresent(setup);
+  const addContents = "Module changes need Contents: Read and write on this token. Edit the token on GitHub to add it; its value does not change, so there is nothing to paste again. Then choose Check again.";
+  const note = credential.moduleChanges === "contents_refused" && !earlierWorkflow ? addContents : undefined;
   // Saved without access to the repository's contents: Check again asks GitHub whether it has been given since.
   const recheck = Boolean(credential.savedWithoutContents) || Boolean(note);
   const noteLinks: FixLink[] = note ? [{ label: "Open your fine-grained tokens", href: tokenSettingsUrl }] : [];
-  const steps = tokenSteps(setup.repository);
+  // A Worker that cannot switch keeps the earlier card: an Actions-only token for updates.
+  const canSwitch = setup.switchAvailable !== false;
+  const steps = tokenSteps(setup.repository, undefined, earlierWorkflow, undefined, canSwitch);
   switch (credential.state) {
     case "ready": case "expiring": {
       const soon = credential.state === "expiring";
       const badge = soon ? { badge: "Expiring soon", tone: "warning" as Tone } : { badge: "Ready", tone: "success" as Tone };
       if (credential.source === "legacy") return { ...base, ...badge, note, links: noteLinks, steps,
-        detail: `This installation still uses the tokens stored earlier as GitHub environment secrets: updates ${earlier(setup.dispatchCredential)}; module changes ${earlier(setup.selectionCredential)}. They keep working. Paste one token with ${tokenPermissions} to replace both; you can then delete the two secrets on GitHub.` };
+        detail: `This installation still uses the tokens stored earlier as GitHub environment secrets: updates ${earlier(setup.dispatchCredential)}; module changes ${earlier(setup.selectionCredential)}. They keep working. ${earlierWorkflow && !canSwitch ? "To start updates with a pasted token, follow the steps below; module changes keep the earlier module token." : earlierWorkflow ? "To replace both with one token, follow the steps below; you can then delete the two secrets on GitHub." : `Paste one token with ${tokenPermissions} to replace both; you can then delete the two secrets on GitHub.`}` };
       const checked = credential.verifiedAt ? ` Checked ${new Date(credential.verifiedAt).toLocaleDateString()}: ${repository} is private and its update workflow is active.` : "";
-      const modules = credential.selection === "legacy" ? ` Module changes still use the module token stored earlier as a GitHub environment secret (${earlier(setup.selectionCredential)}), because this token has no access to the repository's contents. If you add Contents: Read and write to it on GitHub, choose Check again and it takes over.` : "";
+      const modules = credential.selection === "legacy" ? ` Module changes still use the module token stored earlier as a GitHub environment secret (${earlier(setup.selectionCredential)}), because this token has no access to the repository's contents. ${earlierWorkflow && !canSwitch ? "" : earlierWorkflow ? "To use one token for both, follow the steps below." : "If you add Contents: Read and write to it on GitHub, choose Check again and it takes over."}` : "";
       return { ...base, ...badge, note, recheck, links: noteLinks, detail: `${expiry}${soon ? " Paste a new token below before then." : ""}${checked} Saved encrypted; it is never shown again.${modules}` };
     }
     case "expired": return { ...base, badge: "Expired", tone: "error", steps, detail: `${credential.expiresAt ? `Expired ${formatDate(credential.expiresAt)}. ` : ""}Paste a new token below.` };
@@ -87,7 +93,7 @@ export function tokenRow(setup: UpdateSetup): TokenRow {
       detail: credential.removed && credential.source === "legacy" ? `An Admin removed the token. Updates from this page are off until a token is pasted. Module changes still use the module token stored earlier as a GitHub environment secret (${earlier(setup.selectionCredential)}); choose Remove again to remove that too.`
         : credential.removed ? "An Admin removed the token. Updates and module changes from the dashboard are off until a token is pasted."
         : credential.unreadable ? "The saved token can no longer be read, because this installation's encryption key changed. Paste it again."
-        : credential.source === "legacy" ? `Updates from this page are not set up. Module changes still use the token stored earlier as a GitHub environment secret (${earlier(setup.selectionCredential)}). Paste one token with ${tokenPermissions} to set up both.`
+        : credential.source === "legacy" ? `Updates from this page are not set up. Module changes still use the token stored earlier as a GitHub environment secret (${earlier(setup.selectionCredential)}). ${earlierWorkflow && !canSwitch ? "To start updates with a pasted token, follow the steps below." : earlierWorkflow ? "To set up both with one token, follow the steps below." : `Paste one token with ${tokenPermissions} to set up both.`}`
         : `Optional. Without it, run ${installWorkflowPhrase(repositoryWorkflows(setup))} for updates and edit lancerlogin.modules.json for modules.` };
   }
 }
@@ -258,50 +264,108 @@ export function UpdateSetupPanel({ setup, onSetup }: { setup?: UpdateSetup; onSe
   // The field is disabled while a save or removal runs, so focus returns to it only once that has finished.
   const refocus = useRef(false);
   useEffect(() => { if (!busy && refocus.current) { refocus.current = false; field.current?.focus(); } }, [busy]);
+  // The switch to the LancerLogin workflow: the pull request it opened, until setup reports it (or a reload).
+  const [proposal, setProposal] = useState<RepositoryFilesProposal>(); const [switching, setSwitching] = useState(false);
+  const [switchError, setSwitchError] = useState<{ code: string; message: string }>();
   if (!setup) return null;
-  const row = tokenRow(setup);
-  const tone: Tone = row.tone === "error" ? "error" : row.tone === "warning" || row.note ? "warning" : row.tone;
+  const row = tokenRow(setup); const phase = switchPhase(setup, proposal?.pullRequest);
+  const tone: Tone = phase ? "warning" : row.tone === "error" ? "error" : row.tone === "warning" || row.note ? "warning" : row.tone;
+  const credential = setupCredential(setup); const repositoryLabel = setup.repository ?? "the deployment repository";
+  const badge = !phase ? { badge: row.badge, tone: row.tone } : phase.phase !== "before" ? { badge: "Saved", tone: "success" as Tone } : credential.source === "stored" ? { badge: row.badge, tone: row.tone } : { badge: "Not saved", tone: "neutral" as Tone };
+  const offerRemove = phase ? credential.source === "stored" : row.inUse;
   async function change(method: "PUT" | "DELETE") {
-    setBusy(method === "PUT" ? "save" : "remove"); setMessage(undefined);
+    setBusy(method === "PUT" ? "save" : "remove"); setMessage(undefined); setSwitchError(undefined);
     try {
       const response = await fetch(`${apiBaseUrl}${credentialPath}`, { method, credentials: "include", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(method === "PUT" ? { token: token.trim() } : {}) });
-      const result = await response.json().catch(() => ({})) as { code?: string; error?: string; contents?: string; moduleChanges?: string };
+      const result = await response.json().catch(() => ({})) as { code?: string; error?: string; contents?: string; moduleChanges?: string; switchPending?: boolean };
       if (!response.ok) throw new Error(webUpdateError(result.code, result.error ?? (method === "PUT" ? "The token could not be saved. Try again later." : "The token could not be removed. Try again later.")));
-      setToken(""); setConfirming(false);
+      setToken(""); setConfirming(false); setProposal(undefined);
+      // A token saved pending the switch: the card itself now says it was saved and offers the switch.
       setMessage(method === "DELETE" ? { tone: "neutral", text: result.moduleChanges === "kept" ? "Token removed. Updates from this page are off until a token is pasted. Module changes still use the earlier module token." : "Token removed. Updates and module changes from the dashboard are off until a token is pasted." }
-        : result.contents === "refused" ? { tone: "warning", text: result.moduleChanges === "legacy" ? "Token saved for updates. It has no access to the repository's contents, so module changes keep using the earlier module token." : "Token saved for updates. It has no access to the repository's contents, so module changes need Contents: Read and write added to it on GitHub." }
+        : result.switchPending ? undefined
+        : result.contents === "refused" ? { tone: "warning", text: earlierWorkflowPresent(setup) ? "Token saved for updates only: it has no access to the repository's contents. To switch to the LancerLogin workflow, follow the steps above with a token that has all four permissions." : result.moduleChanges === "legacy" ? "Token saved for updates. It has no access to the repository's contents, so module changes keep using the earlier module token." : "Token saved for updates. It has no access to the repository's contents, so module changes need Contents: Read and write added to it on GitHub." }
         : { tone: "success", text: "Token saved." });
       await recheck("token");
-      refocus.current = true;
+      refocus.current = !result.switchPending || method === "DELETE";
     } catch (cause) { setMessage({ tone: "error", text: (cause as Error).message }); if (method === "DELETE") { backToRemove.current = true; setConfirming(false); } }
     finally { setBusy(undefined); }
   }
-  return <section className="ui-card update-setup-card" aria-labelledby={setupHeadingId}>
-    <div className="panel-heading"><h2 id={setupHeadingId} tabIndex={-1}>Setup</h2><span className="status-pill ui-status update-setup-count" data-tone={tone}>{row.inUse && row.tone !== "error" ? "Set up" : "Not set up"}</span></div>
-    <ul className="update-setup-list update-token-list"><li className="update-setup-row update-token-row" data-setup={row.id} aria-labelledby={`update-setup-${row.id}`}>
-      <div className="update-setup-row-heading">
-        <div className="update-token-name"><strong id={`update-setup-${row.id}`}>{row.label}</strong><span className="field-help">{row.kind}</span></div>
-        <div className="update-token-actions"><span className="ui-status update-setup-badge" data-tone={row.tone}>{row.badge}</span></div>
+  /** Switch to the LancerLogin workflow: opens the transition pull request with the saved token (or returns the open one). */
+  async function switchWorkflow() {
+    setSwitching(true); setSwitchError(undefined); setMessage(undefined);
+    try {
+      const response = await fetch(`${apiBaseUrl}${proposalPath}`, { method: "POST", credentials: "include", cache: "no-store", headers: { "content-type": "application/json" }, body: "{}" });
+      const result = await response.json().catch(() => ({})) as RepositoryFilesProposal & { code?: string; error?: string };
+      // The files already match: the switch was merged since this page last asked. The Worker has just checked, so
+      // reading setup again shows the card done instead of an error.
+      if (!response.ok && result.code === "repository_files_current") { await recheck("token"); return; }
+      if (!response.ok) throw Object.assign(new Error(webUpdateError(result.code, result.error ?? "The pull request could not be opened. Try again later.")), { code: result.code ?? "" });
+      setProposal(result);
+    } catch (cause) { setSwitchError({ code: (cause as { code?: string }).code ?? "", message: (cause as Error).message }); }
+    finally { setSwitching(false); }
+  }
+  const permission = missingRepositoryPermission(switchError?.code);
+  const removeControl = <button ref={removeButton} className="ui-button" type="button" disabled={Boolean(busy)} onClick={() => { setMessage(undefined); setConfirming(true); }}>Remove</button>;
+  const removeConfirmation = confirming && <div className="update-token-remove" role="group" aria-labelledby="update-token-remove-title">
+    <p id="update-token-remove-title">Remove the token? Updates and module changes from the dashboard stop working until a new token is pasted.</p>
+    <div className="update-token-paste-row"><button ref={confirmButton} className="ui-button ui-button--danger" type="button" disabled={Boolean(busy)} onClick={() => void change("DELETE")}>{busy === "remove" ? "Removing…" : "Remove token"}</button><button className="ui-button" type="button" disabled={Boolean(busy)} onClick={() => { backToRemove.current = true; setConfirming(false); }}>Cancel</button></div>
+  </div>;
+  /** The way out of the switch (B and C): remove the saved token, with the same confirmation. There is no field here. */
+  const switchRemove = <>{!confirming && <div className="update-token-paste-row update-switch-remove">{removeControl}</div>}{removeConfirmation}</>;
+  const tokenForm = <>
+    <form className="update-token-paste" onSubmit={(event) => { event.preventDefault(); if (token.trim() && !busy) void change("PUT"); }}>
+      <label htmlFor={tokenFieldId}>{!phase && row.inUse ? "Replace token" : "GitHub token"}</label>
+      <div className="update-token-paste-row">
+        <input ref={field} id={tokenFieldId} name={tokenFieldId} className="ui-control" type="password" autoComplete="new-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} data-1p-ignore data-lpignore="true" placeholder="github_pat_…" aria-describedby={`${tokenFieldId}-help`} value={token} disabled={Boolean(busy)} onChange={(event) => setToken(event.target.value)} />
+        <button className="ui-button ui-button--primary" type="submit" disabled={!token.trim() || Boolean(busy)}>{busy === "save" ? "Checking…" : "Save"}</button>
+        {offerRemove && !confirming && removeControl}
       </div>
+      <p id={`${tokenFieldId}-help`} className="field-help">{phase ? `Saving checks that the token can reach ${repositoryLabel}.` : `A fine-grained token for only ${repositoryLabel}, with ${earlierWorkflowPresent(setup) && setup.switchAvailable === false ? `${earlierWorkflowTokenPermissions}: while the repository still has upgrade-web.yml, a token with Contents is refused` : tokenPermissions}. Saving checks that it can read the private repository and its update workflow. GitHub shows a missing write permission only when an update starts or a module change is committed. Required reviewers on the repository's production environment are the complete protection: every run then waits for a person's approval on GitHub.`}</p>
+    </form>
+    {removeConfirmation}
+  </>;
+  const body = !phase ? <>
       <p className="field-help">{row.detail}</p>
       {row.ignored && <p className="ui-status settings-notice update-token-ignored" data-tone="neutral" role="status">{row.ignored}</p>}
       {row.note && <p className="ui-status settings-notice update-token-note" data-tone="warning">{row.note}</p>}
       <FixLinks label="Fix the GitHub token" links={row.links} />
       {row.recheck && <div className="update-setup-recheck"><button className="ui-button" type="button" aria-describedby={`update-setup-${row.id}`} disabled={checking || waiting || Boolean(busy)} onClick={() => void recheck("token")}>{label}</button></div>}
       {row.steps && <SetupSteps label="Steps to create the token" steps={row.steps} />}
-      <form className="update-token-paste" onSubmit={(event) => { event.preventDefault(); if (token.trim() && !busy) void change("PUT"); }}>
-        <label htmlFor={tokenFieldId}>{row.inUse ? "Replace token" : "GitHub token"}</label>
-        <div className="update-token-paste-row">
-          <input ref={field} id={tokenFieldId} name={tokenFieldId} className="ui-control" type="password" autoComplete="new-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} data-1p-ignore data-lpignore="true" placeholder="github_pat_…" aria-describedby={`${tokenFieldId}-help`} value={token} disabled={Boolean(busy)} onChange={(event) => setToken(event.target.value)} />
-          <button className="ui-button ui-button--primary" type="submit" disabled={!token.trim() || Boolean(busy)}>{busy === "save" ? "Checking…" : "Save"}</button>
-          {row.inUse && !confirming && <button ref={removeButton} className="ui-button" type="button" disabled={Boolean(busy)} onClick={() => { setMessage(undefined); setConfirming(true); }}>Remove</button>}
-        </div>
-        <p id={`${tokenFieldId}-help`} className="field-help">A fine-grained token for only {setup.repository ?? "the deployment repository"}, with {tokenPermissions}. Saving checks that it can read the private repository and its update workflow. GitHub shows a missing write permission only when an update starts or a module change is committed. Required reviewers on the repository's production environment are the complete protection: every run then waits for a person's approval on GitHub.</p>
-      </form>
-      {confirming && <div className="update-token-remove" role="group" aria-labelledby="update-token-remove-title">
-        <p id="update-token-remove-title">Remove the token? Updates and module changes from the dashboard stop working until a new token is pasted.</p>
-        <div className="update-token-paste-row"><button ref={confirmButton} className="ui-button ui-button--danger" type="button" disabled={Boolean(busy)} onClick={() => void change("DELETE")}>{busy === "remove" ? "Removing…" : "Remove token"}</button><button className="ui-button" type="button" disabled={Boolean(busy)} onClick={() => { backToRemove.current = true; setConfirming(false); }}>Cancel</button></div>
-      </div>}
+      {tokenForm}
+    </>
+    : phase.phase === "before" ? <>
+      {row.ignored && <p className="ui-status settings-notice update-token-ignored" data-tone="neutral" role="status">{row.ignored}</p>}
+      <SetupSteps label="Steps to switch to one token" steps={tokenSteps(setup.repository, undefined, true)} />
+      <p className="field-help">{switchAfterText}</p>
+      {tokenForm}
+    </>
+    : phase.phase === "switch" ? <>
+      <p className="ui-status settings-notice update-token-saved" data-tone="success" role="status">{credential.expiresAt ? `Token saved. Valid until ${new Date(credential.expiresAt).toLocaleDateString()}.` : "Token saved. It does not expire."}</p>
+      <div className="update-switch">
+        <button className="ui-button ui-button--primary" type="button" aria-describedby="update-switch-help" disabled={switching} onClick={() => void switchWorkflow()}>{switching ? "Opening pull request…" : switchButtonLabel}</button>
+        <p id="update-switch-help" className="field-help">Opens a pull request that adds lancerlogin.yml and removes the earlier workflows.</p>
+      </div>
+      {switchError && <p className="ui-status settings-notice" data-tone="error" role="alert">{switchError.message}</p>}
+      {switchError?.code === "repository_files_launcher_disabled" && <FixLinks label="Enable the LancerLogin workflow" links={fixLinks(["launcher"], setup.repository)} />}
+      {permission && <SetupSteps label="Add the missing permission" steps={permissionSteps([permission], `Come back to this page and choose ${switchButtonLabel} again.`)} />}
+      {switchRemove}
+    </>
+    : <>
+      <p className="update-switch-open">Pull request #{phase.pullRequest.number} is open — merge it on GitHub to finish.</p>
+      <div className="update-token-paste-row">
+        <a className="ui-button ui-button--primary" href={phase.pullRequest.url} target="_blank" rel="noreferrer">Open the pull request</a>
+        <button className="ui-button" type="button" disabled={checking || waiting} onClick={() => void recheck("token")}>{label}</button>
+      </div>
+      {switchRemove}
+    </>;
+  return <section className="ui-card update-setup-card" aria-labelledby={setupHeadingId}>
+    <div className="panel-heading"><h2 id={setupHeadingId} tabIndex={-1}>Setup</h2><span className="status-pill ui-status update-setup-count" data-tone={tone}>{phase ? "Earlier workflow" : row.inUse && row.tone !== "error" ? "Set up" : "Not set up"}</span></div>
+    <ul className="update-setup-list update-token-list"><li className="update-setup-row update-token-row" data-setup={row.id} data-switch={phase?.phase} aria-labelledby={`update-setup-${row.id}`}>
+      <div className="update-setup-row-heading">
+        <div className="update-token-name"><strong id={`update-setup-${row.id}`}>{row.label}</strong><span className="field-help">{row.kind}</span></div>
+        <div className="update-token-actions"><span className="ui-status update-setup-badge" data-tone={badge.tone}>{badge.badge}</span></div>
+      </div>
+      {body}
       {message && <p className="ui-status settings-notice" data-tone={message.tone} role={message.tone === "error" ? "alert" : "status"}>{message.text}</p>}
       {checkError?.row === "token" && <p className="ui-status settings-notice" data-tone="error" role="alert">{checkError.message}</p>}
       {throttledText("token") && <p className="ui-status settings-notice" data-tone="neutral" role="status">{throttledText("token")}</p>}
@@ -309,6 +373,28 @@ export function UpdateSetupPanel({ setup, onSetup }: { setup?: UpdateSetup; onSe
   </section>;
 }
 
+/** Where an installation still on the earlier workflows is in the switch to the LancerLogin workflow. */
+export type SwitchPhase = { phase: "before" } | { phase: "switch" } | { phase: "open"; pullRequest: PullRequestLink };
+/**
+ * before: the repository still has upgrade-web.yml and no usable token is saved for the switch (the four steps and the
+ * field). switch: a token is saved pending the switch (Switch to the LancerLogin workflow). open: its pull request is
+ * open, as just opened here (proposed) or as the repository files check reports it. undefined once the switch is merged,
+ * or for a repository that never had the earlier workflows: the card is the usual token card.
+ */
+export function switchPhase(setup: UpdateSetup, proposed?: PullRequestLink): SwitchPhase | undefined {
+  // A Worker that cannot propose the switch keeps the earlier card.
+  if (setup.switchAvailable === false) return undefined;
+  const credential = setupCredential(setup);
+  const usable = credential.source === "stored" && (credential.state === "ready" || credential.state === "expiring");
+  // A usable pasted token that is not pending and has Contents is past the switch, whatever a cached workflow check says.
+  if (usable && !credential.switchPending && !credential.savedWithoutContents) return undefined;
+  if (credential.switchPending && usable) {
+    const files = setup.repositoryFiles;
+    const open = proposed ?? (files?.state === "outdated" && files.removed?.length ? files.pullRequest : null);
+    return open ? { phase: "open", pullRequest: open } : { phase: "switch" };
+  }
+  return credential.switchPending || earlierWorkflowPresent(setup) ? { phase: "before" } : undefined;
+}
 const dismissalKey = "lancerlogin-update-credential-warning-dismissed";
 function readDismissal(): string { try { return localStorage.getItem(dismissalKey) ?? ""; } catch { return ""; } }
 /** A dismissible warning while the GitHub token expires within 14 days. Dismissal lasts until the expiry changes. */

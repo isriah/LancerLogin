@@ -111,7 +111,8 @@ test("kiosk lists and Manage kiosk show each kiosk's kind, and web kiosks have n
 
   await switcher.getByRole("button", { name: /^Test web kiosk A/ }).click();
   const kind = page.locator(".kiosk-summary > div").filter({ has: page.getByText("Kind", { exact: true }) });
-  await expect(kind.locator("dd")).toHaveText("Web kiosk");
+  // The card names the kind, so only Manage kiosk repeats it in the details.
+  await expect(kind).toHaveCount(0);
   await expect(page.locator(".kiosk-summary")).toContainText("Member ID entry");
   await expect(page.getByRole("button", { name: /^Begin enrollment/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Update kiosk" })).toHaveCount(0);
@@ -121,8 +122,7 @@ test("kiosk lists and Manage kiosk show each kiosk's kind, and web kiosks have n
 
   await page.getByRole("link", { name: "← Kiosks", exact: true }).click();
   await switcher.getByRole("button", { name: /^Front desk/ }).click();
-  await expect(kind.locator("dd")).toHaveText("Raspberry Pi");
-  await expect(page.getByRole("button", { name: "Begin enrollment on Front desk" })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Front desk" }).getByRole("button", { name: "Begin enrollment", exact: true })).toBeVisible();
 });
 
 test("Manage kiosk Identification for a web kiosk offers only Discord code, Member ID and Member search and saves the lookup", async ({ page }, testInfo) => {

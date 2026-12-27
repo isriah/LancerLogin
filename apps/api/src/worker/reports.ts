@@ -1,6 +1,7 @@
 import { withRecentWindow } from "../../../../packages/shared/src/attendance-terms.ts";
 import { localDate as policyLocalDate, validDate, type AttendanceRule, type PolicyWeek, type PolicyLabel, type PolicyMeeting, type PolicyMemberResult } from "../attendance-policy.ts";
 import { reportColumnCsvLabel, reportHasLabelSets, combinedMemberDataset, defaultReportDefinition, displayedReportRows, reportComputationDefinition, reportBaselineFor, reportBaselineModuleIds, reportBaselineModuleLabel, reportBaselineStarted, type ReportBaselines, filterAndSortReportRows, reportColumnCatalog, reportColumnId, reportColumnLabel, reportDatasetCatalog, reportDatasetDefinition, reportFieldSourceDataset, reportFilterSourceDataset, reportModuleFilters, resolveReportPeriod, validateReportDefinition, type NormalizedReportDefinition, type ReportResultRow, type ReportScope } from "../report-builder.ts";
+import { parseReportSummary, summarizeReportRows, summaryColumns, summaryDefinition, type ReportSummary, type ReportSummaryRequest } from "../report-summary.ts";
 import { projectCoreMembers, type ReportProjectionContext } from "../module-reporting.ts";
 import { type D1Database } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
@@ -82,7 +83,7 @@ async function reportMetadata(db: D1Database): Promise<{ labels: (PolicyLabel & 
 }
 /** The report datasets a user can open, and each accessible module's generation for moduleReportDatabase to reuse. */
 export type ReportAccess = Set<string> & { readonly generations?: ReadonlyMap<string, number> };
-async function accessibleReportDatasets(db: D1Database, principal: Principal): Promise<ReportAccess> {
+export async function accessibleReportDatasets(db: D1Database, principal: Principal): Promise<ReportAccess> {
   const accessible = new Set(["core.members", combinedMemberDataset.id]); const generations = new Map<string, number>();
   // Every module's check starts at once, so a coalescing database sends them as one batch.
   const checks = await Promise.all(bundledModuleRegistry.modules.map(async (module) => {
@@ -245,15 +246,23 @@ async function combinedMemberRows(db: D1Database, principal: Principal, definiti
   return filterAndSortReportRows(definition, rows);
 }
 
-async function runReportDefinition(database: D1Database, principal: Principal, value: unknown): Promise<ReportRun> {
+/** With `summaryInput`, only the columns the summary needs are computed, `rows` stays empty and `summary` holds the grouped result. */
+async function runReportDefinition(database: D1Database, principal: Principal, value: unknown, summaryInput?: { value: unknown }): Promise<ReportRun & { summary?: ReportSummary }> {
   // Reads started together share one D1 batch, which the Free plan counts as one of its 50 queries per invocation.
   const db = coalescingDatabase(database);
   const [metadata, accessible] = await Promise.all([reportMetadata(db), accessibleReportDatasets(db, principal)]); const validation = validateReportDefinition(value, metadata.labels, { allowMissingLabels: true, moduleFilterOptions: metadata.moduleFilterOptions });
   if (!validation.definition || validation.definition.version !== 2 || validation.errors.length) throw new HttpError(400, "Invalid report definition", validation.errors);
-  const definition = validation.definition; const today = policyLocalDate(new Date().toISOString(), metadata.timeZone); const baseline = reportBaselineFor(definition, metadata.baselines, today); const resolved = resolveReportPeriod(definition.period, today, baseline.baseline, baseline.moduleId ? reportBaselineModuleLabel(baseline.moduleId) : undefined); const warnings = [...validation.warnings];
+  const dataset = reportDatasetDefinition(validation.definition.dataset)!;
+  let summaryRequest: ReportSummaryRequest | undefined;
+  if (summaryInput) {
+    const parsed = parseReportSummary(summaryInput.value, dataset, new Set(metadata.labels.map((label) => label.id)));
+    if (!parsed.summary) throw new HttpError(400, "Invalid report summary", parsed.errors);
+    summaryRequest = parsed.summary;
+  }
+  const definition = summaryRequest ? summaryDefinition(validation.definition, summaryRequest, dataset) : validation.definition; const today = policyLocalDate(new Date().toISOString(), metadata.timeZone); const baseline = reportBaselineFor(definition, metadata.baselines, today); const resolved = resolveReportPeriod(definition.period, today, baseline.baseline, baseline.moduleId ? reportBaselineModuleLabel(baseline.moduleId) : undefined); const warnings = [...validation.warnings];
   if (resolved.warning) warnings.push(resolved.warning);
   const context = { from: resolved.from, to: resolved.to ?? today, today };
-  const controllingFields = [...definition.groupBy, definition.sort.column.key, ...(definition.columnFilters ?? []).map((filter) => filter.column.key)];
+  const controllingFields = [...definition.groupBy, definition.sort.column.key, ...(definition.columnFilters ?? []).map((filter) => filter.column.key), ...(summaryRequest ? summaryColumns(summaryRequest, dataset).map((column) => column.key) : [])];
   const filterControls = [
     ...(definition.meetingType !== "all" ? [reportFilterSourceDataset(definition.dataset, "meeting-type")] : []),
     ...(definition.membership === "historical" && definition.labelIds.length ? [reportFilterSourceDataset(definition.dataset, "membership")] : []),
@@ -274,7 +283,7 @@ async function runReportDefinition(database: D1Database, principal: Principal, v
     }
     else {
       const scoped = await moduleReportDatabase(db, principal, definition.dataset, accessible);
-      const projected = scoped && await projectModuleReport(async () => definition.dataset === "attendance.members" ? await attendanceReportProjection(scoped, computed, context) : { rows: await moduleReportDispatcher.run(definition.dataset, scoped, computed, context) });
+      const projected = scoped && await projectModuleReport(async () => definition.dataset === "attendance.members" ? await attendanceReportProjection(scoped, computed, context, { rowsOnly: Boolean(summaryRequest) }) : { rows: await moduleReportDispatcher.run(definition.dataset, scoped, computed, context) });
       if (!projected) pausedReasons.push(reportSourceExplanation(definition.dataset));
       else if ("officialMembers" in projected) { const { rows: projectedRows, ...projection } = projected; rows = projectedRows; detail = projection; }
       else rows = projected.rows;
@@ -282,14 +291,22 @@ async function runReportDefinition(database: D1Database, principal: Principal, v
     rows = displayedReportRows(definition, rows);
   }
   const labelNames = new Map(metadata.labels.map((label) => [label.id, label.name]));
+  const summary = summaryRequest && !pausedReasons.length ? summarizeReportRows(rows, summaryRequest, dataset, labelNames, metadata.recentDays) : undefined;
+  if (summaryRequest) rows = [];
   const columns = definition.columns.map((column) => { const sourceDataset = reportFieldSourceDataset(definition.dataset, column.key) ?? definition.dataset; const available = accessible.has(sourceDataset); return { id: reportColumnId(column), key: column.key, label: reportColumnLabel(column, labelNames, metadata.recentDays), labelId: column.labelId, unit: column.unit, sourceDataset, available, explanation: available ? undefined : reportSourceExplanation(sourceDataset) }; });
   const mutedSources = [...new Set(columns.filter((column) => !column.available).map((column) => column.sourceDataset))];
   if (!pausedReasons.length) for (const source of mutedSources) warnings.push(`${reportSourceExplanation(source)} Affected columns are muted without cached or zero values.`);
-  return { state: pausedReasons.length ? "paused" : "ready", pausedReasons: [...new Set(pausedReasons)], definition, warnings: [...new Set(warnings)], resolvedPeriod: { from: resolved.from, to: resolved.to ?? today, ...(definition.period.type === "baseline" && baseline.moduleId ? { baselineModule: baseline.moduleId } : {}) }, columns, rows, ...detail };
+  return { state: pausedReasons.length ? "paused" : "ready", pausedReasons: [...new Set(pausedReasons)], definition, warnings: [...new Set(warnings)], resolvedPeriod: { from: resolved.from, to: resolved.to ?? today, ...(definition.period.type === "baseline" && baseline.moduleId ? { baselineModule: baseline.moduleId } : {}) }, columns, rows, ...detail, ...(summary ? { summary } : {}) };
 }
 export async function customReportQuery(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin", "operator"]); const input = await parseJson<ReportQueryInput>(request); const run = await runReportDefinition(requireDatabase(env), principal, input.definition); const pagination = reportPagination(input.page, input.pageSize, run.rows.length);
   return response({ state: run.state, pausedReasons: run.pausedReasons, definition: run.definition, warnings: run.warnings, resolvedPeriod: run.resolvedPeriod, columns: run.columns, rows: run.rows.slice(pagination.from, pagination.to), pagination: { page: pagination.page, pageSize: pagination.pageSize, totalRows: run.rows.length, totalPages: pagination.totalPages, rangeStart: run.rows.length ? pagination.from + 1 : 0, rangeEnd: pagination.to } });
+}
+/** A report's rows grouped and totalled, for dashboard widgets. Access, period and filters apply exactly as in the report. */
+export async function reportSummaryQuery(request: Request, env: Env): Promise<Response> {
+  const principal = await requireRole(request, env, ["admin", "operator"]); const input = await parseJson<{ definition?: unknown; summary?: unknown }>(request);
+  const run = await runReportDefinition(requireDatabase(env), principal, input.definition, { value: input.summary });
+  return response({ state: run.state, pausedReasons: run.pausedReasons, warnings: run.warnings, resolvedPeriod: run.resolvedPeriod, summary: run.summary ?? null });
 }
 export async function leaderboardReport(request: Request, env: Env): Promise<Response> {
   await requireRole(request, env, ["admin", "operator"]); const url = new URL(request.url); const filters = reportFilters(url); const detail = reportDetail(url); const sort = url.searchParams.get("sort") ?? "regular-desc";

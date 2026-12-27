@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { evaluateAttendance, type AttendanceRule, type PolicyMeeting } from "../apps/api/src/attendance-policy.ts";
 import { labelSetResult, reportColumnCsvLabel, reportHasLabelSets } from "../apps/api/src/report-builder.ts";
-import { csvRate, labelPolicySentence, labelPolicyText, labelRateTip, labelSetKeys, leaderboardTip, memberOverallExplanation, memberPolicyExplanation, otherExcusedChoiceExample, overallRateTip, percentageExample, policyExampleLine, policyRuleText, preciseRate, rateText, statusTone, targetText, weeklyExample, weightNote, weightsTip } from "../packages/shared/src/attendance-label-sets.ts";
+import { csvRate, labelPolicySentence, labelPolicyText, labelRateTip, labelSetKeys, memberOverallExplanation, memberPolicyExplanation, otherExcusedChoiceExample, overallRateTip, percentageExample, policyExampleLine, policyRuleText, preciseRate, rateText, statusTone, targetText, weeklyExample, weightNote, weightsTip } from "../packages/shared/src/attendance-label-sets.ts";
 
 test("rates round to one decimal and read as people and spreadsheets expect", () => {
   assert.equal(preciseRate(14, 16), 87.5);
@@ -57,10 +57,6 @@ test("policy summaries and worked examples use the policy's own target and excus
   assert.equal(policyExampleLine(outreach), "Example: 2 meetings attended this week → Met. Before the week ends, fewer than 2 → In progress.");
   assert.match(policyRuleText(robotics), /minus excused meetings, which this policy leaves out\. Meeting weights apply/);
   assert.match(policyRuleText(build), /including excused meetings, which this policy counts as missed/);
-  assert.equal(leaderboardTip().title, "Ranked by Overall rate");
-  const ranked = leaderboardTip({ name: "Test Robotics Class", policy: robotics });
-  assert.equal(ranked.definition, "One label is chosen, so members are ranked by Test Robotics Class's Attendance rate: meetings attended ÷ meetings counted, with excused meetings left out under this policy.");
-  assert.equal(ranked.switchHint, "Choose All labels to rank by Overall rate again.");
 });
 
 test("a member's own rates are explained step by step with plain counts and the weighted result", () => {

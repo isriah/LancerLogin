@@ -30,7 +30,7 @@
     <li>Integration secrets are encrypted with AES-256-GCM using an installation-specific key and are never returned to the browser.</li>
     <li>Pairing codes and kiosk credentials are stored only as hashes.</li>
     <li>Meeting attendance windows cannot overlap, so each scan matches at most one meeting.</li>
-    <li>Raspberry Pi kiosks accept six fixed, kiosk-specific commands from the dashboard and never a shell command or arbitrary argument. A web kiosk takes only <strong>Reload display</strong> and <strong>Reset settings PIN</strong>.</li>
+    <li>Raspberry Pi kiosks accept seven fixed, kiosk-specific commands from the dashboard and never a shell command or arbitrary argument. A web kiosk takes only <strong>Reload display</strong> and <strong>Reset settings PIN</strong>.</li>
     <li>Kiosk maintenance is available only on the kiosk's own screen, behind a local settings PIN, rate-limited on a Raspberry Pi. On a web kiosk the pairing lives in the browser and that PIN is only a screen lock, so pair web kiosks only on devices your team controls.</li>
     <li>Member PINs are stored only as salted hashes, and one-time Discord kiosk codes only as hashes that expire after 2 minutes. A paired kiosk is trusted to record scans it checked offline and to set or reset member PINs.</li>
     <li>A scan that matches a member recorded at a different kiosk less than 30 seconds apart is refused, and the member is asked to scan again.</li>

@@ -114,12 +114,12 @@ async function recordAttendance(db: D1Database, input: { eventId?: string; membe
   return response({ accepted: recorded, duplicate: !recorded, eventId: input.eventId, action: transition.action, attendanceClosesAt: window.closesAt, meeting: { id: meeting.id, title: meeting.title }, member: memberView, ...(recorded && notices.length ? { notices } : {}) }, 202);
 }
 /**
- * /checkin and /checkout from Discord: the meeting whose attendance is open now, recorded at the interaction's time with
+ * /checkin and /checkout from Discord, or a button for `meetingId`: that meeting, or the one whose attendance is open now, recorded at the interaction's time with
  * via 'discord'. The interaction ID is the event ID, so Discord's retries are duplicates. Throws HttpError for refusals.
  */
-export async function discordAttendance(db: D1Database, memberId: string, action: AttendanceAction, interactionId: string, code: string | undefined): Promise<{ accepted: boolean; duplicate: boolean; action: AttendanceAction; meeting?: { id: string; title: string }; occurredAt: string }> {
+export async function discordAttendance(db: D1Database, memberId: string, action: AttendanceAction, interactionId: string, code: string | undefined, meetingId?: string): Promise<{ accepted: boolean; duplicate: boolean; action: AttendanceAction; meeting?: { id: string; title: string }; occurredAt: string }> {
   const occurredAt = new Date().toISOString();
-  const result = await (await recordAttendance(db, { eventId: `discord:${interactionId}`, memberId, occurredAt, desiredAction: action }, "manual", undefined, undefined, { code })).json() as { accepted: boolean; duplicate: boolean; action: AttendanceAction; meeting?: { id: string; title: string } };
+  const result = await (await recordAttendance(db, { eventId: `discord:${interactionId}`, memberId, occurredAt, desiredAction: action, ...(meetingId ? { meetingId } : {}) }, "manual", undefined, undefined, { code })).json() as { accepted: boolean; duplicate: boolean; action: AttendanceAction; meeting?: { id: string; title: string } };
   return { ...result, occurredAt };
 }
 export async function kioskAttendance(request: Request, env: Env, context?: WorkerContext): Promise<Response> {

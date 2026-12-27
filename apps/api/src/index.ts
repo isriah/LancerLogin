@@ -31,6 +31,7 @@ import { discordCalendar, retryDiscordCalendarOperations, syncAllDiscordCalendar
 import { checkDiscordCommands, reconcileDiscordCommands, startDiscordVerification } from "./worker/discord-commands.ts";
 import { discordContests, discordMissing, resolveDiscordContest } from "./worker/discord-contests.ts";
 import { discordInteraction } from "./worker/discord-interaction.ts";
+import { postDiscordCheckInMessage } from "./worker/discord-check-in-message.ts";
 import { discordKioskStatus } from "./worker/discord-kiosk-status.ts";
 import { discordLabelAdvance, discordLabelDirection, discordLabelJobStatus, discordLabelRetry, discordTwoWayConfirm, discordTwoWayPreview, discordUnmatchedRoleMembers } from "./worker/discord-label-jobs.ts";
 import { discordGuildRoles, discordLabelApply, discordLabelApplyAll, discordLabelLink, discordLabelMappings, discordLabelPreview, discordLabelPreviewAll, discordLabelUnlink, discordLabelsFromRoles } from "./worker/discord-labels.ts";
@@ -47,7 +48,9 @@ import { bulkDeleteMeetings, deleteMeetingData, deletedMeetingsWithData, deleteM
 import { bulkMemberStatus, manageMember, memberHistory, members } from "./worker/members.ts";
 import { apiModules, moduleRouteContext, privateModuleResponse } from "./worker/module-runtime.ts";
 import { branding, privacySettings } from "./worker/organization.ts";
-import { attendanceExport, attendanceReport, customReportQuery, leaderboardReport, manageSavedReport, moduleReportBaseline, reportCatalog, reportCsvExport, reportDetailCsvExport, savedReportTabs, savedReports } from "./worker/reports.ts";
+import { reportActivity } from "./worker/report-activity.ts";
+import { reportDashboard } from "./worker/report-dashboard.ts";
+import { attendanceExport, attendanceReport, customReportQuery, leaderboardReport, manageSavedReport, moduleReportBaseline, reportCatalog, reportCsvExport, reportDetailCsvExport, reportSummaryQuery, savedReportTabs, savedReports } from "./worker/reports.ts";
 import { deleteData, restoreData, restoreSessions } from "./worker/restore.ts";
 import { platformScheduler, registeredPlatformSchedulerJobs, runSchedulerPass, schedulerPokesFor } from "./worker/scheduler.ts";
 import { bootstrap, cancelWebUpdateRoute, discoverRelease, moduleAssignments, moduleInterfaceGrants, modulePlatform, moduleSetup, pluginManagement, recheckSetup, repositoryFiles, setupStatus, updateChannel, updateCredential, updateInfo, webUpdates } from "./worker/setup.ts";
@@ -208,6 +211,7 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     else if (url.pathname === "/meetings/deleted-with-data" && request.method === "GET") result = await deletedMeetingsWithData(request, env);
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "GET") result = await meetingDetail(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+\/discord-code$/.test(url.pathname) && (request.method === "GET" || request.method === "POST")) result = await meetingDiscordCode(request, env, decodeURIComponent(url.pathname.split("/")[2]));
+    else if (/^\/meetings\/[^/]+\/discord-message$/.test(url.pathname) && request.method === "POST") result = await postDiscordCheckInMessage(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+\/impact$/.test(url.pathname) && request.method === "POST") result = await meetingImpact(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "PATCH") result = await updateMeeting(request, env, decodeURIComponent(url.pathname.split("/")[2]));
     else if (/^\/meetings\/[^/]+$/.test(url.pathname) && request.method === "DELETE") result = await deleteMeetings(request, env, decodeURIComponent(url.pathname.split("/")[2]));
@@ -222,8 +226,12 @@ const worker = { async fetch(request: Request, env: Env, context?: WorkerContext
     else if (url.pathname === "/reports/views" && ["GET", "POST"].includes(request.method)) result = await savedReports(request, env);
     else if (/^\/reports\/views\/[^/]+$/.test(url.pathname) && ["PATCH", "DELETE"].includes(request.method)) result = await manageSavedReport(request, env, decodeURIComponent(url.pathname.split("/")[3]));
     else if (url.pathname === "/reports/tabs" && request.method === "PUT") result = await savedReportTabs(request, env);
+    else if (url.pathname === "/reports/dashboard" && ["GET", "PUT", "DELETE"].includes(request.method)) result = await reportDashboard(request, env, "personal");
+    else if (url.pathname === "/reports/dashboard/team" && ["PUT", "DELETE"].includes(request.method)) result = await reportDashboard(request, env, "team");
+    else if (url.pathname === "/reports/activity" && request.method === "GET") result = await reportActivity(request, env);
     else if (url.pathname === "/reports/leaderboard" && request.method === "GET") result = await leaderboardReport(request, env);
     else if (url.pathname === "/reports/query" && request.method === "POST") result = await customReportQuery(request, env);
+    else if (url.pathname === "/reports/summary" && request.method === "POST") result = await reportSummaryQuery(request, env);
     else if (url.pathname === "/reports/attendance" && request.method === "GET") result = await attendanceReport(request, env);
     else if (url.pathname === "/exports/report.csv" && request.method === "POST") result = await reportCsvExport(request, env);
     else if (url.pathname === "/exports/report-detail.csv" && request.method === "POST") result = await reportDetailCsvExport(request, env);

@@ -13,6 +13,7 @@ const labels: Record<string, string> = {
   "attendance.discord-channel": "Discord channel management",
   "attendance.discord-notices": "Attendance notices",
   "attendance.discord-anomalies": "Attendance anomaly reports",
+  "attendance.discord-check-in": "Discord check-in messages",
   "attendance.discord-label-roles": "Discord label role sync",
   // Installed modules name their own jobs in their manifests.
   ...Object.fromEntries(bundledModuleRegistry.modules.flatMap((module) => module.jobs.flatMap((job) => job.label ? [[job.id, job.label]] : []))),

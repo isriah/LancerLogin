@@ -38,6 +38,11 @@ export function omitContestResubmissionFields(backup: any) {
   const extracted = extractedModuleOwnership(backup.scope, backup.schemaVersion);
   if (backup.ownership?.modules) for (const module of extracted) if (!backup.ownership.modules.some((item: { id: string }) => item.id === module.id)) backup.ownership.modules.push(module);
   if (backup.tables) for (const table of extractedModuleTables(backup.scope, backup.schemaVersion)) backup.tables[table] ??= [];
+  // Reports dashboards travel in entire-installation backups from schema 59 (migration 0124).
+  if (backup.schemaVersion < 59) {
+    if (backup.tables) delete backup.tables.report_dashboards;
+    if (Array.isArray(backup.ownership?.core?.tables)) backup.ownership.core.tables = backup.ownership.core.tables.filter((table: string) => table !== "report_dashboards");
+  }
   // The attendance report's options travel in entire-installation backups from schema 58 (migration 0116).
   if (backup.schemaVersion < 58) {
     for (const row of backup.tables?.organization_settings ?? []) delete row.discord_report_options;

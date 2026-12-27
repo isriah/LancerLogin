@@ -148,7 +148,9 @@ test("Outreach-only reports expose member, activity, entry, and supported-team d
   await page.goto("/reports");
   await expect(page.getByRole("heading", { level: 1, name: "Reports" })).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: "Build a report" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Overview", exact: true })).toHaveCount(0);
+  // The dashboard works without Attendance: it starts with a total from each other module.
+  await expect(page.getByRole("button", { name: "Overview", exact: true })).toBeVisible();
+  await expect(page.locator(".dashboard-widget h2")).toHaveText(["Total outreach hours"]);
   for (const name of ["Members", "Outreach activities", "Outreach entries", "Supported teams"]) await expect(page.getByRole("heading", { level: 3, name, exact: true })).toBeVisible();
   await expect(page.locator(".report-dataset-cards article")).toHaveCount(4);
 

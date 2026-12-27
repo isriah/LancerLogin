@@ -138,7 +138,9 @@ export function validateModuleConfiguration(value: unknown, keepEnabled: readonl
   return { enabled: [...value.enabled] as string[], revision: Number(value.revision), confirmDisable: confirmations as ModuleConfiguration["confirmDisable"] };
 }
 
-export async function configureModulePlatform(db: ModuleDatabase, actorUserId: string, value: unknown, calendarRemovalTargets: { google_calendar?: string | null; discord?: string | null } = {}) {
+const declaresNoSetup = (moduleId: string) => bundledModuleRegistry.get(moduleId)?.setup.steps.length === 0;
+
+export async function configureModulePlatform(db: ModuleDatabase, actorUserId: string, value: unknown, calendarRemovalTargets: { google_calendar?: string | null; discord?: string | null } = {}, withoutSetup = declaresNoSetup) {
   const current = await readModulePlatformSnapshot(db, actorUserId, { unregistered: "omit" });
   const input = validateModuleConfiguration(value, current.modules.filter((module) => module.unavailable && module.enabled).map((module) => module.id));
   if (input.enabled.some((moduleId) => !current.modules.some((module) => module.id === moduleId))) throw new HttpError(409, "A selected module is still being set up. Reload and try again.");
@@ -154,7 +156,9 @@ export async function configureModulePlatform(db: ModuleDatabase, actorUserId: s
     const generation = disabling || fresh ? module.generation + 1 : module.generation;
     if (!integer(generation, 1)) throw new HttpError(409, "Module authority is exhausted");
     const phase: ModuleLifecyclePhase = enable ? "enabled" : disabling ? "retained" : module.phase;
-    return { module, enable, disabling, fresh, firstEnable, generation, phase };
+    // A module that declares no setup steps has nothing left to finish, so turning it on makes it ready.
+    const ready = enable && withoutSetup(module.id);
+    return { module, enable, disabling, fresh, firstEnable, generation, phase, ready };
   });
   const attendance = transitions.find((item) => item.module.id === "attendance")!;
   const disablingAttendance = attendance.disabling;
@@ -200,14 +204,14 @@ export async function configureModulePlatform(db: ModuleDatabase, actorUserId: s
     db.prepare(`UPDATE platform_module_administration_epochs SET revision=? WHERE installation_id=? AND revision=?
       AND EXISTS(SELECT 1 FROM platform_module_administration a WHERE a.installation_id=platform_module_administration_epochs.installation_id AND a.revision=?)`)
       .bind(input.revision + 1, installationId, input.revision, input.revision + 1),
-    ...transitions.flatMap(({ module, enable, disabling, fresh, generation, phase }) => [
+    ...transitions.flatMap(({ module, enable, disabling, fresh, generation, phase, ready }) => [
       db.prepare(`UPDATE platform_modules SET phase=?,generation=?,disabled_at=?,delete_after=?,
-        setup_complete=CASE WHEN ? THEN 0 ELSE setup_complete END,
+        setup_complete=CASE WHEN ? THEN 1 WHEN ? THEN 0 ELSE setup_complete END,
         deletion_cursor=CASE WHEN ? THEN 0 ELSE deletion_cursor END,cleanup_failure=NULL
         WHERE installation_id=? AND module_id=? AND generation=? AND phase=?
         AND ${module.id === "attendance" && disabling ? `NOT ${attendanceWorkPending}` : "1=1"}
         AND EXISTS(SELECT 1 FROM platform_module_administration a JOIN platform_module_administration_epochs e ON e.installation_id=a.installation_id AND e.revision=a.revision WHERE a.installation_id=platform_modules.installation_id AND a.revision=?)`)
-        .bind(phase, generation, enable ? null : disabling ? now : module.deletion.disabledAt, enable ? null : disabling ? deleteAfter : module.deletion.deleteAfter, fresh ? 1 : 0, fresh ? 1 : 0, installationId, module.id, module.generation, module.phase, input.revision + 1),
+        .bind(phase, generation, enable ? null : disabling ? now : module.deletion.disabledAt, enable ? null : disabling ? deleteAfter : module.deletion.deleteAfter, ready ? 1 : 0, fresh ? 1 : 0, fresh ? 1 : 0, installationId, module.id, module.generation, module.phase, input.revision + 1),
       db.prepare(`UPDATE platform_module_epochs SET generation=? WHERE installation_id=? AND module_id=? AND generation=?
         AND EXISTS(SELECT 1 FROM platform_modules m WHERE m.installation_id=platform_module_epochs.installation_id AND m.module_id=platform_module_epochs.module_id AND m.generation=?)`)
         .bind(generation, installationId, module.id, module.generation, generation),

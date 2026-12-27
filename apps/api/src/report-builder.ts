@@ -11,6 +11,7 @@ export type ReportPeriod =
   | { type: "current_month" }
   | { type: "last_month" }
   | { type: "current_year" }
+  | { type: "upcoming" }
   | { type: "fixed"; from: string; to: string };
 export type LegacyReportColumnKey =
   | "member" | "member_id" | "email" | "discord_id" | "active_status" | "current_labels" | "attendance_required_from"
@@ -39,8 +40,8 @@ export type ReportDefinitionV1 = ReportDefinitionBase & {
 export type ReportDefinitionV2 = ReportDefinitionBase & { version: 2; dataset: string; groupBy: string[] };
 export type ReportDefinition = ReportDefinitionV1 | ReportDefinitionV2;
 export type NormalizedReportDefinition = ReportDefinitionV2;
-/** `exportText` is the CSV value when it differs from the text shown, such as 87.5 for "87.5%"; `status` is a policy status shown as a pill. */
-export type ReportCell = { text: string; sortValue: string | number | null; dates?: string[]; empty?: boolean; unavailable?: boolean; explanation?: string; exportText?: string; status?: string };
+/** `exportText` is the CSV value when it differs from the text shown, such as 87.5 for "87.5%"; `status` is a policy status shown as a pill. `minutes` is a duration's exact value when the column shows rounded hours, so totals don't add up rounding. */
+export type ReportCell = { text: string; sortValue: string | number | null; dates?: string[]; minutes?: number; empty?: boolean; unavailable?: boolean; explanation?: string; exportText?: string; status?: string };
 export type ReportResultRow = { id: string; label: string; href?: string; member?: { id: string; memberId: string; name: string }; cells: Record<string, ReportCell> };
 export type ReportColumnCatalogItem = { key: string; label: string; group: string; sortable: boolean; filterKind: "text" | "number"; requiresLabel?: boolean; durationUnits?: readonly ReportDurationUnit[]; defaultDurationUnit?: ReportDurationUnit; datasets: string[] };
 
@@ -175,7 +176,7 @@ const isDate = (value: unknown): value is string => {
 const columnId = (column: ReportColumn) => `${column.key}${column.labelId ? `:${column.labelId}` : ""}`;
 export { columnId as reportColumnId };
 
-function parseColumn(value: unknown, dataset: ReportDatasetDefinition, legacy: boolean, knownLabels: Set<string>, allowMissingLabels: boolean, warnings: string[]): ReportColumn | undefined {
+export function parseReportColumn(value: unknown, dataset: ReportDatasetDefinition, legacy: boolean, knownLabels: Set<string>, allowMissingLabels: boolean, warnings: string[]): ReportColumn | undefined {
   if (!value || typeof value !== "object") return;
   const candidate = value as { key?: unknown; labelId?: unknown; unit?: unknown };
   if (typeof candidate.key !== "string") return;
@@ -207,6 +208,7 @@ export function validateReportDefinition(value: unknown, labels: PolicyLabel[], 
   if (!dataset) errors.push("Choose an available report dataset.");
   let period: ReportPeriod | undefined;
   if (input.period?.type === "all" || input.period?.type === "current_month" || input.period?.type === "last_month" || input.period?.type === "current_year") period = { type: input.period.type };
+  else if (input.period?.type === "upcoming" && dataset?.upcoming) period = { type: "upcoming" };
   // Only a combined Members report stores which module's baseline it uses; other datasets always use their owner's.
   else if (input.period?.type === "baseline" && (input.period.module === undefined || typeof input.period.module === "string" && reportBaselineModuleIds.includes(input.period.module))) period = input.period.module !== undefined && dataset?.id === combinedMemberDataset.id ? { type: "baseline", module: input.period.module } : { type: "baseline" };
   else if (input.period?.type === "last_days" && [7, 30, 60, 90].includes(Number(input.period.days))) period = { type: "last_days", days: Number(input.period.days) as 7 | 30 | 60 | 90 };
@@ -231,15 +233,15 @@ export function validateReportDefinition(value: unknown, labels: PolicyLabel[], 
     for (const id of ids) if (!known.has(id)) { if (allowMissingLabels) warnings.push(`A report filter references ${article(filter.optionLabel)} ${filter.optionLabel} that is no longer available.`); else errors.push(`A report filter references an unknown ${filter.optionLabel}.`); }
     moduleFilterSelections[filter.selectionKey] = ids; moduleFilterSelections[filter.matchKey] = match;
   }
-  const columns = dataset && Array.isArray(input.columns) ? input.columns.map((item) => parseColumn(item, dataset, legacy, knownLabels, allowMissingLabels, warnings)).filter((item): item is ReportColumn => Boolean(item)) : [];
+  const columns = dataset && Array.isArray(input.columns) ? input.columns.map((item) => parseReportColumn(item, dataset, legacy, knownLabels, allowMissingLabels, warnings)).filter((item): item is ReportColumn => Boolean(item)) : [];
   if (!dataset || !Array.isArray(input.columns) || columns.length !== input.columns.length || columns.length < 1 || columns.length > 32 || columns[0]?.key !== dataset.defaultColumns[0] || columns.slice(1).some((column) => column.key === dataset.defaultColumns[0]) || new Set(columns.map(columnId)).size !== columns.length) errors.push(`Report columns are invalid and must begin with ${dataset?.fields.find((field) => field.id === dataset.defaultColumns[0])?.label ?? "the dataset identity"}.`);
-  const requestedSortColumn = dataset ? parseColumn(input.sort?.column, dataset, legacy, knownLabels, allowMissingLabels, warnings) : undefined; const sortColumn = requestedSortColumn ? columns.find((column) => columnId(column) === columnId(requestedSortColumn)) : undefined; const direction = input.sort?.direction;
+  const requestedSortColumn = dataset ? parseReportColumn(input.sort?.column, dataset, legacy, knownLabels, allowMissingLabels, warnings) : undefined; const sortColumn = requestedSortColumn ? columns.find((column) => columnId(column) === columnId(requestedSortColumn)) : undefined; const direction = input.sort?.direction;
   if (!sortColumn || !["asc", "desc"].includes(String(direction)) || !fields.get(sortColumn.key)?.sortable) errors.push("Choose a visible sortable report column.");
   const rawColumnFilters = input.columnFilters ?? [];
   const columnFilters = Array.isArray(rawColumnFilters) ? rawColumnFilters.flatMap((value): ReportColumnFilter[] => {
     if (!value || typeof value !== "object") return [];
     const candidate = value as Partial<ReportColumnFilter>;
-    const column = dataset ? parseColumn(candidate.column, dataset, legacy, knownLabels, allowMissingLabels, warnings) : undefined;
+    const column = dataset ? parseReportColumn(candidate.column, dataset, legacy, knownLabels, allowMissingLabels, warnings) : undefined;
     // A filter may name a dataset field that isn't displayed; one on a displayed column uses that column's unit.
     const visibleColumn = column ? columns.find((visible) => columnId(visible) === columnId(column)) ?? column : undefined;
     const item = visibleColumn ? fields.get(visibleColumn.key) : undefined;
@@ -267,6 +269,7 @@ export function resolveReportPeriod(period: ReportPeriod, today: string, baselin
   const name = moduleLabel ? `${moduleLabel} reporting start date (operational baseline)` : "operational reporting baseline";
   if (period.type === "baseline") return !baseline ? { warning: `The ${name} is not configured.` } : baseline > today ? { from: baseline, to: today, warning: `The ${name} (${baseline}) is after today, so this period has no records yet. Choose another period.` } : { from: baseline, to: today };
   if (period.type === "last_days") return { from: shiftDate(today, 1 - period.days), to: today };
+  if (period.type === "upcoming") return { from: today, to: "9999-12-31" };
   if (period.type === "current_month") return { from: today.slice(0, 7) + "-01", to: today };
   // The whole previous calendar month: the day before this month's first day, back to that month's first day.
   if (period.type === "last_month") { const to = shiftDate(today.slice(0, 7) + "-01", -1); return { from: to.slice(0, 7) + "-01", to }; }
@@ -309,7 +312,7 @@ export function formatReportCellForColumn(column: ReportColumn, cell: ReportCell
   if (column.unit === "hours_minutes") return { ...cell, text: formatHoursMinutes(cell.sortValue) };
   if (column.unit !== "hours") return cell;
   const roundedHours = Math.round(cell.sortValue / 60 * 100) / 100;
-  return { ...cell, text: roundedHours.toFixed(2), sortValue: roundedHours };
+  return { ...cell, text: roundedHours.toFixed(2), sortValue: roundedHours, minutes: cell.sortValue };
 }
 
 export function buildReportRows(input: { definition: ReportDefinition; official: PolicyMemberResult[]; period: PolicyMemberResult[]; meetings: PolicyMeeting[]; labels: PolicyLabel[]; rules: AttendanceRule[]; timeZone: string; from?: string; to?: string }): ReportResultRow[] {

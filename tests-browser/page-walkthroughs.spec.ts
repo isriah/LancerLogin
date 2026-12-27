@@ -9,7 +9,7 @@ type Story = { pageId: PageId; path: string; welcome: string; finish: string; st
 const stories: Story[] = [
   { pageId: "roster", path: "/roster", welcome: "Get to know your roster", finish: "You're ready to work with the roster", steps: 5, root: '[data-walkthrough-page="roster"]' },
   { pageId: "member", path: "/roster/A-101", welcome: "Understand this member", finish: "You're ready to review a member", steps: 5, root: '[data-walkthrough-page="member"]' },
-  { pageId: "reports", path: "/reports", welcome: "Turn attendance into answers", finish: "You're ready to explore reports", steps: 6, root: '[data-walkthrough-page="reports"]' },
+  { pageId: "reports", path: "/reports", welcome: "Turn attendance into answers", finish: "You're ready to explore reports", steps: 5, root: '[data-walkthrough-page="reports"]' },
   { pageId: "meeting", path: "/meetings/active-meeting", welcome: "Manage this meeting's attendance", finish: "You're ready to manage a meeting", steps: 7, root: '[data-walkthrough-page="meeting"]' },
   { pageId: "kiosks", path: "/kiosks", welcome: "Understand kiosk health", finish: "You're ready to monitor kiosks", steps: 11, root: '[data-walkthrough-page="kiosks"]' },
 ];
@@ -40,7 +40,7 @@ for (const viewport of [{ width: 1280, height: 900, theme: "light" }, { width: 3
       await walkthroughAccount(page, story.pageId, state);
       const writes: string[] = [];
       page.on("request", (request) => {
-        if (["POST", "PATCH", "DELETE"].includes(request.method()) && !request.url().includes("/auth/walkthroughs/")) writes.push(request.url());
+        if (["POST", "PATCH", "DELETE"].includes(request.method()) && !/\/auth\/walkthroughs\/|\/reports\/(?:query|summary)$/.test(request.url())) writes.push(request.url());
       });
 
       await page.goto(story.path);
@@ -214,7 +214,7 @@ for (const view of [{ width: 1280, height: 900, theme: "light" }, { width: 390, 
     const writes: string[] = [];
     page.on("request", (request) => { if (["POST", "PATCH", "PUT", "DELETE"].includes(request.method()) && !request.url().includes("/auth/walkthroughs/")) writes.push(request.url()); });
     await page.goto("/kiosks");
-    await expect(page.getByText("Example kiosk", { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 3, name: "Example kiosk", exact: true })).toBeVisible();
     await expect(page.getByText(/Example kiosk for this walkthrough/)).toBeVisible();
     // The example reports the release this dashboard runs, never invented version numbers.
     const { version } = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };

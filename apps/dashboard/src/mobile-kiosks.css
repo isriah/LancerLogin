@@ -5,7 +5,6 @@
 .kiosk-management-section .kiosk-authentication-form { margin-top: 0; }
 /* The card's action row owns the spacing: `.app a.ui-button` resets link margins, so a margin on the link is lost. */
 .kiosk-card-actions, .kiosk-update-action { margin-block: var(--space-3); }
-/* Side by side on wider screens: a long kiosk name wraps inside the enrollment button instead of pushing Manage kiosk down. */
 .kiosk-card-actions { display: flex; align-items: flex-start; gap: var(--space-2); }
 .kiosk-enrollment-action { display: grid; flex: 0 1 auto; gap: var(--space-1); min-width: 0; }
 .app .kiosk-card-actions > .kiosk-manage-link { flex: none; }
@@ -16,8 +15,19 @@
 .kiosk-debug-tools-heading p { margin-top: var(--space-1); color: var(--ui-text-muted); font-size: var(--text-small); }
 .kiosk-debug-panels { display: grid; gap: var(--space-4); min-width: 0; }
 .kiosk-debug-panels .panel-heading h3 { margin: 0; }
-.app .kiosk-device-row button.kiosk-edit-button { display: inline-flex; justify-content: center; align-items: center; padding: 0; min-height: var(--control-min-block-size); }
-.app .kiosk-device-row button.kiosk-edit-button svg { display: block; margin: 0; flex: none; }
+.app .kiosk-selected-heading button.kiosk-edit-button { display: inline-flex; justify-content: center; align-items: center; padding: 0; min-height: var(--control-min-block-size); }
+.app .kiosk-selected-heading button.kiosk-edit-button svg { display: block; margin: 0; flex: none; }
+/* The selected kiosk's details and actions share one named panel, so they do not read as belonging to the card above. */
+.kiosk-selected-panel { min-width: 0; padding: var(--space-4); border: 1px solid var(--ui-border); border-radius: var(--radius-card); background: var(--ui-surface-subtle); }
+.kiosk-selected-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-3); }
+.kiosk-selected-heading h3 { min-width: 0; margin: 0; font-size: var(--text-section-heading); overflow-wrap: anywhere; }
+.kiosk-selected-panel > .kiosk-rename-form { padding: 0 0 var(--space-3); }
+.kiosk-selected-panel > .kiosk-card-actions:last-child { margin-bottom: 0; }
+@media (min-width: 761px) {
+  .kiosk-selected-panel > .kiosk-summary { grid-template-columns: repeat(auto-fit,minmax(11rem,1fr)); gap: var(--space-4); padding-block: var(--space-4); border-block: 1px solid var(--ui-border); }
+  .kiosk-selected-panel > .kiosk-summary > div { grid-template-columns: minmax(0,1fr); gap: var(--space-1); align-content: start; padding: 0; border-bottom: 0; }
+  .kiosk-selected-panel > .kiosk-summary dd { justify-items: start; text-align: left; }
+}
 @media (max-width: 760px) {
   .kiosk-diagnostics dt, .kiosk-diagnostics dd { font-size: var(--text-small); }
   .kiosk-diagnostics dd { overflow-wrap: anywhere; }
@@ -28,8 +38,6 @@
 .fingerprint-sharing-page .kiosk-actions { display: flex; align-items: center; flex-wrap: wrap; }
 .fingerprint-sharing-page .kiosk-actions button { width: auto; }
 /* Enrollment starts from the selected kiosk's action row; the modal follows the shared dialog tokens. */
-.kiosk-device-option { display: flex; flex-direction: column; }
-.kiosk-device-option .kiosk-device-row { order: -1; }
 .kiosk-enrollment-dialog { width: min(100%, 36rem); }
 .kiosk-enrollment-members { display: grid; gap: var(--space-2); max-height: 18rem; overflow-y: auto; }
 .kiosk-enrollment-members button { display: flex; justify-content: space-between; gap: var(--space-3); text-align: left; overflow-wrap: anywhere; }

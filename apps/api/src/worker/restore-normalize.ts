@@ -1,3 +1,4 @@
+import { validateDashboardLayout } from "../report-dashboard.ts";
 import { validateInactivePeriods } from "../member-participation.ts";
 import { removedWalkthroughPages, validWalkthroughProgress } from "../../../../packages/shared/src/walkthrough.ts";
 import { discordCodeBackups } from "../discord-kiosk-codes.ts";
@@ -323,6 +324,13 @@ export function normalizeBackup(value: unknown, scope: BackupScope, excludeModul
       if (!validation.definition || validation.errors.length) throw new HttpError(400, "Backup contains an invalid saved report definition", validation.errors);
     }
   }
+  for (const row of tables.report_dashboards) {
+    if (row.installation_id !== "primary" || row.id !== (row.owner_user_id === null ? "team" : `user:${row.owner_user_id}`) || row.owner_user_id !== null && !tables.users.some((user) => user.id === row.owner_user_id)
+      || row.updated_by !== null && !tables.users.some((user) => user.id === row.updated_by) || !Number.isSafeInteger(row.revision) || Number(row.revision) < 1 || typeof row.updated_at !== "string" || !row.updated_at) throw new HttpError(400, "Backup contains an invalid Reports dashboard");
+    const { layout, errors } = validateDashboardLayout(typeof row.layout_json === "string" ? parseStoredReportDefinition(row.layout_json) : undefined, { stored: true });
+    if (!layout) throw new HttpError(400, "Backup contains an invalid Reports dashboard", errors);
+  }
+  if (new Set(tables.report_dashboards.map((row) => row.id)).size !== tables.report_dashboards.length) throw new HttpError(400, "Backup contains an invalid Reports dashboard");
   // Walkthrough progress on pages of extracted modules whose plugins are not installed is not restored.
   const unavailablePages = unavailableExtractedWalkthroughPages(installedExternalBackupModuleIds);
   if (unavailablePages.size) tables.user_walkthroughs = tables.user_walkthroughs.filter((row) => !unavailablePages.has(String(row.page_id)));

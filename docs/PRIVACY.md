@@ -24,6 +24,8 @@ A member PIN is 4 to 6 digits. The server stores only a salted PBKDF2-SHA256 has
 
 A Discord kiosk code (`/code`) is random, works once and expires after two minutes. The server stores only a SHA-256 hash of it with the member it belongs to, and removes used and expired codes. Codes are checked online only: a kiosk never stores one, never queues one and never sends one twice, and codes are not backed up. Discord itself sees that the member ran the command, as for any command.
 
+**List reactions** in Discord reads, on demand, who reacted to the one message a person chose and shows the names privately to that person. LancerLogin reads no roster data for it and stores nothing. Discord limits it to people with **Manage Messages** unless the server changes that.
+
 A Discord check-in code (**On with a meeting code**, see [Discord check-in](INTEGRATIONS.md#discord-check-in)) is four digits and belongs to one meeting. The server stores the code itself, so that the meeting's page can show it to Admins and Operators while attendance is open, together with each member's count of wrong codes for that meeting. **New code** replaces it and clears those counts. Neither is backed up. Attendance recorded with `/checkin` or `/checkout` is marked **Discord** on the meeting's attendance list.
 
 ### Retired peer fingerprint sharing

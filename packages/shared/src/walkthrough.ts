@@ -16,7 +16,7 @@ export const coreWalkthroughs = {
   },
   reports: {
     version: 1,
-    steps: ["tabs", "filters", "leaderboard", "trend", "report-builder", "report-actions"],
+    steps: ["tabs", "widgets", "customize", "report-builder", "report-actions"],
   },
   meeting: {
     version: 1,
@@ -54,8 +54,8 @@ export function validWalkthroughProgress(value: unknown): value is WalkthroughPr
   const definition = walkthroughs[progress.pageId]!;
   return typeof progress.pageId === "string" && Number.isInteger(progress.version) && progress.version > 0 && progress.version <= definition.version
     && ["not_started", "in_progress", "completed", "dismissed"].includes(progress.status)
-    // Retain saved progress from the removed roster summary and Kiosks simulator steps. Resuming starts at the first step.
-    && (progress.stepId === null ? progress.status !== "in_progress" : (definition.steps as readonly string[]).includes(progress.stepId) || progress.pageId === "roster" && progress.stepId === "summary" || progress.pageId === "kiosks" && progress.stepId === "simulator");
+    // Retain saved progress from the removed roster summary, Kiosks simulator and fixed Reports Overview steps. Resuming starts at the first step.
+    && (progress.stepId === null ? progress.status !== "in_progress" : (definition.steps as readonly string[]).includes(progress.stepId) || progress.pageId === "roster" && progress.stepId === "summary" || progress.pageId === "kiosks" && progress.stepId === "simulator" || progress.pageId === "reports" && ["filters", "leaderboard", "trend"].includes(progress.stepId));
 }
 
 export const initialWalkthroughProgress = (pageId: WalkthroughPage): WalkthroughProgress => ({ pageId, version: walkthroughs[pageId]!.version, status: "not_started", stepId: null });

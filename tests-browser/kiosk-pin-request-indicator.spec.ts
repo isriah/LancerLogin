@@ -218,21 +218,20 @@ for (const width of [375, 800, 1280]) test(`counts on two kiosks fit at ${width}
   await expect(count).toHaveAttribute("title", "3 PIN requests waiting");
   await expectResponsiveFit(page, { controls: ".dashboard-toolbar button, .dashboard-toolbar a, .kiosk-device-row > *" });
 
-  // The kiosk's name is never squeezed until it breaks inside a word: where the row is too narrow for the name, both
-  // pills and the rename button, the count takes its own line under the name.
+  // The kiosk's name is never squeezed until it breaks inside a word: where the row is too narrow for the name and both
+  // pills, the count takes its own line under the name.
   for (const kiosk of ["Test web kiosk A", "Test web kiosk B"]) {
     const option = page.locator(".kiosk-device-option").filter({ has: page.getByRole("button", { name: new RegExp(`^${kiosk}`) }) });
     const layout = await option.evaluate((element) => {
-      const name = element.querySelector<HTMLElement>(".kiosk-device-name strong")!, select = element.querySelector<HTMLElement>(".kiosk-device-select")!, pill = element.querySelector<HTMLElement>(".kiosk-pin-request-count")!, edit = element.querySelector<HTMLElement>(".kiosk-edit-button")!;
+      const name = element.querySelector<HTMLElement>(".kiosk-device-name strong")!, select = element.querySelector<HTMLElement>(".kiosk-device-select")!, pill = element.querySelector<HTMLElement>(".kiosk-pin-request-count")!;
       // A word drawn in more than one piece was broken across lines.
       const text = name.firstChild as Text; const brokenWords: string[] = [];
       for (const match of text.data.matchAll(/\S+/g)) { const range = document.createRange(); range.setStart(text, match.index); range.setEnd(text, match.index + match[0].length); if (range.getClientRects().length > 1) brokenWords.push(match[0]); }
       const box = (item: HTMLElement) => item.getBoundingClientRect();
-      return { tile: box(element).width, brokenWords, pillBelow: box(pill).top >= box(select).bottom - 1, pillBeside: box(pill).left >= box(select).right - 1 && box(pill).right <= box(edit).left + 1 && box(pill).top < box(select).bottom, editOnFirstLine: box(edit).top < box(select).bottom && box(edit).left >= box(select).right - 1, pillInside: box(pill).left >= box(element).left && box(pill).right <= box(element).right + 1, rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize) };
+      return { tile: box(element).width, brokenWords, pillBelow: box(pill).top >= box(select).bottom - 1, pillBeside: box(pill).left >= box(select).right - 1 && box(pill).top < box(select).bottom, pillInside: box(pill).left >= box(element).left && box(pill).right <= box(element).right + 1, rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize) };
     });
     expect(layout.brokenWords, `${kiosk} at ${width}: ${JSON.stringify(layout)}`).toEqual([]);
     expect(layout.pillInside).toBe(true);
-    expect(layout.editOnFirstLine).toBe(true);
     if (layout.tile <= 22 * layout.rootFont) expect(layout.pillBelow).toBe(true); else expect(layout.pillBeside).toBe(true);
     // Three tiles share the list at 800 px, so each is narrow there; one tile has the whole width on a phone.
     if (width !== 1280) expect(layout.pillBelow, JSON.stringify(layout)).toBe(true); else expect(layout.pillBeside, JSON.stringify(layout)).toBe(true);

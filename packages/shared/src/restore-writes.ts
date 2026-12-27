@@ -21,7 +21,7 @@ export const restoreWriteCosts: Readonly<Record<string, number>> = {
   platform_module_assignment_epochs: 2, platform_module_assignment_revisions: 2, platform_module_assignments: 2, platform_module_setup_progress: 2,
   organization_settings: 2, module_report_baselines: 2, user_walkthroughs: 2, users: 5, user_preferences: 2, members: 6, member_labels: 3,
   member_label_changes: 4, discord_label_role_mappings: 3, label_weekly_targets: 3, label_attendance_rules: 5, saved_report_views: 5,
-  saved_report_tabs: 4, meeting_weight_categories: 4, meetings: 7, meeting_audience_labels: 2, meeting_templates: 4, attendance_events: 6,
+  saved_report_tabs: 4, report_dashboards: 2, meeting_weight_categories: 4, meetings: 7, meeting_audience_labels: 2, meeting_templates: 4, attendance_events: 6,
   attendance_corrections: 5, setup_progress: 2, pairing_codes: 3, kiosks: 5, member_pins: 2, encrypted_integrations: 3,
   google_calendar_authorizations: 2, first_credentials: 2, notion_connection: 2, notion_bindings: 2, notion_comment_names: 2, notion_people_settings: 2, google_calendar_event_mappings: 3, google_calendar_operations: 4,
   discord_calendar_event_mappings: 3, discord_calendar_operations: 4, integration_deliveries: 4, integration_state: 2,

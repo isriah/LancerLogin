@@ -8,7 +8,7 @@ import { mockSetupStatus } from "./api-fixtures";
 // the never-answering setup and session routes below never finish, so waiting for them would time out.
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: "ignoreErrors" }); });
 
-const delayedPaths = new Set(["/setup/status", "/auth/session", "/platform/modules", "/admin/members", "/labels", "/admin/attendance/members", "/reports/attendance", "/reports/catalog", "/reports/views", "/reports/leaderboard"]);
+const delayedPaths = new Set(["/setup/status", "/auth/session", "/platform/modules", "/admin/members", "/labels", "/admin/attendance/members", "/reports/attendance", "/reports/catalog", "/reports/views", "/reports/dashboard", "/reports/query", "/reports/summary"]);
 
 async function measure(page: Page, routePath: "/roster" | "/reports", navigate = false) {
   const requests: { path: string; started: number; finished?: number }[] = [];
@@ -26,8 +26,9 @@ async function measure(page: Page, routePath: "/roster" | "/reports", navigate =
   await client.send("Performance.enable");
   if (navigate) await page.getByRole("navigation", { name: "Primary dashboard navigation" }).getByRole("link", { name: "Reports", exact: true }).click();
   else await page.goto(routePath);
-  const table = page.getByRole("table", { name: routePath === "/roster" ? "Roster members" : "Attendance overview" });
-  await expect(table).toContainText("Avery Stone");
+  const table = page.getByRole("table", { name: "Roster members" });
+  const content = routePath === "/roster" ? table : page.getByRole("article", { name: "Below target" });
+  await expect(content).toContainText("Avery Stone");
   if (routePath === "/roster") await expect(page.getByText("Loading attendance rates…", { exact: true })).toHaveCount(0);
   else await expect(page.getByText("Loading overview…", { exact: true })).toHaveCount(0);
   const readyMs = Math.round(performance.now() - start);
@@ -207,14 +208,12 @@ test("the Overview starts at the catalog baseline and does not refetch for late 
   const capabilitiesGate = new Promise<void>((resolve) => { releaseCapabilities = resolve; });
   await page.route("**/integrations/capabilities", async (route) => { await capabilitiesGate; await route.continue(); });
   await page.route("**/reports/catalog", async (route) => { const response = await route.fetch(); await route.fulfill({ json: { ...await response.json(), baseline: "2026-01-01" } }); });
-  await page.route("**/reports/leaderboard*", async (route) => {
-    queries.push(new URL(route.request().url()).search);
-    const response = await route.fetch(); await route.fulfill({ json: { ...await response.json(), baseline: "2026-01-01" } });
-  });
+  await page.route(/\/reports\/(summary|query)$/, async (route) => { if (route.request().method() === "POST") queries.push(route.request().postDataJSON().definition.period.type); await route.continue(); });
   await page.goto("/reports");
-  await expect(page.getByRole("table", { name: "Attendance overview" })).toContainText("Avery Stone");
+  await expect(page.getByRole("article", { name: "Below target" })).toContainText("Avery Stone");
   expect(queries.length).toBeGreaterThan(0);
-  expect(queries.every((query) => new URLSearchParams(query).get("from") === "2026-01-01")).toBe(true);
+  await expect(page.locator(".dashboard-overview")).not.toContainText("Loading");
+  expect([...new Set(queries)].sort()).toEqual(["baseline", "upcoming"]);
   const beforeCapabilities = queries.length;
   const contests = page.waitForResponse("**/discord/contests");
   releaseCapabilities();
@@ -222,18 +221,18 @@ test("the Overview starts at the catalog baseline and does not refetch for late 
   expect(queries).toHaveLength(beforeCapabilities);
 });
 
-test("contest failure keeps attendance visible and a filter change retries contest review", async ({ page }) => {
+test("contest failure keeps attendance visible and Try again retries contest review", async ({ page }) => {
   let fail = true;
   await page.route("**/discord/contests", (route) => fail ? route.fulfill({ status: 503, json: { error: "Temporarily unavailable" } }) : route.continue());
   await page.goto("/reports");
-  await expect(page.getByRole("table", { name: "Attendance overview" })).toContainText("Avery Stone");
-  await expect(page.getByText("Contest review unavailable: Temporarily unavailable", { exact: true })).toBeVisible();
+  await expect(page.getByRole("article", { name: "Below target" })).toContainText("Avery Stone");
+  await expect(page.getByText(/Contest review unavailable: Temporarily unavailable/)).toBeVisible();
   fail = false;
   const retry = page.waitForResponse("**/discord/contests");
-  await page.getByLabel("Sort attendance overview").selectOption("first-name");
+  await page.getByRole("button", { name: "Try again" }).click();
   await retry;
-  await expect(page.getByText("Contest review unavailable: Temporarily unavailable", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("table", { name: "Attendance overview" })).toContainText("Avery Stone");
+  await expect(page.getByText(/Contest review unavailable/)).toHaveCount(0);
+  await expect(page.getByRole("article", { name: "Below target" })).toContainText("Avery Stone");
 });
 
 test("Reports initial load retains the Overview under network latency", async ({ page }) => {

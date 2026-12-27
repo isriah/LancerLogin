@@ -17,6 +17,6 @@ export function coreMemberReportFieldDefinitions(): ReportFieldDefinition[] {
   { id: "core.member.email", label: "Email", group: "Roster", kind: "dimension", valueType: "text", sortable: true, filterOperators: reportFilterOperators("text") },
   { id: "core.member.discord-id", label: "Discord ID", group: "Roster", kind: "dimension", valueType: "text", sortable: true, filterOperators: reportFilterOperators("text") },
   { id: "core.member.status", label: "Roster status", group: "Roster", kind: "dimension", valueType: "text", sortable: true, filterOperators: reportFilterOperators("text") },
-  { id: "core.member.labels", label: "Current labels", group: "Roster", kind: "dimension", valueType: "text", sortable: false, filterOperators: reportFilterOperators("text") },
+  { id: "core.member.labels", label: "Current labels", group: "Roster", kind: "dimension", valueType: "text", sortable: false, filterOperators: reportFilterOperators("text"), multiple: true },
 ];
 }

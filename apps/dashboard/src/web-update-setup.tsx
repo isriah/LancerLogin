@@ -199,29 +199,35 @@ function useSetupRecheck(onSetup?: (setup: UpdateSetup) => void) {
   // The Worker reads each part at most so often. retryAt: until when nothing can be read again, counted on this browser's
   // own clock from when the answer arrived (the Worker sends a delay, not a time). throttled: the row whose click read nothing.
   const [retryAt, setRetryAt] = useState<number>(); const [throttled, setThrottled] = useState<string>();
+  // The other checks were read, but the token was not checked again: until when.
+  const [tokenWait, setTokenWait] = useState<number>();
+  useEffect(() => { if (!tokenWait) return; const timer = setTimeout(() => setTokenWait(undefined), Math.max(0, tokenWait - Date.now())); return () => clearTimeout(timer); }, [tokenWait]);
   const flight = useRef(false); const lastCheck = useRef(0);
   const report = useRef(onSetup); report.current = onSetup;
   useEffect(() => { if (!retryAt) return; const timer = setTimeout(() => { setRetryAt(undefined); setThrottled(undefined); }, Math.max(0, retryAt - Date.now())); return () => clearTimeout(timer); }, [retryAt]);
   async function recheck(row?: string) {
     if (flight.current) return;
-    flight.current = true; lastCheck.current = Date.now(); setChecking(true); setCheckError(undefined); setThrottled(undefined);
+    flight.current = true; lastCheck.current = Date.now(); setChecking(true); setCheckError(undefined); setThrottled(undefined); setTokenWait(undefined);
     try {
       const response = await fetch(`${apiBaseUrl}${recheckPath}`, { method: "POST", credentials: "include", cache: "no-store", headers: { "content-type": "application/json" }, body: "{}" });
-      const result = await response.json().catch(() => ({})) as { setup?: UpdateSetup; retryAfterMs?: unknown; throttled?: unknown; code?: string; error?: string };
+      const result = await response.json().catch(() => ({})) as { setup?: UpdateSetup; retryAfterMs?: unknown; tokenRetryAfterMs?: unknown; throttled?: unknown; code?: string; error?: string };
       if (!response.ok || !result.setup) throw new Error(webUpdateError(result.code, result.error ?? "The setup checks could not run. Try again later."));
       report.current?.(result.setup);
       // At most two minutes, whatever the answer says.
-      const wait = typeof result.retryAfterMs === "number" && Number.isFinite(result.retryAfterMs) ? Math.min(Math.max(result.retryAfterMs, 0), 120_000) : 0;
+      const bounded = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, 0), 120_000) : 0;
+      const wait = bounded(result.retryAfterMs); const tokenDelay = bounded(result.tokenRetryAfterMs);
       setRetryAt(wait > 0 ? Date.now() + wait : undefined);
       if (row && result.throttled === true && wait > 0) setThrottled(row);
+      if (row === "token" && tokenDelay > 0) setTokenWait(Date.now() + tokenDelay);
     } catch (cause) { if (row) setCheckError({ row, message: (cause as Error).message }); }
     finally { flight.current = false; setChecking(false); }
   }
-  const time = retryAt ? new Date(retryAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" }) : "";
+  const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+  const time = retryAt ? clock(retryAt) : "";
   /** The Check again button's text: while nothing can be read again, when something can. */
   const label = checking ? "Checking…" : retryAt ? `Check again after ${time}` : "Check again";
   /** Said in the clicked row when its click read nothing. */
-  const throttledText = (row: string) => throttled === row && retryAt ? `GitHub was checked moments ago, so these are the latest results. Check again after ${time}.` : undefined;
+  const throttledText = (row: string) => throttled === row && retryAt ? `GitHub was checked moments ago, so these are the latest results. Check again after ${time}.` : row === "token" && tokenWait ? `The workflow checks were read again, but the token was checked moments ago. Check it again after ${clock(tokenWait)}.` : undefined;
   return { checking, checkError, recheck, lastCheck, waiting: Boolean(retryAt), label, throttledText };
 }
 

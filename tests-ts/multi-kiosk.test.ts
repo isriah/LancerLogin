@@ -265,6 +265,15 @@ test("real SQLite duplicate names fail without consuming the losing pairing code
   assert.equal((await call("/kiosk/pair", { code: key, kioskName: "Side entrance" })).status, 201);
 });
 
+test("the kiosk list runs from the oldest pairing to the newest", async (context) => {
+  const { database, call, pair } = await fixture(context);
+  const newest = await pair("A paired last"); const oldest = await pair("B paired first");
+  const pairedAt = database.sqlite.prepare("UPDATE kiosks SET created_at=? WHERE id=?");
+  pairedAt.run("2026-02-01T00:00:00.000Z", newest.kioskId); pairedAt.run("2026-01-01T00:00:00.000Z", oldest.kioskId);
+  const listed = (await (await call("/admin/kiosks")).json() as { kiosks: Array<{ id: string }> }).kiosks;
+  assert.deepEqual(listed.map((kiosk) => kiosk.id), [oldest.kioskId, newest.kioskId]);
+});
+
 test("real SQLite kiosks retain independent health, commands, scan bindings and retirement", async (context) => {
   const { database, call, pair } = await fixture(context);
   const first = await pair("Front entrance"); const second = await pair("Side entrance");
@@ -1191,7 +1200,7 @@ test("real SQLite installation backups carry member PINs, Require PIN and lockou
 
   const exported = await call("/admin/data/backup?scope=installation"); assert.equal(exported.status, 200, await exported.clone().text());
   const backup = await exported.json() as any;
-  assert.equal(backup.schemaVersion, 58);
+  assert.equal(backup.schemaVersion, 59);
   assert.deepEqual(backup.tables.member_pins, [pin]);
   assert.equal(backup.tables.kiosks[0].require_pin, 1);
   assert.deepEqual([backup.tables.organization_settings[0].pin_lockout_enabled, backup.tables.organization_settings[0].pin_lockout_attempts, backup.tables.organization_settings[0].pin_lockout_minutes], [1, 4, 30]);

@@ -258,6 +258,31 @@ test("a Calendar refresh token past the lifetime Google gave it shows as needing
   assert.equal((await status(expiredEnv)).google_calendar!.reauthorizationRequired, false);
 });
 
+test("a Calendar refresh token Google still accepts past its stored end no longer asks for re-authorization", async (context) => {
+  // An OAuth app moved from Testing to Production: the end stored at authorization passes, but the token keeps working.
+  const db = new Database(); const env = environment(db);
+  await saveCalendar(db, { clientId: "calendar-client", clientSecret: "calendar-secret", refreshToken: "kept-refresh", refreshTokenExpiresAt: new Date(Date.now() - 86_400_000).toISOString(), calendarId: "test-calendar@example.test", calendarLabel: "Test Calendar A" }, true, true);
+  assert.equal((await status(env)).google_calendar!.reauthorizationRequired, true);
+  context.mock.restoreAll();
+  context.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => String(input).startsWith("https://oauth2.googleapis.com/") ? Response.json({ access_token: "synthetic-access" }) : Response.json({ items: [] }));
+  assert.equal((await call(env, "/admin/integrations/google-calendar/calendars", { cookie: await sessionFor("admin", "admin") })).status, 200);
+  const after = (await status(env)).google_calendar!;
+  assert.deepEqual([after.reauthorizationRequired, after.authorized, after.configured, after.calendarName], [false, true, true, "Test Calendar A"]);
+  const row = db.value<{ ciphertext: string; iv: string }>("SELECT ciphertext, iv FROM google_calendar_authorizations")!;
+  const saved = await decryptIntegration(row.ciphertext, row.iv, secret) as Record<string, string>;
+  assert.deepEqual([saved.refreshToken, saved.refreshTokenExpiresAt, saved.calendarId], ["kept-refresh", undefined, "test-calendar@example.test"]);
+
+  // When Google names a new end with its answer, that one is kept.
+  const limited = new Database(); const limitedEnv = environment(limited);
+  await saveCalendar(limited, { clientId: "calendar-client", clientSecret: "calendar-secret", refreshToken: "kept-refresh", refreshTokenExpiresAt: new Date(Date.now() - 86_400_000).toISOString(), calendarId: "test-calendar@example.test" }, true, true);
+  context.mock.restoreAll();
+  context.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => String(input).startsWith("https://oauth2.googleapis.com/") ? Response.json({ access_token: "synthetic-access", refresh_token_expires_in: 3_600 }) : Response.json({ items: [] }));
+  assert.equal((await call(limitedEnv, "/admin/integrations/google-calendar/calendars", { cookie: await sessionFor("admin", "admin") })).status, 200);
+  const next = limited.value<{ ciphertext: string; iv: string }>("SELECT ciphertext, iv FROM google_calendar_authorizations")!;
+  const end = Date.parse((await decryptIntegration(next.ciphertext, next.iv, secret) as Record<string, string>).refreshTokenExpiresAt!);
+  assert.ok(Math.abs(end - (Date.now() + 3_600_000)) < 60_000);
+});
+
 test("Resend errors carry Resend's status and a sanitised one-line message", async (context) => {
   quietErrors(context);
   const db = new Database(); const env = environment(db); await saveIntegration(db, "resend", { apiKey: "re_synthetic", fromEmail: "attendance@example.test" });

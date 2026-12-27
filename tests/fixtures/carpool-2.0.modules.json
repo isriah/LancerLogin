@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "modules": [
+    {
+      "id": "carpool",
+      "source": "https://github.com/isriah/lancerlogin-carpool.git",
+      "commit": "6fcc8d98ce7340bcca65c967b438042a8e3ed742"
+    }
+  ]
+}

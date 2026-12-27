@@ -57,7 +57,7 @@ export async function googleCalendarAccessToken(env: Env, requireVerified = fals
   if (!secret.refreshToken) throw new HttpError(409, "Authorize Google Calendar before selecting a calendar");
   await requireProviderAuthority(env);
   const result = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: secret.clientId, client_secret: secret.clientSecret, refresh_token: secret.refreshToken, grant_type: "refresh_token" }) });
-  const body = await result.json().catch(() => ({})) as { access_token?: string; error?: unknown };
+  const body = await result.json().catch(() => ({})) as { access_token?: string; refresh_token_expires_in?: unknown; error?: unknown };
   if (!result.ok || !body.access_token) {
     if (result.status >= 500 || result.status === 429) throw new GoogleCalendarProviderError(result.status, "Google authorization is temporarily unavailable. LancerLogin will retry automatically.", true, googleCalendarRetryAfter(result));
     // A disabled or blocked OAuth client is fixed in the Google Cloud console, not by re-authorizing, so authorized_at stays.
@@ -66,7 +66,22 @@ export async function googleCalendarAccessToken(env: Env, requireVerified = fals
     if (body.error === "invalid_grant" || result.status === 400 || result.status === 401) await requireDatabase(env).prepare("UPDATE google_calendar_authorizations SET authorized_at = NULL, updated_at = ? WHERE installation_id = 'primary' AND ciphertext = ? AND authorized_at IS NOT NULL").bind(new Date().toISOString(), record.ciphertext).run();
     throw new GoogleCalendarProviderError(result.status, "Google Calendar authorization needs to be renewed. An Admin must authorize Google Calendar again.", false, undefined, true);
   }
-  return { accessToken: body.access_token, secret };
+  return { accessToken: body.access_token, secret: await withoutPassedLifetime(env, record, secret, googleRefreshTokenExpiresAt(body.refresh_token_expires_in)) };
+}
+/**
+ * Google just accepted the refresh token, so an end it has outlived is wrong (an OAuth app that moved from Testing to
+ * Production keeps its tokens). Forget that end, or the card would ask for re-authorization while deliveries succeed;
+ * if Google names a new end with its answer, keep that one. Only for the credentials that were used, and not while an
+ * update holds the installation. A failure to record it never fails the request that got the access token.
+ */
+async function withoutPassedLifetime(env: Env, record: { authorizedAt?: string | null; ciphertext?: string | null }, secret: GoogleCalendarSecret, end?: string): Promise<GoogleCalendarSecret> {
+  if (!record.authorizedAt || !googleCalendarReauthorizationRequired(record, secret)) return secret;
+  const { refreshTokenExpiresAt: _passed, ...rest } = secret; const kept = end ? { ...rest, refreshTokenExpiresAt: end } : rest;
+  try {
+    const sealed = await sealIntegrationSecret(env, kept);
+    await requireDatabase(env).prepare("UPDATE google_calendar_authorizations SET ciphertext = ?, iv = ? WHERE installation_id = 'primary' AND ciphertext = ? AND NOT EXISTS (SELECT 1 FROM web_update_requests WHERE installation_id = 'primary' AND maintenance = 1)").bind(sealed.ciphertext, sealed.iv, record.ciphertext).run();
+  } catch { return secret; }
+  return kept;
 }
 export async function googleCalendarConfiguration(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]); const db = requireDatabase(env);

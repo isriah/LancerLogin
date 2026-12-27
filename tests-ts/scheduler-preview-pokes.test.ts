@@ -52,7 +52,7 @@ test("writes that queue scheduler work still poke it", async (context) => {
   const { call } = await fixture(context);
   const saved = await call("PATCH", "/meetings/test-future", { title: "Test Future Meeting Renamed", startsAt: iso(4, 18), endsAt: iso(4, 20) });
   assert.equal(saved.status, 200, saved.text);
-  assert.deepEqual(saved.poked, ["attendance.google-calendar", "attendance.discord-calendar", "attendance.discord-notices", "attendance.discord-anomalies"]);
+  assert.deepEqual(saved.poked, ["attendance.google-calendar", "attendance.discord-calendar", "attendance.discord-notices", "attendance.discord-anomalies", "attendance.discord-check-in"]);
   const imported = await call("POST", "/meetings/import", { dryRun: false, rows: [{ rowNumber: 2, values: { title: "Test Imported Meeting", date: usDate(iso(9, 18).slice(0, 10)), startTime: "18:00", endTime: "19:00" } }] });
   assert.equal(imported.status, 200, imported.text); assert.ok(imported.poked.includes("attendance.google-calendar"), "a committed import pokes the calendar jobs");
   const preview = await call("POST", "/labels/membership/preview", { changes: [{ memberId: "001", label: "Test Label A", action: "add", effectiveDate: "2026-01-01" }] });

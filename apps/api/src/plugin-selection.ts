@@ -10,7 +10,7 @@
  * raise GitHub's rate limit (see publicGitHub); every request goes to the fixed api.github.com origin, so no credential
  * ever reaches a plugin's own host, and sources on other hosts are never contacted.
  */
-import { WebUpdateError, absentSelectionSha, startedUpdate, maximumReleasePins, type ReleasePin, type WebUpdateEnv } from "./web-updates.ts";
+import { WebUpdateError, absentSelectionSha, installationSlug, startedUpdate, maximumReleasePins, type ReleasePin, type WebUpdateEnv } from "./web-updates.ts";
 import { bundledModuleRegistry, firstPartyModules } from "../../../packages/shared/src/module-platform.ts";
 import { supportedModuleContractVersions } from "../../../packages/shared/src/module-contract.ts";
 import { allowlistFileName, parseAllowlist, sourceAllowed, type AllowedSource, type Allowlist, declaredModuleIds, multipleModulesMessage, parseModuleSource, parseSelectionFile, sameRepository, satisfiesCoreRange, selectionFileName, selectionTracks, serializeSelection, SelectionError, moduleIdPattern, commitPattern, type SelectionDocument, type SelectionEntry, type SelectionFollow } from "../../../packages/shared/src/module-selection.ts";
@@ -60,6 +60,8 @@ export function selectionCredentialState(env: PluginSelectionEnv): { state: Cred
 function selectionToken(env: PluginSelectionEnv): string {
   const { state } = selectionCredentialState(env);
   // A pasted token pending the switch is never used for module commits; they start once the switch is merged.
+  // Without an installation slug this Worker cannot open that pull request, and the Setup card offers no such button.
+  if (state === "missing" && env.githubCredential?.switchPending && !installationSlug(env)) fail(409, "selection_switch_unavailable", "Module changes from the dashboard are not available: the deployment repository still has upgrade-web.yml, and this installation cannot switch to the LancerLogin workflow because it does not know its installation slug. Edit lancerlogin.modules.json in the deployment repository instead.");
   if (state === "missing" && env.githubCredential?.switchPending) fail(409, "selection_switch_pending", "Module changes from the dashboard start once this repository has switched to the LancerLogin workflow. Choose Switch to the LancerLogin workflow under Settings > Updates > Setup and merge the pull request it opens.");
   if (state === "missing") fail(503, "selection_credential_required", "Adding, updating and removing modules from the dashboard is not set up. Paste a GitHub token with Actions and Contents: Read and write under Settings > Updates > Setup.");
   if (state === "expired") fail(503, "selection_credential_expired", "The GitHub token has expired. Paste a new one under Settings > Updates > Setup.");

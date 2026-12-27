@@ -1473,6 +1473,9 @@ test("a token saved pending the switch never commits module changes, and commits
     assert.deepEqual(pending.githubCredential && [pending.githubCredential.selection, pending.githubCredential.switchPending], ["none", true]);
     await assert.rejects(commitPluginChange(pending, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed),
       (error: { code?: string; message?: string }) => error.code === "selection_switch_pending" && /Switch to the LancerLogin workflow/.test(error.message ?? ""));
+    // Without a slug the card has no switch button, so the message does not name one.
+    await assert.rejects(commitPluginChange({ ...pending, INSTALLATION_SLUG: undefined, ALLOWED_ORIGIN: "https://attendance.example.test" }, signedInEarlier, { ...add, selectionSha: "0".repeat(40), trustConfirmed: true }, installed),
+      (error: { code?: string; message?: string }) => error.code === "selection_switch_unavailable" && !/Settings > Updates/.test(error.message ?? ""));
     const review = await call("/admin/plugins/review", add);
     assert.equal(review.status, 409); assert.equal((await review.json()).code, "selection_switch_pending");
     assert.equal(github.calls.some((entry) => entry.method === "PUT"), false, "nothing was committed");

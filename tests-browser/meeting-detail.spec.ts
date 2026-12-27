@@ -70,6 +70,19 @@ test("meeting detail presents lifecycle and operational context", async ({ page 
   await expect(summary).toContainText("Extended · 2×");
 });
 
+test("a refused Discord check-in message shows why, and Post again clears it", async ({ page }) => {
+  const iso = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString(); let posts = 0; let posted = false;
+  await page.route("**/meetings/progress/discord-message", (route) => { posts += 1; posted = posts > 1; return route.fulfill(posted ? { json: { posted: true } } : { status: 409, json: { error: "Discord is still refusing the message." } }); });
+  await page.route(/\/meetings\/progress$/, (route) => route.request().resourceType() === "document" ? route.continue() : route.fulfill({ json: { meeting: { id: "progress", title: "Test Meeting A", startsAt: iso(-10), endsAt: iso(20), attendanceOpensAt: iso(-25), attendanceClosesAt: iso(50), required: 1, discordCheckInMode: "on", discordCheckInMessageProblem: posted ? null : "The bot cannot send messages in the attendance channel." } } }));
+  await page.goto("/meetings/progress");
+  const card = page.getByRole("region", { name: "The Discord check-in message wasn't posted" });
+  await expect(card.getByRole("alert")).toHaveText("The bot cannot send messages in the attendance channel.");
+  await card.getByRole("button", { name: "Post again" }).click();
+  await expect(card.getByRole("alert")).toHaveText("Discord is still refusing the message.");
+  await card.getByRole("button", { name: "Post again" }).click();
+  await expect(page.getByText("The Discord check-in message was posted.")).toBeVisible(); await expect(card).toHaveCount(0);
+});
+
 test("detail dialogs manage occurrence and future-series scope, return focus, and carry deletion Undo to Dashboard", async ({ page }) => {
   const submitted: { url: string; method: string; body: Record<string, unknown> }[] = [];
   await page.route("**/meeting-weight-categories", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ categories: [{ id: "extended", name: "Extended", weight: 2, minimumDurationMinutes: 60, position: 0, active: true }] }) }));

@@ -134,7 +134,7 @@ export function AppShell({ initialModules, role, userId, passwordSignIn, brandin
   else if (path === "/meetings") page = <LegacyMeetingsRedirect navigate={navigate} />;
   else if (path.startsWith("/meetings/") && path.slice("/meetings/".length)) page = <AttendanceWorkspace meetingId={decodeURIComponent(path.slice("/meetings/".length))} role={role} readIntegrations={readIntegrations} />;
   else if (path === "/attendance") page = <LegacyAttendanceRedirect search={search} navigate={navigate} />;
-  else if (path === "/reports" || path === "/reports/new" || path.startsWith("/reports/view/")) page = <ReportsPage discordEnabled={attendanceReady && integrations.discord.configured} debugMode={debugMode} onWalkthroughChange={setWalkthrough} />;
+  else if (path === "/reports" || path === "/reports/new" || path.startsWith("/reports/view/")) page = <ReportsPage discordEnabled={attendanceReady && integrations.discord.configured} pages={primary} debugMode={debugMode} onWalkthroughChange={setWalkthrough} />;
   else if (path === "/roster") page = <RosterPage role={role} attendanceEnabled={attendanceReady} timeZone={branding.timeZone} />;
   else if (path.startsWith("/roster/")) page = attendanceReady ? <MemberDetailPage role={role} memberId={decodeURIComponent(path.slice("/roster/".length))} discordEnabled={integrations.discord.enabled} debugMode={debugMode} timeZone={branding.timeZone} /> : <CoreMemberPage memberId={decodeURIComponent(path.slice("/roster/".length))} />;
   else if (attendanceReady && /^\/kiosks\/[^/]+\/manage$/.test(path)) page = <KiosksPage role={role} discordConfigured={integrations.discord.configured} walkthroughOpen={walkthrough.open} kioskId={decodeURIComponent(path.split("/")[2]!)} debugMode={debugMode} />;

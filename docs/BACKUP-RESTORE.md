@@ -68,6 +68,8 @@ Backup schema 53 adds the Notion connection and each module's chosen Notion data
 
 Backup schema 54 adds the name Notion shows on each module's comments to entire-installation backups (`notion_comment_names`), for each module in the build being backed up that has one set. Backups before schema 54 restore with no names, so each module's comments carry its own name.
 
+Backup schema 59 adds Reports dashboards to entire-installation backups (`report_dashboards`): the one each Admin or Operator saved, and the team default. Restoring an older backup leaves none, so everyone sees the built-in dashboard until someone customizes it.
+
 Backup schema 58 adds the private attendance report's options (`organization_settings.discord_report_options`) to entire-installation backups. Restoring an older backup gives the report as it was: anomalies only.
 
 Backup schema 57 adds Discord check-in: the organization default (`organization_settings.discord_check_in`) in entire-installation backups, and each meeting's own choice (`meetings.discord_check_in`) and whether each attendance event came through Discord (`attendance_events.via`) wherever they travel. Restoring an older backup turns the default off, puts every meeting on it and marks no event as Discord. Meeting check-in codes and wrong-code counts are short-lived and never travel.

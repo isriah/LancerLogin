@@ -70,6 +70,12 @@ export type ReportFieldDefinition = {
   readonly requiresLabel?: boolean;
   readonly durationUnits?: readonly ReportDurationUnit[];
   readonly defaultDurationUnit?: ReportDurationUnit;
+  /** A percentage made from two of the dataset's count fields. Summaries divide the summed counts and never average the percentages. */
+  readonly ratio?: { readonly of: string; readonly over: string };
+  /** `false` when a total or an average of the field would mean nothing, such as a target. */
+  readonly summarizable?: false;
+  /** The cell holds several values separated by "; ", such as a member's labels. A summary counts the row under each one. */
+  readonly multiple?: true;
 };
 
 export type ReportDatasetDefinition = {
@@ -94,6 +100,8 @@ export type ReportDatasetDefinition = {
    * start date of its own.
    */
   readonly baselineModule?: string;
+  /** The dataset can list records after today, so reports on it also offer the Upcoming period. Needs the "period" filter. */
+  readonly upcoming?: true;
 };
 
 /** Filters Core applies itself. Module filters use other, namespaced IDs. */
@@ -425,6 +433,7 @@ export function createModuleRegistry(input: readonly ModuleDefinition[]) {
         if (!capabilityPattern.test(alias) || fields.has(alias) || !fields.has(field) || fieldAliases.has(alias) && fieldAliases.get(alias) !== field) throw new Error("Invalid report field alias");
         fieldAliases.set(alias, field);
       }
+      if (dataset.fields.some((field) => field.ratio && [field.ratio.of, field.ratio.over].some((id) => fields.get(id)?.valueType !== "number" || fields.get(id)?.ratio)) || dataset.upcoming && !dataset.filters.includes("period")) throw new Error("Invalid report dataset summary declaration");
       if (dataset.relationships.some((relationship) => !capabilityPattern.test(relationship.dataset) || !fields.has(relationship.localField) || !capabilityPattern.test(relationship.foreignField))) throw new Error("Invalid report dataset relationship");
       if (dataset.baselineModule !== undefined && (typeof dataset.baselineModule !== "string" || !moduleIdPattern.test(dataset.baselineModule) || !dataset.filters.includes("period"))) throw new Error("Invalid report dataset baseline module");
       registerDatasetDefinition(dataset);
@@ -529,16 +538,16 @@ const policyGroup = "Attendance policies (per label)", outcomeGroup = "Meetings 
 const attendanceFields = Object.freeze<readonly ReportFieldDefinition[]>([
   ...coreMemberReportFields,
   { id: "attendance.member.required-from", label: "Attendance starts", group: "Attendance", kind: "dimension", valueType: "date", sortable: true, filterOperators: reportFilterOperators("date") },
-  { id: "attendance.member.regular-rate", label: "Overall rate", group: "Overall attendance", kind: "measure", valueType: "number", sortable: true, filterOperators: reportFilterOperators("number") },
+  { id: "attendance.member.regular-rate", label: "Overall rate", group: "Overall attendance", kind: "measure", valueType: "number", sortable: true, filterOperators: reportFilterOperators("number"), ratio: { of: "attendance.member.weighted-present", over: "attendance.member.weighted-eligible" } },
   { id: "attendance.member.weighted-present", label: "Overall: meetings attended (weighted)", group: "Overall attendance", kind: "measure", valueType: "number", sortable: true, filterOperators: reportFilterOperators("number") },
   { id: "attendance.member.weighted-eligible", label: "Overall: meetings counted (weighted)", group: "Overall attendance", kind: "measure", valueType: "number", sortable: true, filterOperators: reportFilterOperators("number") },
   { id: "attendance.member.regular-period", label: "Overall: period", group: "Overall attendance", kind: "dimension", valueType: "text", sortable: false, filterOperators: reportFilterOperators("text") },
   { id: "attendance.member.assigned-policies", label: "Last N days: policy results (all labels)", group: policyGroup, kind: "dimension", valueType: "text", sortable: false, filterOperators: reportFilterOperators("text") },
-  ...["official-result", "official-status", "official-target", "official-type", "official-excused", "official-period", "report-result", "report-status", "report-target", "report-period"].map((id): ReportFieldDefinition => ({ id: `attendance.policy.${id}`, label: ({ "official-result": "Last N days: policy result", "official-status": "Last N days: policy status", "official-target": "Last N days: policy target", "official-type": "Last N days: policy type", "official-excused": "Last N days: excused-meeting handling", "official-period": "Last N days: policy period", "report-result": "Policy result", "report-status": "Policy status", "report-target": "Policy target", "report-period": "Policy period" } as Record<string, string>)[id]!, group: policyGroup, kind: id.includes("target") || id.includes("result") ? "measure" : "dimension", valueType: id.includes("target") || id.includes("result") ? "number" : "text", sortable: !id.includes("period"), filterOperators: reportFilterOperators(id.includes("target") || id.includes("result") ? "number" : "text"), requiresLabel: true })),
+  ...["official-result", "official-status", "official-target", "official-type", "official-excused", "official-period", "report-result", "report-status", "report-target", "report-period"].map((id): ReportFieldDefinition => ({ id: `attendance.policy.${id}`, label: ({ "official-result": "Last N days: policy result", "official-status": "Last N days: policy status", "official-target": "Last N days: policy target", "official-type": "Last N days: policy type", "official-excused": "Last N days: excused-meeting handling", "official-period": "Last N days: policy period", "report-result": "Policy result", "report-status": "Policy status", "report-target": "Policy target", "report-period": "Policy period" } as Record<string, string>)[id]!, group: policyGroup, kind: id.includes("target") || id.includes("result") ? "measure" : "dimension", valueType: id.includes("target") || id.includes("result") ? "number" : "text", sortable: !id.includes("period"), filterOperators: reportFilterOperators(id.includes("target") || id.includes("result") ? "number" : "text"), requiresLabel: true, ...(id.includes("target") || id.includes("result") ? { summarizable: false as const } : {}) })),
   // A label's column set ("Attendance by label"): the report period's result under the label's policy, with plain meeting counts.
   ...Object.values(labelSetFields).map((id): ReportFieldDefinition => {
     const number = id !== labelSetFields.status;
-    return { id, label: labelSetFieldLabels[id]!, group: policyGroup, kind: number ? "measure" : "dimension", valueType: number ? "number" : "text", sortable: true, filterOperators: reportFilterOperators(number ? "number" : "text"), requiresLabel: true };
+    return { id, label: labelSetFieldLabels[id]!, group: policyGroup, kind: number ? "measure" : "dimension", valueType: number ? "number" : "text", sortable: true, filterOperators: reportFilterOperators(number ? "number" : "text"), requiresLabel: true, ...(id === labelSetFields.rate || id === labelSetFields.target ? { summarizable: false as const } : {}) };
   }),
   { id: "attendance.policy.report-summary", label: "Policy results (all labels)", group: policyGroup, kind: "dimension", valueType: "text", sortable: false, filterOperators: reportFilterOperators("text") },
   { id: "attendance.policy.history", label: "Policy history", group: policyGroup, kind: "dimension", valueType: "text", sortable: false, filterOperators: reportFilterOperators("text") },
@@ -546,6 +555,23 @@ const attendanceFields = Object.freeze<readonly ReportFieldDefinition[]>([
     { id: `attendance.detail.${status}-count`, label: `${status[0]!.toUpperCase()}${status.slice(1)} meetings`, group: outcomeGroup, kind: "measure", valueType: "number", sortable: true, filterOperators: reportFilterOperators("number") },
     { id: `attendance.detail.${status}-dates`, label: `${status[0]!.toUpperCase()}${status.slice(1)} dates`, group: outcomeGroup, kind: "dimension", valueType: "text", sortable: false, filterOperators: reportFilterOperators("text") },
   ]),
+]);
+const meetingField = (id: string, label: string, valueType: ReportFieldDefinition["valueType"], group = "Meeting"): ReportFieldDefinition => ({ id: `attendance.meeting.${id}`, label, group, kind: valueType === "number" ? "measure" : "dimension", valueType, sortable: true, filterOperators: reportFilterOperators(valueType) });
+const attendanceMeetingFields = Object.freeze<readonly ReportFieldDefinition[]>([
+  meetingField("id", "Meeting record ID", "text"),
+  meetingField("title", "Meeting", "text"),
+  meetingField("date", "Date", "date"),
+  meetingField("start", "Starts", "text"),
+  meetingField("end", "Ends", "text"),
+  meetingField("type", "Meeting type", "text"),
+  { ...meetingField("audience", "Audience", "text"), multiple: true },
+  meetingField("status", "Meeting status", "text"),
+  { ...meetingField("rate", "Attendance rate", "number", "Meeting attendance"), ratio: { of: "attendance.meeting.weighted-present", over: "attendance.meeting.weighted-eligible" } },
+  meetingField("weighted-present", "Members attended (weighted)", "number", "Meeting attendance"),
+  meetingField("weighted-eligible", "Members counted (weighted)", "number", "Meeting attendance"),
+  meetingField("present", "Present members", "number", "Meeting attendance"),
+  meetingField("absent", "Absent members", "number", "Meeting attendance"),
+  meetingField("excused", "Excused members", "number", "Meeting attendance"),
 ]);
 
 export const attendanceModule = freeze<ModuleDefinition>({
@@ -574,12 +600,16 @@ export const attendanceModule = freeze<ModuleDefinition>({
     { id: "attendance.discord-channel", interval: 300_000 },
     { id: "attendance.discord-notices", interval: 300_000 },
     { id: "attendance.discord-anomalies", interval: 300_000 },
+    { id: "attendance.discord-check-in", interval: 300_000 },
     { id: "attendance.discord-label-roles", interval: 300_000 },
   ],
   discordCommands: [],
   reportDatasets: [{
     id: "attendance.members", label: "Members - Attendance", description: "Member-level Attendance measures with Community roster fields.", rowIdentity: "core.member.identity", capability: "attendance.manage",
     fields: attendanceFields, filters: ["period", "roster", "meeting-type", "labels", "membership"], groupBy: ["core.member.identity"], defaultColumns: ["core.member.name", "attendance.member.regular-rate", "attendance.member.assigned-policies"], defaultSort: { field: "core.member.name", direction: "asc" }, relationships: [{ dataset: "core.members", localField: "core.member.identity", foreignField: "core.member.identity" }],
+  }, {
+    id: "attendance.meetings", label: "Meetings", description: "Scheduled and completed meetings with their attendance.", rowIdentity: "attendance.meeting.id", capability: "attendance.manage", upcoming: true,
+    fields: attendanceMeetingFields, filters: ["period", "roster", "meeting-type", "labels", "membership"], groupBy: ["attendance.meeting.id"], defaultColumns: ["attendance.meeting.title", "attendance.meeting.date", "attendance.meeting.rate", "attendance.meeting.present", "attendance.meeting.absent", "attendance.meeting.excused"], defaultSort: { field: "attendance.meeting.date", direction: "desc" }, relationships: [],
   }],
   apiRoutes: [
     { path: "/module-setup/attendance", match: "prefix", access: "setup" },

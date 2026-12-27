@@ -40,7 +40,7 @@ export function pokeScheduler(env: Env, context: WorkerContext | undefined, jobI
 export const schedulerJobsFor = {
   calendar: ["attendance.google-calendar", "attendance.discord-calendar"],
   labels: ["attendance.discord-label-roles"],
-  notices: ["attendance.discord-notices", "attendance.discord-anomalies"],
+  notices: ["attendance.discord-notices", "attendance.discord-anomalies", "attendance.discord-check-in"],
   channel: ["attendance.discord-channel"],
 } as const satisfies Record<string, readonly string[]>;
 export const schedulerObject = (env: Env) => env.PLATFORM_SCHEDULER ? env.PLATFORM_SCHEDULER.get(env.PLATFORM_SCHEDULER.idFromName("primary")) : undefined;

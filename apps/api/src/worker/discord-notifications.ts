@@ -1,4 +1,5 @@
 import { purgedNoticeCleanup } from "../meeting-data-deletion.ts";
+import { discordCheckInButtons, discordCheckInSql } from "../discord-check-in.ts";
 import { memberDateText } from "../member-date-text.ts";
 import { attendanceAnomalyMinutes, attendanceClosesAt, DEFAULT_ANOMALY_THRESHOLD_MINUTES } from "../attendance-lifecycle.ts";
 import { evaluateAttendance, localDate as policyLocalDate, participationStartDate } from "../attendance-policy.ts";
@@ -13,8 +14,8 @@ import { integrationRecord, requireIntegrationEnabled } from "./integration-supp
 import { policyData } from "./policy-data.ts";
 import { defaultDiscordReportOptions, discordAttendanceReportParts, parseDiscordReportOptions, type DiscordReportOptions, type DiscordReportSections } from "../discord-attendance-report.ts";
 
-const discordMessageMissing = (error: unknown): error is DiscordResponseError => error instanceof DiscordResponseError && error.discordStatus === 404 && error.discordCode === 10_008;
-const discordChannelMissing = (error: unknown): error is DiscordResponseError => error instanceof DiscordResponseError && error.discordStatus === 404 && error.discordCode === 10_003;
+export const discordMessageMissing = (error: unknown): error is DiscordResponseError => error instanceof DiscordResponseError && error.discordStatus === 404 && error.discordCode === 10_008;
+export const discordChannelMissing = (error: unknown): error is DiscordResponseError => error instanceof DiscordResponseError && error.discordStatus === 404 && error.discordCode === 10_003;
 type DiscordMessageComponents = { type: number; components: { type: number; style: number; label: string; custom_id: string }[] }[];
 export const discordAttendanceReportComponents: DiscordMessageComponents = [{ type: 1, components: [{ type: 2, style: 1, label: "View my attendance report", custom_id: "lancerlogin-attendance-report" }] }];
 /**
@@ -108,13 +109,14 @@ function discordAttendancePayload(meeting: { id: string; title: string }, member
   };
 }
 /** The message sent by hand while attendance is still open (N35): who hasn't checked in yet, with no contest button. */
-function discordCheckInReminderPayload(meeting: { id: string; title: string }, members: DiscordAttendanceMember[]) {
+const discordCheckInReminderPayload = (buttons: boolean) => (meeting: { id: string; title: string }, members: DiscordAttendanceMember[]) => {
   const userIds = members.map((member) => member.discordUserId);
   return {
-    content: `These members haven't checked in yet for **${meeting.title}**: ${userIds.map((id) => `<@${id}>`).join(" ")}\nIf you're here, check in at the kiosk.`,
+    content: `These members haven't checked in yet for **${meeting.title}**: ${userIds.map((id) => `<@${id}>`).join(" ")}\nIf you're here, check in ${buttons ? "below or " : ""}at the kiosk.`,
     allowed_mentions: { parse: [], users: userIds },
+    ...(buttons ? { components: discordCheckInButtons(meeting.id) } : {}),
   };
-}
+};
 type DiscordAttendancePayload = (meeting: { id: string; title: string }, members: DiscordAttendanceMember[]) => { content: string };
 function discordAttendanceChunks(meeting: { id: string; title: string }, members: DiscordAttendanceMember[], payloadFor: DiscordAttendancePayload = discordAttendancePayload): DiscordAttendanceMember[][] {
   const chunks: DiscordAttendanceMember[][] = [];
@@ -140,9 +142,12 @@ export async function sendDiscordCheckInReminder(env: Env, meeting: { id: string
   const config = await discordConfiguration(env); const db = requireDatabase(env);
   const members = await linkedAbsentMembers(db, meeting.id);
   if (!members.length) return { posted: false, reminder: true, linkedMissingCount: 0 };
+  // A meeting that allows Discord check-in gets its buttons on the reminder too.
+  const own = await db.prepare(`SELECT ${discordCheckInSql("m")} AS mode FROM meetings m WHERE m.installation_id = 'primary' AND m.id = ?`).bind(meeting.id).first<{ mode: string }>();
+  const payloadFor = discordCheckInReminderPayload(own?.mode === "on" || own?.mode === "code");
   let messageId: string | undefined;
-  for (const chunk of discordAttendanceChunks(meeting, members, discordCheckInReminderPayload)) {
-    const { body } = await discordRequest(config, `/channels/${encodeURIComponent(config.channelId)}/messages`, { method: "POST", body: JSON.stringify(discordCheckInReminderPayload(meeting, chunk)) });
+  for (const chunk of discordAttendanceChunks(meeting, members, payloadFor)) {
+    const { body } = await discordRequest(config, `/channels/${encodeURIComponent(config.channelId)}/messages`, { method: "POST", body: JSON.stringify(payloadFor(meeting, chunk)) });
     messageId ??= String(body.id ?? "") || undefined;
   }
   await writeAudit(db, actor, "discord.check_in_reminder_sent", "meeting", meeting.id, { linkedMissingCount: members.length, ...(messageId ? { messageId } : {}), manual: true });
@@ -153,9 +158,9 @@ export async function sendDiscordCheckInReminder(env: Env, meeting: { id: string
  * backoff (one minute, doubling from 2^attempts seconds, at most an hour), and never again once it has been attempted
  * DISCORD_DELIVERY_MAX_ATTEMPTS times. A row with no readable time is due.
  */
-const DISCORD_DELIVERY_MAX_ATTEMPTS = 16;
+export const DISCORD_DELIVERY_MAX_ATTEMPTS = 16;
 const discordDeliveryRetryDelay = (attempts: number) => Math.min(3_600_000, Math.max(60_000, 2 ** Math.min(Math.max(attempts, 0), 12) * 1_000));
-function discordDeliveryRetryDue(attempts: number | null | undefined, updatedAt: string | null | undefined, now: number): boolean {
+export function discordDeliveryRetryDue(attempts: number | null | undefined, updatedAt: string | null | undefined, now: number): boolean {
   const count = Number(attempts ?? 0); if (count >= DISCORD_DELIVERY_MAX_ATTEMPTS) return false;
   const last = Date.parse(updatedAt ?? ""); return !Number.isFinite(last) || last + discordDeliveryRetryDelay(count) <= now;
 }
@@ -375,8 +380,8 @@ export async function processDiscordAttendanceNotifications(env: Env, now = Date
   }
 }
 type DiscordAnomalyRow = { memberId: string; firstName: string; lastName: string; checkedInAt?: string; checkedOutAt?: string; lateMinutes?: number; earlyMinutes?: number };
-const discordReportText = (value: string, limit: number) => value.replace(/[\r\n\t]+/g, " ").replace(/[\\`*_~|<>@]/g, "").replace(/\s+/g, " ").trim().slice(0, limit);
-const clockTime = (iso: string, timeZone: string) => { try { return new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit" }).format(new Date(iso)); } catch { return new Date(iso).toISOString().slice(11, 16) + " UTC"; } };
+export const discordReportText = (value: string, limit: number) => value.replace(/[\r\n\t]+/g, " ").replace(/[\\`*_~|<>@]/g, "").replace(/\s+/g, " ").trim().slice(0, limit);
+export const clockTime = (iso: string, timeZone: string) => { try { return new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit" }).format(new Date(iso)); } catch { return new Date(iso).toISOString().slice(11, 16) + " UTC"; } };
 /** Who goes in each section of a meeting's attendance report, as the meeting stands once its attendance has closed. */
 async function discordReportSections(db: D1Database, meeting: { id: string; title: string; startsAt: string; endsAt: string }, thresholds: { late: number; early: number }, timeZone: string, options: DiscordReportOptions): Promise<{ sections: DiscordReportSections; labels: Map<string, string> }> {
   const sections: DiscordReportSections = { present: [], absent: [], excused: [], anomalies: [] };

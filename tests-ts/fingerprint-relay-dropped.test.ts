@@ -74,7 +74,7 @@ test("Attendance no longer owns, cleans or backs up the relay tables, and its cl
     assert.ok(retiredBackupTables.has(table), table);
   }
   // Cleanup progress is stored as a step index, so the three steps were replaced, not removed.
-  assert.equal(attendanceCleanupSteps.length, 58);
+  assert.equal(attendanceCleanupSteps.length, 59);
   assert.deepEqual(attendanceCleanupSteps.slice(25, 29).map((step) => "table" in step ? step.table : step.kind), ["label_weekly_targets", "label_weekly_targets", "label_weekly_targets", "label_weekly_targets"]);
   assert.equal(("table" in attendanceCleanupSteps[29]! ? attendanceCleanupSteps[29].table : ""), "kiosk_fingerprint_vault_templates");
   // The fingerprint reset no longer touches them.

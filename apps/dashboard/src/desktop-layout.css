@@ -3,7 +3,7 @@
    tokens: one card padding, one action-button type scale and one content inset per card. */
 @media (min-width: 801px) {
   /* Action buttons share the ui-button type scale. Content-bearing buttons such as calendar days keep their own text. */
-  .app main :is(button, summary.meeting-more-actions-summary):not(.compact-calendar-day):not(.trend-point):not(.info-tip-button):not(.settings-edit-button):not(.report-column-trigger):not(.report-column-filter-button):not(.kiosk-device-select):not([role="switch"]):not([role="option"]):not([role="tab"]),
+  .app main :is(button, summary.meeting-more-actions-summary):not(.compact-calendar-day):not(.info-tip-button):not(.settings-edit-button):not(.report-column-trigger):not(.report-column-filter-button):not(.kiosk-device-select):not([role="switch"]):not([role="option"]):not([role="tab"]),
   .app .meeting-more-actions > summary,
   .app .sign-out-button { font-family: var(--font-body); font-size: var(--text-small); font-weight: 750; line-height: 1.2; }
 
@@ -54,12 +54,6 @@
 
   /* Section pickers are the narrow-screen replacement for section tabs. */
   .app label.settings-section-picker { display: none; }
-
-  /* Kiosk list rows keep selection, rename and enrollment on one line. */
-  .app .kiosk-device-option { flex-direction: row; align-items: center; gap: var(--space-1); padding-right: var(--space-1); }
-  .app .kiosk-device-option .kiosk-device-row { flex: 1; min-width: 0; }
-  .app .kiosk-device-option > .kiosk-rename-form { flex-basis: 100%; }
-  .app .kiosk-device-option:has(> .kiosk-rename-form) { flex-wrap: wrap; }
 
   /* Card headings: the legacy 4.4rem panel heading height is replaced by the standard control height everywhere. */
   .app main :is(.task-card,.ui-card):not(.attendance-card):not(.contest-card) > .panel-heading { min-height: var(--control-min-block-size); padding: 0 0 var(--space-4); border-color: var(--ui-border); }

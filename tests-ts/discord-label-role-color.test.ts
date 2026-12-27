@@ -99,4 +99,11 @@ test("the labels GET, Settings > Labels and listLabels return #rrggbb or null", 
   const listed = await listLabels(captureModuleServiceDatabase(db, "carpool", 1), "primary");
   assert.deepEqual(Object.fromEntries(listed.map((label) => [label.name, label.color])), expected);
   for (const label of listed) assert.ok(label.color === null || /^#[0-9a-f]{6}$/.test(label.color));
+  // SDK 1.20.0: each label also names its linked role, and only a linked label has one.
+  const links = db.sqlite.prepare("SELECT label_id AS labelId,role_id AS id,role_name AS name,guild_id AS guildId FROM discord_label_role_mappings").all() as { labelId: string; id: string; name: string; guildId: string }[];
+  assert.ok(links.length > 0 && links.length < listed.length);
+  for (const label of listed) {
+    const link = links.find((item) => item.labelId === label.id);
+    assert.deepEqual(label.discordRole, link ? { id: link.id, name: link.name, guildId: link.guildId } : null);
+  }
 });

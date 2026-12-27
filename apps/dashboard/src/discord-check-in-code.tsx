@@ -33,8 +33,27 @@ export function DiscordCheckInCode({ meeting, clock }: { meeting: Meeting; clock
     <div className="panel-heading"><h2 id="discord-check-in-code-title">Discord check-in code</h2><span className="progress-count">Open until {until}</span></div>
     {code ? <div className="discord-check-in-code-row"><strong className="discord-check-in-code-value" aria-label={`Code ${code.split("").join(" ")}`}>{code}</strong><button type="button" onClick={() => setFullScreen(true)}>Show full screen</button><button type="button" disabled={busy} onClick={() => void replace()}>{busy ? "Making a new code…" : "New code"}</button></div> : !error && <p className="field-help">Loading the code…</p>}
     {error && <p className="inline-messages error" role="alert">{error}</p>}
-    <p className="field-help">Read this out or share your screen. Members run <b>/checkin code:{code ?? "…"}</b> in Discord. A new code stops the old one working.</p>
-    {fullScreen && code && <div className="discord-check-in-code-full" role="dialog" aria-modal="true" aria-label="Discord check-in code" onClick={() => setFullScreen(false)}><p>{meeting.title}</p><strong>{code}</strong><p>Run <b>/checkin code:{code}</b> in Discord</p><button type="button" onClick={() => setFullScreen(false)}>Close</button></div>}
+    <p className="field-help">Read this out or share your screen. Members choose <b>Check in</b> on the meeting's Discord message and type it, or run <b>/checkin code:{code ?? "…"}</b>. A new code stops the old one working.</p>
+    {fullScreen && code && <div className="discord-check-in-code-full" role="dialog" aria-modal="true" aria-label="Discord check-in code" onClick={() => setFullScreen(false)}><p>{meeting.title}</p><strong>{code}</strong><p>Choose <b>Check in</b> in Discord and type this code</p><button type="button" onClick={() => setFullScreen(false)}>Close</button></div>}
+  </section>;
+}
+
+/** Shown when Discord refused the meeting's check-in message, with why, until it is posted or attendance closes. */
+export function DiscordCheckInMessageProblem({ meeting, clock, onPosted }: { meeting: Meeting; clock: number; onPosted: () => void }) {
+  const [busy, setBusy] = useState(false); const [error, setError] = useState<string>(); const [posted, setPosted] = useState(false);
+  const open = clock >= Date.parse(meeting.attendanceOpensAt ?? meeting.startsAt) && clock <= Date.parse(meeting.attendanceClosesAt);
+  if (posted) return <p className="meeting-discord-notice ui-status" data-tone="success" role="status">The Discord check-in message was posted.</p>;
+  if (!meeting.discordCheckInMessageProblem || !open || (meeting.discordCheckInMode ?? "off") === "off") return null;
+  async function post() {
+    setBusy(true); setError(undefined);
+    try { await api(`/meetings/${encodeURIComponent(meeting.id)}/discord-message`, { method: "POST" }); setPosted(true); onPosted(); }
+    catch (reason) { setError((reason as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <section className="task-card discord-check-in-code ui-card" aria-labelledby="discord-check-in-message-title">
+    <div className="panel-heading"><h2 id="discord-check-in-message-title">The Discord check-in message wasn't posted</h2><button type="button" disabled={busy} onClick={() => void post()}>{busy ? "Posting…" : "Post again"}</button></div>
+    <p className="inline-messages error" role="alert">{error ?? meeting.discordCheckInMessageProblem}</p>
+    <p className="field-help">Members can still run <b>/checkin</b> and <b>/checkout</b>.</p>
   </section>;
 }
 

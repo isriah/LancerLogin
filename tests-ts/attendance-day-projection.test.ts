@@ -2,7 +2,7 @@
 // the active roster with that day's labels. Synthetic data only.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { expectedMembersForDay, meetingsOnLocalDate, presentMembersForDay } from "../apps/api/src/attendance-day-projection.ts";
+import { expectedMembersForDay, meetingsInLocalDateRange, meetingsOnLocalDate, presentMembersForDay } from "../apps/api/src/attendance-day-projection.ts";
 import { listActiveRosterWithLabels } from "../apps/api/src/core-roster-projection.ts";
 import { captureModuleServiceDatabase, isModuleAuthorityDenied } from "../apps/api/src/module-database-scope.ts";
 import { HttpError } from "../apps/api/src/http-error.ts";
@@ -89,6 +89,21 @@ test("meetings on a local date follow the installation time zone across both DST
     // The same instant is April 15 where the installation keeps UTC.
     const utc = new Database("UTC"); try { assert.deepEqual(ids(await meetingsOnLocalDate(callerDb(utc), installationId, "2026-04-15")), ["utc-midnight"]); } finally { utc.close(); }
     await assert.rejects(meetingsOnLocalDate(callerDb(db), installationId, "2026-02-30"), (error) => error instanceof HttpError && error.status === 400);
+  } finally { db.close(); }
+});
+
+test("a range of local dates returns each day's meetings once, with its date, across a DST change", async () => {
+  const db = new Database(); try {
+    const range = await meetingsInLocalDateRange(callerDb(db), installationId, "2026-10-31", "2026-11-02");
+    assert.deepEqual(range?.map((meeting) => [meeting.localDate, meeting.id]), [["2026-10-31", "fall-before"], ["2026-11-01", "fall-build"], ["2026-11-01", "fall-optional"], ["2026-11-01", "fall-late"], ["2026-11-02", "code-day"]]);
+    // Each day of the range is what the one-day read returns.
+    for (const date of ["2026-10-31", "2026-11-01", "2026-11-02"]) assert.deepEqual(range?.filter((meeting) => meeting.localDate === date).map(({ localDate: _date, ...meeting }) => meeting), await meetingsOnLocalDate(callerDb(db), installationId, date));
+    assert.deepEqual(ids(await meetingsInLocalDateRange(callerDb(db), installationId, "2026-11-01", "2026-11-01", { requiredOnly: true })), ["fall-build", "fall-late"]);
+    assert.deepEqual(await meetingsInLocalDateRange(callerDb(db), installationId, "2026-06-01", "2026-07-01"), []);
+    for (const [from, to] of [["2026-11-02", "2026-11-01"], ["2026-06-01", "2026-07-02"], ["2026-02-30", "2026-03-01"]] as const)
+      await assert.rejects(meetingsInLocalDateRange(callerDb(db), installationId, from, to), (error) => error instanceof HttpError && error.status === 400);
+    await db.prepare("UPDATE platform_modules SET phase='disabled' WHERE installation_id='primary' AND module_id='attendance'").run();
+    assert.equal(await meetingsInLocalDateRange(callerDb(db), installationId, "2026-11-01", "2026-11-02"), undefined);
   } finally { db.close(); }
 });
 

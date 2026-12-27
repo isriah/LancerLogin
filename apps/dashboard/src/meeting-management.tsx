@@ -10,7 +10,7 @@ export { addMinutes, dateAfterDays, formForMeeting, initialMeetingForm, localInp
 
 export type Frequency = "daily" | "weekly" | "biweekly" | "monthly";
 export type MeetingWeightCategory = { id: string; name: string; weight: number; minimumDurationMinutes?: number | null; position: number; active: boolean | number };
-export type Meeting = { id: string; title: string; startsAt: string; endsAt: string; attendanceClosesAt: string; required: boolean | number; notes?: string | null; isTest?: boolean | number; seriesId?: string | null; recurrenceFrequency?: Frequency | null; recurrenceUntil?: string | null; recurrenceSequence?: number | null; weightCategoryId?: string | null; weightCategoryName?: string | null; attendanceWeight?: number; audienceMode?: "all" | "labels"; audienceLabelIds?: string[]; requireCheckOut?: boolean | null; checkOutRequired?: boolean; discordCheckIn?: DiscordCheckInMode | null; discordCheckInMode?: DiscordCheckInMode; attendanceOpensAt?: string };
+export type Meeting = { id: string; title: string; startsAt: string; endsAt: string; attendanceClosesAt: string; required: boolean | number; notes?: string | null; isTest?: boolean | number; seriesId?: string | null; recurrenceFrequency?: Frequency | null; recurrenceUntil?: string | null; recurrenceSequence?: number | null; weightCategoryId?: string | null; weightCategoryName?: string | null; attendanceWeight?: number; audienceMode?: "all" | "labels"; audienceLabelIds?: string[]; requireCheckOut?: boolean | null; checkOutRequired?: boolean; discordCheckIn?: DiscordCheckInMode | null; discordCheckInMode?: DiscordCheckInMode; discordCheckInMessageProblem?: string | null; attendanceOpensAt?: string };
 export type DiscordCheckInMode = "off" | "on" | "code";
 const discordCheckInLabels: Record<DiscordCheckInMode, string> = { off: "Off", on: "On", code: "On with a meeting code" };
 export type CalendarSync = { synced: number; queued: number; failed: number };
@@ -58,7 +58,7 @@ export function MeetingFields({ value, onChange, categories = [], currentMeeting
     <fieldset className="meeting-audience meeting-discord-check-in"><legend>Discord check-in</legend><div className="inline-options">
       <label><input type="radio" name="meeting-discord-check-in" checked={value.discordCheckIn === null} onChange={() => onChange({ ...value, discordCheckIn: null })} /> Use default{discordDefault ? ` (${discordCheckInLabels[discordDefault]})` : ""}</label>
       {(["off", "on", "code"] as const).map((mode) => <label key={mode}><input type="radio" name="meeting-discord-check-in" checked={value.discordCheckIn === mode} onChange={() => onChange({ ...value, discordCheckIn: mode })} /> {discordCheckInLabels[mode]}</label>)}
-    </div><p className="field-help">Paired members check in with /checkin and out with /checkout in Discord while attendance is open. With a meeting code, they also type the code shown on this meeting's page, so only people at the meeting or on the call can check in.</p></fieldset></div>
+    </div><p className="field-help">While attendance is open, a message in the attendance channel has Check in and Check out buttons for paired members. /checkin and /checkout work too. With a meeting code, they also type the code shown on this meeting's page, so only people at the meeting or on the call can check in.</p></fieldset></div>
   </>;
 }
 

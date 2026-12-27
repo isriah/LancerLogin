@@ -140,7 +140,7 @@ test("schema 56 backups carry Require check-out and older backups restore the de
     INSERT INTO meetings(id,installation_id,title,starts_at,ends_at,created_by,created_at) VALUES ('later','primary','Test Later','2099-01-06T18:00:00.000Z','2099-01-06T20:00:00.000Z','admin','2026-01-01');`);
   const meetingIds = ["own", "default", "later"];
   const backup = await client.backup("installation");
-  assert.equal(backup.schemaVersion, 58);
+  assert.equal(backup.schemaVersion, 59);
   assert.equal(backup.tables.organization_settings[0].require_check_out, 0);
   assert.equal(backup.tables.meetings.find((row: { id: string }) => row.id === meetingIds[0]).require_check_out, 1);
   assert.equal(backup.tables.meetings.find((row: { id: string }) => row.id === meetingIds[1]).require_check_out, null, "an entire-installation backup keeps meetings as stored");

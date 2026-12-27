@@ -68,7 +68,6 @@ test("saved definitions keep the Last month period, and the dashboard offers eve
   const validated = validateReportDefinition({ ...defaultReportDefinition(false), period: { type: "last_month" } }, labels);
   assert.deepEqual(validated.errors, []); assert.deepEqual(validated.definition?.period, { type: "last_month" });
   assert.match(validateReportDefinition({ ...defaultReportDefinition(false), period: { type: "previous_month" } }, labels).errors.join(" "), /period/i);
-  const page = readFileSync(new URL("../apps/dashboard/src/reports-page.tsx", import.meta.url), "utf8");
   // Every period choice the dashboard offers stores a period the API keeps as it is.
   assert.deepEqual(reportPeriodOptions.map(([value]) => value), ["all", "baseline", "last_7", "last_30", "last_60", "last_90", "current_month", "last_month", "current_year", "fixed"]);
   for (const [value] of reportPeriodOptions) {
@@ -76,8 +75,6 @@ test("saved definitions keep the Last month period, and the dashboard offers eve
     assert.notEqual(period.type === "all", value !== "all", value);
     assert.deepEqual(validateReportDefinition({ ...defaultReportDefinition(true), period }, labels).definition?.period, period, value);
   }
-  const leaderboard = page.match(/<label>Reporting period<select[\s\S]*?<\/select>/)![0];
-  assert.match(leaderboard, /<option value="last_month">Last month<\/option><option value="custom">/);
 });
 
 test("version 1 report definitions normalize to namespaced version 2 fields without changing semantics", () => {

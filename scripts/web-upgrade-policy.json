@@ -610,6 +610,16 @@
       "name": "0122_drop_fingerprint_relay_tables.sql",
       "sha256": "298492524c369448d87100a44af3d052b572e6be632130dc1ba9ed18c689a4eb",
       "forwardCompatible": true
+    },
+    {
+      "name": "0123_discord_check_in_messages.sql",
+      "sha256": "20d425e3c446493740c0bc7857bae86080f643b7d9106e71770ff01e6e3ee9ce",
+      "forwardCompatible": true
+    },
+    {
+      "name": "0124_report_dashboards.sql",
+      "sha256": "556f8e94e5272876f2b1063c238deece7e16b9fe0cf4b4ea6943c1844a75ec49",
+      "forwardCompatible": true
     }
   ]
 }

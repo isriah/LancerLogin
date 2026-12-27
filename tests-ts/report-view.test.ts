@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { countText, hoursMinutesAsMinutes, installationToday, lastMonthRange, latestTrendPoints, leaderboardDateLimits, leaderboardDateProblem, minutesAsHoursMinutes, reportColumnFilterText, reportExportFilename, reportFilterValueText, reportPeriodChoice, reportPeriodFromChoice } from "../apps/dashboard/src/report-view.ts";
+import { countText, hoursMinutesAsMinutes, installationToday, lastMonthRange, minutesAsHoursMinutes, reportColumnFilterText, reportExportFilename, reportFilterValueText, reportPeriodChoice, reportPeriodFromChoice } from "../apps/dashboard/src/report-view.ts";
 
 test("a report's today is the installation's date, not the UTC date", () => {
   // Regression: 8:30 PM in New York on November 3 is already November 4 in UTC, so a new custom range started tomorrow.
@@ -20,15 +20,6 @@ test("Last month matches the API's whole previous calendar month, across years a
   assert.deepEqual(lastMonthRange("2028-03-01"), { from: "2028-02-01", to: "2028-02-29" });
   // 11 PM in New York on October 31 is November 1 in UTC; the installation's last month is still September.
   assert.deepEqual(lastMonthRange(installationToday("America/New_York", Date.parse("2026-11-01T03:00:00Z"))), { from: "2026-09-01", to: "2026-09-30" });
-});
-
-test("Last 10 selects the newest eligible meetings and plots them oldest to newest", () => {
-  const newestFirst = Array.from({ length: 15 }, (_, index) => ({ meetingId: String(15 - index), startsAt: `2026-09-${String(15 - index).padStart(2, "0")}T12:00:00Z` }));
-  const before = structuredClone(newestFirst);
-  assert.deepEqual(latestTrendPoints(newestFirst, 10).map((point) => point.meetingId), ["6", "7", "8", "9", "10", "11", "12", "13", "14", "15"]);
-  assert.deepEqual(newestFirst, before);
-  assert.deepEqual(latestTrendPoints([newestFirst[5], newestFirst[0], newestFirst[14]], 2).map((point) => point.meetingId), ["10", "15"]);
-  assert.deepEqual(latestTrendPoints([], 10), []);
 });
 
 test("CSV filenames identify the report, export type and date without path characters", () => {
@@ -110,7 +101,6 @@ test("report and Overview counts use the shared singular-aware helper", async ()
   const page = await readFile(new URL("../apps/dashboard/src/reports-page.tsx", import.meta.url), "utf8");
   const table = await readFile(new URL("../apps/dashboard/src/report-result-table.tsx", import.meta.url), "utf8");
   assert.match(page, /countText\(visibleResult\.pagination\.totalRows, "matching row"\)/);
-  assert.match(page, /countText\(shown\?\.pagination\.totalRows \?\? 0, "member"\)/);
   assert.doesNotMatch(page, /" matching rows"|\} members<\/span>/);
   assert.match(table, /countText\(count, "column"\)/);
 });
@@ -121,36 +111,4 @@ test("InfoTip content is always start-aligned, even inside right-aligned report 
   const rule = css.match(/^\.info-tip-content \{([^}]*)\}/m)?.[1] ?? "";
   assert.match(rule, /text-align: start;/);
   assert.match(rule, /white-space: normal;/);
-});
-
-test("an Overview To date before the attendance baseline is explained instead of requested", () => {
-  // Regression: From is locked to the baseline, so an earlier To was sent and came back as "Report dates must be valid and in order".
-  const baseline = "2026-08-24";
-  assert.deepEqual(leaderboardDateProblem({ useBaseline: true, baseline, from: "", to: "2026-08-01" }), { kind: "to-before-baseline", to: "2026-08-01", baseline });
-  assert.deepEqual(leaderboardDateProblem({ useBaseline: true, baseline, from: "", to: "2026-08-23" }), { kind: "to-before-baseline", to: "2026-08-23", baseline });
-  assert.equal(leaderboardDateProblem({ useBaseline: true, baseline, from: "", to: "2026-08-24" }), undefined);
-  assert.equal(leaderboardDateProblem({ useBaseline: true, baseline, from: "", to: "2026-11-19" }), undefined);
-  assert.equal(leaderboardDateProblem({ useBaseline: true, baseline, from: "", to: "" }), undefined);
-  // The fixed From field is ignored while the baseline is the period, and no baseline means nothing to be before.
-  assert.equal(leaderboardDateProblem({ useBaseline: true, baseline, from: "2026-12-01", to: "2026-09-01" }), undefined);
-  assert.equal(leaderboardDateProblem({ useBaseline: true, baseline: "", from: "", to: "2026-08-01" }), undefined);
-});
-
-test("Overview fixed dates with From after To are explained, and blank or equal dates are fine", () => {
-  assert.deepEqual(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-10", to: "2026-10-01" }), { kind: "from-after-to", from: "2026-10-10", to: "2026-10-01" });
-  assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-01", to: "2026-10-01" }), undefined);
-  assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-01", to: "2026-10-31" }), undefined);
-  assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-10", to: "" }), undefined);
-  assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2026-08-24", from: "", to: "2026-10-01" }), undefined);
-  // With fixed dates the baseline doesn't limit To: a future or later baseline is not applied (all history).
-  assert.equal(leaderboardDateProblem({ useBaseline: false, baseline: "2027-01-04", from: "", to: "2026-10-01" }), undefined);
-});
-
-test("the Overview's date pickers stop at the baseline, or at each other with fixed dates", () => {
-  assert.deepEqual(leaderboardDateLimits({ useBaseline: true, baseline: "2026-08-24", from: "2026-10-10", to: "2026-10-01" }), { toMin: "2026-08-24" });
-  assert.deepEqual(leaderboardDateLimits({ useBaseline: true, baseline: "", from: "", to: "" }), {});
-  assert.deepEqual(leaderboardDateLimits({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-10", to: "2026-10-31" }), { toMin: "2026-10-10", fromMax: "2026-10-31" });
-  assert.deepEqual(leaderboardDateLimits({ useBaseline: false, baseline: "2026-08-24", from: "2026-10-10", to: "" }), { toMin: "2026-10-10" });
-  assert.deepEqual(leaderboardDateLimits({ useBaseline: false, baseline: "2026-08-24", from: "", to: "2026-10-31" }), { fromMax: "2026-10-31" });
-  assert.deepEqual(leaderboardDateLimits({ useBaseline: false, baseline: "2027-01-04", from: "", to: "" }), {});
 });

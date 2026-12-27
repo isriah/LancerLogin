@@ -364,6 +364,11 @@
       "area": "Public documentation",
       "seconds": 18
     },
+    "report-dashboard.spec.ts": {
+      "group": "core",
+      "area": "Roster, members and reports",
+      "seconds": 25
+    },
     "roster-baseline-request.spec.ts": {
       "group": "core",
       "area": "Roster, members and reports",

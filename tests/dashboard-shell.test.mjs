@@ -399,14 +399,13 @@ test("attendance actions preserve their layout and mute unavailable choices", as
   assert.match(styles, /min-width: 4\.8rem/);
 });
 
-test("reports are a routed workspace with a paginated leaderboard and saved report builder", async () => {
+test("reports are a routed workspace with a widget dashboard and saved report builder", async () => {
   const reports = await readFile("apps/dashboard/src/reports-page.tsx", "utf8");
   const styles = await readFile("apps/dashboard/src/styles.css", "utf8");
   assert.match(reports, /\/reports\/catalog/);
   assert.match(reports, /\/reports\/views/);
-  assert.match(reports, /\/reports\/leaderboard/);
+  assert.match(reports, /<ReportDashboard /);
   assert.match(reports, /\/reports\/query/);
-  assert.match(reports, /reportQuery\(filters\)/);
   assert.match(reports, /Historical membership/);
   // Module filters such as Outreach labels render from the filter definitions their modules contribute, as + Filter list filters.
   const popovers = await readFile("apps/dashboard/src/report-filter-popover.tsx", "utf8");
@@ -414,17 +413,10 @@ test("reports are a routed workspace with a paginated leaderboard and saved repo
   assert.match(reports, /<ReportChoiceFilter key=\{filter\.id\} title=\{filter\.label\}/);
   assert.match(popovers, /<legend className="visually-hidden">\{title\} matching<\/legend>/);
   assert.match(reports, /moduleFilterSelection\(definition, filter\)/);
-  assert.match(reports, /From<DateInput /);
-  assert.match(reports, /Meeting type<select/);
-  assert.match(reports, /Active roster/);
-  assert.match(reports, /Team overall rate trend/);
-  const chart = await readFile("apps/dashboard/src/attendance-trend-chart.tsx", "utf8");
-  assert.match(chart, /role="group" aria-label="Team overall rate trend"/);
-  assert.match(chart, /<button[^>]+aria-label=\{`\$\{dates\[index\]\.full\}/);
-  assert.match(chart, /aria-live="polite"/);
-  assert.match(reports, /Review contest/);
-  assert.match(reports, /Approve and mark present/);
-  assert.match(reports, /\/discord\/contests\/resolve/);
+  const contests = await readFile("apps/dashboard/src/report-contests.tsx", "utf8");
+  assert.match(contests, /Review contest/);
+  assert.match(contests, /Approve and mark present/);
+  assert.match(contests, /\/discord\/contests\/resolve/);
   assert.match(reports, /lancerlogin-reports-view/);
   assert.match(reports, /Operational baseline/);
   assert.match(reports, /All history/);
@@ -441,27 +433,26 @@ test("reports are a routed workspace with a paginated leaderboard and saved repo
   assert.match(reports, /report-period-chip/);
   assert.match(reports, /aria-label="Add filter"/);
   assert.doesNotMatch(reports, /className="tab-order"/);
-  assert.match(styles, /\.report-filters/);
   assert.match(styles, /\.report-tabs/);
   assert.match(styles, /\.report-pagination/);
 });
 
 test("contest review takes an optional note and keeps failures beside the unresolved contest", async () => {
-  const reports = await readFile("apps/dashboard/src/reports-page.tsx", "utf8");
+  const reports = await readFile("apps/dashboard/src/report-contests.tsx", "utf8");
   assert.match(reports, /const\s*\[reviewError,\s*setReviewError\]\s*=\s*useState\(""\)/);
   assert.doesNotMatch(reports, /A review reason is required/);
   assert.match(reports, /createdAt: reviewing\.createdAt, resolution, reviewNote:\s*note/);
-  assert.match(reports, /setReviewError\(\(error as Error\)\.message\)/);
-  assert.match(reports, /Review note \(optional\)<textarea value=\{reviewNote\} maxLength=\{500\} aria-invalid=\{Boolean\(reviewError\)\}/);
+  assert.match(reports, /setReviewError\(\(failure as Error\)\.message\)/);
+  assert.match(reports, /Review note \(optional\)<textarea value=\{note\} maxLength=\{500\} aria-invalid=\{Boolean\(reviewError\)\}/);
   assert.match(reports, /id="contest-review-error"[^>]+role="alert"/);
 });
 
-test("pending contests use meeting detail, the global notifier, and the Reports leaderboard", async () => {
+test("pending contests use meeting detail, the global notifier, and the Reports notice", async () => {
   const shell = await readFile("apps/dashboard/src/app-shell.tsx", "utf8");
   const indicator = await readFile("apps/dashboard/src/contest-indicator.tsx", "utf8");
   const reviewList = await readFile("apps/dashboard/src/contest-review-list.tsx", "utf8");
   const home = await readFile("apps/dashboard/src/home-page.tsx", "utf8");
-  const reports = await readFile("apps/dashboard/src/reports-page.tsx", "utf8");
+  const reports = await readFile("apps/dashboard/src/report-contests.tsx", "utf8");
   const styles = await readFile("apps/dashboard/src/styles.css", "utf8");
   assert.match(shell, /ContestIndicator/);
   assert.match(shell, /ContestIndicator enabled=\{attendanceReady && integrations\.discord\.configured\}/);
@@ -486,7 +477,7 @@ test("pending contests use meeting detail, the global notifier, and the Reports 
   assert.match(reviewList, />Shared review note \(optional\)<textarea/);
   assert.match(reviewList, /window\.dispatchEvent\(new Event\(contestsChangedEvent\)\)/);
   assert.doesNotMatch(home, /ContestReviewList|\/discord\/contests|Attendance contests/);
-  assert.match(reports, /className="task-card contest-report"/);
+  assert.match(reports, /className="task-card ui-card contest-report"/);
   assert.doesNotMatch(styles, /\.reports-page \.contest-report \{ display: none; \}/);
 });
 
@@ -495,8 +486,6 @@ test("dashboard cards keep their spacing and operational actions aligned", async
   const roster = await readFile("apps/dashboard/src/roster-page.tsx", "utf8");
   assert.match(styles, /--card-padding: var\(--space-5\)/);
   assert.match(styles, /\.attendance-card \.panel-heading \{ padding: var\(--card-padding\)/);
-  assert.match(styles, /\.report-grid \{ display: grid; grid-template-columns: minmax\(0,1\.5fr\) minmax\(18rem,1fr\)/);
-  assert.match(styles, /\.leaderboard-card \{ grid-row: span 2; \}/);
   assert.match(styles, /\.roster-row \{[^}]*minmax\(15rem,max-content\)/);
   assert.match(styles, /\.roster-row\.with-discord \{[^}]*grid-template-columns:[^}]*minmax\(15rem,max-content\)/);
   assert.match(styles, /\.roster-row > \* \{ align-self: center/);
@@ -576,7 +565,6 @@ test("member detail routes preserve deep links, history, and role-limited action
   const detail = await readFile("apps/dashboard/src/member-detail-page.tsx", "utf8");
   assert.match(shell, /path\.startsWith\("\/roster\/"\)/);
   assert.match(roster, /RouteLink href=\{`\/roster\/\$\{encodeURIComponent\(current\.memberId\)/);
-  assert.match(reports, /href=\{`\/roster\/\$\{encodeURIComponent\(item\.member\.memberId\)/);
   assert.match(detail, /\/admin\/members\/\$\{encodeURIComponent\(memberId\)\}\/history/);
   assert.match(detail, /Complete attendance history/);
   assert.match(detail, /Check-in/);
@@ -681,7 +669,7 @@ test("integration setup distinguishes saved credentials from verified connection
   assert.match(source, /field="applicationId" label="Application ID"/);
   assert.match(source, /During verification, LancerLogin creates or updates only the guild-scoped/);
   assert.match(source, /<code>\/attendance-report<\/code>/);
-  assert.match(source, /<code>\/code<\/code>, and <code>\/label<\/code> commands, plus the commands each installed plugin declares/);
+  assert.match(source, /<code>\/code<\/code>, <code>\/checkin<\/code>, <code>\/checkout<\/code>, <code>\/label<\/code>, and <strong>List reactions<\/strong> commands, plus the commands each installed plugin declares/);
   assert.match(source, /Outreach adds <code>\/outreach-submit<\/code>, <code>\/outreach-correction<\/code>, <code>\/outreach-report<\/code> and <code>\/outreach-checkin<\/code>/);
   assert.match(source, /Outreach commands remain unavailable until the Outreach module is enabled and ready/);
   assert.match(source, /server's Core and Outreach commands/);

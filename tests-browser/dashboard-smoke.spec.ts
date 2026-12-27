@@ -94,7 +94,7 @@ test("member links share route state across Roster, Reports, direct loads, and b
   await expect(page.getByRole("heading", { name: "Avery Stone" })).toBeVisible();
 
   await page.goto("/reports");
-  await page.getByRole("link", { name: /Avery Stone/ }).click();
+  await page.getByRole("article", { name: "Below target" }).getByRole("link", { name: /Avery Stone/ }).click();
   await expect(page).toHaveURL(/\/roster\/A-101$/);
   await expect(page.getByRole("heading", { name: "Avery Stone" })).toBeVisible();
 
@@ -201,8 +201,6 @@ test("contest notifier opens an accessible review popup with context and refresh
   });
   await page.goto("/reports");
   await expect(page.getByRole("heading", { name: "Reports", exact: true })).toBeVisible();
-  await expect(page.getByLabel("Meeting type")).toBeVisible();
-  await expect(page.getByLabel("Roster")).toBeVisible();
   await expect(page.locator(".contest-report").getByRole("heading", { name: "Contests awaiting review" })).toBeVisible();
   const indicator = page.getByRole("button", { name: "1 attendance contest awaiting review. Open contest review." });
   await indicator.click();
@@ -276,59 +274,19 @@ test("global contest review distinguishes partial, missing, and complete raw sca
   }
 });
 
-test("Reports filters completed Regular and Optional meetings without hiding All meetings", async ({ page }) => {
-  // The preview includes completed meetings of each type. This specifically avoids the
-  // prior gap, where the smoke test had only active or future meetings to filter.
-  await page.goto("/reports");
-  const meetingType = page.getByLabel("Meeting type");
-
-  await expect(page.getByText(/Showing \d+ completed meeting/)).toHaveCount(0);
-  await meetingType.selectOption("required");
-  await expect(meetingType).toHaveValue("required");
-  await meetingType.selectOption("optional");
-  await expect(meetingType).toHaveValue("optional");
-  await meetingType.selectOption("all");
-  await expect(meetingType).toHaveValue("all");
-});
-
-test("Reports identifies preserved history when no operational baseline is configured", async ({ page }) => {
-  await page.goto("/reports");
-  const reportingPeriod = page.getByLabel("Reporting period");
-  await expect(reportingPeriod).toHaveValue("custom");
-  await expect(reportingPeriod).toBeEnabled();
-  await expect(reportingPeriod.locator('option[value="baseline"]')).toHaveAttribute("disabled", "");
-  await expect(page.getByText(/Showing \d+ completed meeting/)).toHaveCount(0);
-});
-
-test("Reports defaults to a configured operational baseline while preserving historical access", async ({ page }) => {
-  const baseline = new Date(Date.now() - 3.5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  await page.route("**/reports/leaderboard*", async (route) => {
-    const response = await route.fetch();
-    const payload = await response.json();
-    await route.fulfill({ response, json: { ...payload, baseline } });
-  });
-  await page.goto("/reports");
-
-  const reportingPeriod = page.getByLabel("Reporting period");
-  await expect(reportingPeriod).toHaveValue("baseline");
-  await expect(reportingPeriod.locator('option[value="baseline"]')).not.toHaveAttribute("disabled", "");
-  await expect(page.getByLabel("From")).toBeDisabled();
-  await expect(page.getByLabel("From")).toHaveValue(baseline);
-
-  await reportingPeriod.selectOption("custom");
-  await expect(page.getByLabel("From")).toBeEnabled();
-  await expect(page.getByText(/Showing \d+ completed meeting/)).toHaveCount(0);
-});
-
 test("Reports selectors keep selected values and inset arrows visible at supported widths", async ({ page }) => {
   for (const width of [390, 800, 1280]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/reports");
     await expect(page.getByRole("heading", { level: 1, name: "Reports" })).toBeVisible();
-    await expect(page.getByLabel("Reporting period")).toHaveValue("custom");
+    await page.getByRole("button", { name: "Customize", exact: true }).click();
+    // The widget editor has the page's selectors: a bar chart's shows the most of them.
+    await page.getByRole("button", { name: "Edit Highest attendance" }).click();
+    await expect(page.getByRole("dialog").getByRole("combobox", { name: "Period", exact: true })).toBeVisible();
+    await page.getByRole("dialog").locator(".dashboard-filters > summary").click();
     await page.evaluate(() => document.fonts.ready);
 
-    const geometries = await page.locator(".reports-page select").evaluateAll((selectors) => selectors.map((selector) => {
+    const geometries = await page.getByRole("dialog").locator("select").evaluateAll((selectors) => selectors.map((selector) => {
       const element = selector as HTMLSelectElement;
       const bounds = element.getBoundingClientRect();
       const styles = getComputedStyle(element);
@@ -348,7 +306,7 @@ test("Reports selectors keep selected values and inset arrows visible at support
       };
     }));
 
-    expect(geometries).toHaveLength(8);
+    expect(geometries).toHaveLength(9);
     for (const geometry of geometries) {
       expect(geometry.left).toBeGreaterThanOrEqual(0);
       expect(geometry.right).toBeLessThanOrEqual(geometry.clientWidth);

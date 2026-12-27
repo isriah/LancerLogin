@@ -9,6 +9,8 @@ import { activeMemberLabelChangesStatement, foldMemberLabels, type NamedLabelCha
 
 /** A non-test, non-deleted meeting that starts on the organization-local date asked for. */
 export type DayMeeting = { id: string; title: string; startsAt: string; endsAt: string; required: boolean; audienceMode: "all" | "labels"; audienceLabelIds: string[] };
+/** A meeting in a range of organization-local dates (SDK 1.20.0), with the date it starts on. */
+export type RangeMeeting = DayMeeting & { localDate: string };
 /** A member's first kiosk, Discord or dashboard check-in for one of the day's meetings. */
 export type DayPresence = { memberId: string; meetingId: string; firstCheckInAt: string; checkedOut: boolean };
 export type DayExpectationReason = "expected" | "inactive" | "before_start" | "outside_audience";
@@ -17,6 +19,8 @@ export type DayExpectation = { memberId: string; expected: boolean; reason: DayE
 export type AttendanceDayOptions = { readonly requiredOnly?: boolean };
 
 const meetingLimit = 100;
+const rangeMeetingLimit = 300;
+const rangeDayLimit = 31;
 const presenceLimit = 5000;
 const memberLimit = 500;
 
@@ -64,20 +68,25 @@ const dayMeetingsWhere = "installation_id=? AND deleted_at IS NULL AND is_test=0
 
 type MeetingRow = { id: string; title: string; startsAt: string; endsAt: string; required: number; audienceMode: "all" | "labels" };
 
-function readDayMeetings(scoped: D1Database, installationId: string, range: [string, string]) {
+function readDayMeetings(scoped: D1Database, installationId: string, range: [string, string], limit = meetingLimit) {
   return Promise.all([
     installationTimeZone(scoped, installationId),
-    scoped.prepare(`SELECT id,title,starts_at AS startsAt,ends_at AS endsAt,required,audience_mode AS audienceMode FROM meetings WHERE ${dayMeetingsWhere} ORDER BY starts_at,id LIMIT ${meetingLimit}`).bind(installationId, ...range).all<MeetingRow>(),
+    scoped.prepare(`SELECT id,title,starts_at AS startsAt,ends_at AS endsAt,required,audience_mode AS audienceMode FROM meetings WHERE ${dayMeetingsWhere} ORDER BY starts_at,id LIMIT ${limit}`).bind(installationId, ...range).all<MeetingRow>(),
     scoped.prepare(`SELECT a.meeting_id AS meetingId,a.label_id AS labelId FROM meeting_audience_labels a WHERE a.installation_id=? AND a.meeting_id IN (SELECT id FROM meetings WHERE ${dayMeetingsWhere}) ORDER BY a.meeting_id,a.label_id`).bind(installationId, installationId, ...range).all<{ meetingId: string; labelId: string }>(),
   ]);
 }
 
 function dayMeetings(localDate: string, timeZone: string, meetings: MeetingRow[], audience: { meetingId: string; labelId: string }[], options: AttendanceDayOptions = {}): DayMeeting[] {
+  return rangeMeetings(localDate, localDate, timeZone, meetings, audience, options).map(({ localDate: _day, ...meeting }) => meeting);
+}
+
+function rangeMeetings(from: string, to: string, timeZone: string, meetings: MeetingRow[], audience: { meetingId: string; labelId: string }[], options: AttendanceDayOptions = {}): RangeMeeting[] {
   const audienceByMeeting = new Map<string, string[]>();
   for (const row of audience) audienceByMeeting.set(row.meetingId, [...(audienceByMeeting.get(row.meetingId) ?? []), row.labelId]);
   return meetings
-    .filter((meeting) => policyLocalDate(meeting.startsAt, timeZone) === localDate && (!options.requiredOnly || Boolean(meeting.required)))
-    .map((meeting) => ({ id: meeting.id, title: meeting.title, startsAt: meeting.startsAt, endsAt: meeting.endsAt, required: Boolean(meeting.required), audienceMode: meeting.audienceMode ?? "all", audienceLabelIds: audienceByMeeting.get(meeting.id) ?? [] }));
+    .map((meeting) => ({ ...meeting, localDate: policyLocalDate(meeting.startsAt, timeZone) }))
+    .filter((meeting) => meeting.localDate >= from && meeting.localDate <= to && (!options.requiredOnly || Boolean(meeting.required)))
+    .map((meeting) => ({ localDate: meeting.localDate, id: meeting.id, title: meeting.title, startsAt: meeting.startsAt, endsAt: meeting.endsAt, required: Boolean(meeting.required), audienceMode: meeting.audienceMode ?? "all", audienceLabelIds: audienceByMeeting.get(meeting.id) ?? [] }));
 }
 
 /** An installation without a configured time zone has not finished Attendance setup. */
@@ -97,6 +106,20 @@ export async function meetingsOnLocalDate(db: D1Database, installationId: string
   const read = await unlessUnconfigured(readDayMeetings(scoped, installationId, paddedRange(localDate))); if (!read) return undefined;
   const [timeZone, meetings, audience] = read;
   return dayMeetings(localDate, timeZone, meetings.results ?? [], audience.results ?? [], options);
+}
+
+/**
+ * Attendance meetings (at most 300) that start on the organization-local dates `from` to `to`, both included (SDK 1.20.0),
+ * oldest first, each with its `localDate`: a week's meetings in one batch instead of one per day. At most 31 days. Otherwise
+ * as `meetingsOnLocalDate`: no deleted or test meetings, and undefined while Attendance is disabled or not set up.
+ */
+export async function meetingsInLocalDateRange(db: D1Database, installationId: string, from: string, to: string, options: AttendanceDayOptions = {}): Promise<RangeMeeting[] | undefined> {
+  requireLocalDate(from); requireLocalDate(to);
+  if (to < from || to > shiftDate(from, rangeDayLimit - 1)) throw new HttpError(400, `The date range must run forward and cover at most ${rangeDayLimit} days`);
+  const scoped = await attendanceDatabase(db); if (!scoped) return undefined;
+  const read = await unlessUnconfigured(readDayMeetings(scoped, installationId, [paddedRange(from)[0], paddedRange(to)[1]], rangeMeetingLimit)); if (!read) return undefined;
+  const [timeZone, meetings, audience] = read;
+  return rangeMeetings(from, to, timeZone, meetings.results ?? [], audience.results ?? [], options);
 }
 
 /**

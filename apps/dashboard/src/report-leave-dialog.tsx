@@ -36,7 +36,8 @@ export function ReportConfirmDialog({ title, description, confirmLabel, busyLabe
   </section></div>;
 }
 
-export function ReportLeaveDialog({ onSave, onLeave, onCancel }: {
+export function ReportLeaveDialog({ subject = "report", onSave, onLeave, onCancel }: {
+  subject?: "report" | "dashboard";
   onSave: () => Promise<ReportSaveResult>;
   onLeave: () => void | Promise<void>;
   onCancel: () => void;
@@ -53,7 +54,7 @@ export function ReportLeaveDialog({ onSave, onLeave, onCancel }: {
     try {
       if (save) {
         const result = await onSave();
-        if (!result.ok) { setError(result.error ?? "The report could not be saved. Your changes are still here."); return; }
+        if (!result.ok) { setError(result.error ?? `The ${subject} could not be saved. Your changes are still here.`); return; }
       }
       await onLeave();
     } catch (cause) { setError((cause as Error).message); }
@@ -61,7 +62,7 @@ export function ReportLeaveDialog({ onSave, onLeave, onCancel }: {
   }
   return <div className="dialog-backdrop"><section ref={dialog} className="ui-dialog report-leave-dialog" role="dialog" aria-modal="true" aria-labelledby="report-leave-title" aria-describedby="report-leave-help" aria-busy={busy} tabIndex={-1}>
     <h2 id="report-leave-title">Save changes before leaving?</h2>
-    <p id="report-leave-help">Save this report, discard unsaved changes, or cancel to keep working.</p>
+    <p id="report-leave-help">Save this {subject}, discard unsaved changes, or cancel to keep working.</p>
     {error && <p className="ui-status" data-tone="error" role="alert">{error}</p>}
     <div className="dialog-actions">
       <button className="ui-button" type="button" disabled={busy} data-modal-initial-focus onClick={onCancel}>Cancel</button>

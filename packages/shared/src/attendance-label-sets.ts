@@ -137,14 +137,6 @@ export function weightsTip(name: string): RateTip {
 /** The note under a table whose sets include weighted policies. */
 export const weightNote = (names: readonly string[]): string => `${names.join(", ")} ${names.length === 1 ? "uses" : "use"} meeting weights: some meetings count more than once. Counts are plain meetings; the rate uses the weights.`;
 
-/** The Leaderboard heading tip: what the ranking uses, a worked example, and how to switch. */
-export function leaderboardTip(label?: { name: string; policy: Pick<LabelPolicySummary, "ruleType" | "target" | "excusedHandling" | "weighted"> }): RateTip & { switchHint: string } {
-  if (!label) return { title: "Ranked by Overall rate", definition: `${attendanceTerms.overallRate.definition} Overall rate follows these filters. Below target uses each policy's current-standing window.`, example: overallExample(), switchHint: "Choose one label in Label group to rank by that label's Attendance rate." };
-  const { name, policy } = label;
-  const basis = policy.ruleType === "weekly_count" ? "weeks met ÷ weeks due" : `meetings attended ÷ meetings counted, with excused meetings ${policy.excusedHandling === "count_missed" ? "counted as missed" : "left out"} under this policy`;
-  return { title: "Ranked by Attendance rate", definition: `One label is chosen, so members are ranked by ${name}'s Attendance rate: ${basis}.`, example: policy.ruleType === "weekly_count" ? weeklyExample(policy.target) : percentageExample({ target: policy.target, excusedHandling: policy.excusedHandling, weighted: policy.weighted }), switchHint: "Choose All labels to rank by Overall rate again." };
-}
-
 export type CalcStep = { label: string; value: string; result?: boolean };
 export type CalcGroup = { title: string; summary: string; steps: CalcStep[]; status?: AttendancePolicyStatus; statusLabel?: string };
 /** A member's own Overall rate, explained step by step for their profile. */

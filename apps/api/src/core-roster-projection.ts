@@ -71,16 +71,18 @@ export async function activeRosterIdentityForDiscord(db: D1Database, installatio
  * One roster label (SDK 1.11.0). `active` is false for a label an Admin archived: it keeps its history but is not offered.
  * `color` (SDK 1.14.0) is the linked Discord role's color as `#rrggbb`, or null when the label has no linked role or the
  * role has no color. Show it with `LabelChip` from `@lancerlogin/module-sdk/dashboard`, never as text color.
+ * `discordRole` (SDK 1.20.0) is the Discord role an Admin linked to the label, or null when none is linked: use its `id` to
+ * ping the role. The label, not the role, says who is in the group; `name` is the role's name when Core last saved the link.
  */
-export type RosterLabel = { id: string; name: string; active: boolean; color: string | null };
+export type RosterLabel = { id: string; name: string; active: boolean; color: string | null; discordRole: { id: string; name: string; guildId: string } | null };
 
 /**
  * Every roster label of the installation, including labels no member holds yet, ordered by name (at most 500). For a
  * module setting that refers to labels: store the ID, which survives a rename. One D1 query.
  */
 export async function listLabels(db: D1Database, installationId: string): Promise<RosterLabel[]> {
-  const rows = await db.prepare("SELECT l.id,l.name,l.active,(SELECT printf('#%06x',x.role_color) FROM discord_label_role_mappings x WHERE x.installation_id=l.installation_id AND x.label_id=l.id AND x.role_color>0) AS color FROM member_labels l WHERE l.installation_id=? ORDER BY l.name COLLATE NOCASE,l.id LIMIT 500").bind(installationId).all<{ id: string; name: string; active: number; color: string | null }>();
-  return (rows.results ?? []).map((row) => ({ id: row.id, name: row.name, active: Number(row.active) === 1, color: row.color ?? null }));
+  const rows = await db.prepare("SELECT l.id,l.name,l.active,CASE WHEN x.role_color>0 THEN printf('#%06x',x.role_color) END AS color,x.role_id AS roleId,x.role_name AS roleName,x.guild_id AS guildId FROM member_labels l LEFT JOIN discord_label_role_mappings x ON x.installation_id=l.installation_id AND x.label_id=l.id WHERE l.installation_id=? ORDER BY l.name COLLATE NOCASE,l.id LIMIT 500").bind(installationId).all<{ id: string; name: string; active: number; color: string | null; roleId: string | null; roleName: string | null; guildId: string | null }>();
+  return (rows.results ?? []).map((row) => ({ id: row.id, name: row.name, active: Number(row.active) === 1, color: row.color ?? null, discordRole: row.roleId ? { id: row.roleId, name: row.roleName ?? "", guildId: row.guildId ?? "" } : null }));
 }
 
 /** One dated label change with the label's name, in the order changes take effect (effective date, then creation, then id). */

@@ -312,6 +312,9 @@ test("a pasted token replaces the earlier pair for both uses, and removing it tu
     // A wrong key (rotated INTEGRATION_KEY) makes it unreadable; the earlier secrets are still not used in its place.
     const rotated = await withGitHubCredentials(environment(db, { INTEGRATION_KEY: "B".repeat(43), WEB_UPDATE_TOKEN: legacyDispatch }));
     assert.equal(rotated.WEB_UPDATE_TOKEN, undefined); assert.deepEqual(rotated.githubCredential, { source: "none", verifiedAt: stored(db)[0]!.verified_at, removed: false, unreadable: true, selection: "none", savedWithoutContents: false });
+    // The refresh workflow cannot repair a pasted token, so the card has no refresh row to call unknown.
+    const lost = await (await send(environment(db, { INTEGRATION_KEY: "B".repeat(43) }), "/admin/web-updates/status")).json() as { setup: { refreshRun?: unknown; credential: { unreadable: boolean } } };
+    assert.equal(lost.setup.credential.unreadable, true); assert.equal(lost.setup.refreshRun, undefined);
 
     const removed = await remove(env); assert.equal(removed.status, 200); assert.deepEqual(await removed.json(), { removed: true, moduleChanges: "removed" });
     const rows = stored(db);
@@ -701,7 +704,7 @@ test("a token saved without Contents is asked again on Check again, and serves m
 
 test("Check again rereads each part when its own limit allows, and says how long until anything can be read again", async (t) => {
   const db = database(t); const env = environment(db);
-  type Answer = { setup: { credential: { savedWithoutContents: boolean } }; retryAfterMs?: number; throttled?: boolean };
+  type Answer = { setup: { credential: { savedWithoutContents: boolean } }; retryAfterMs?: number; tokenRetryAfterMs?: number; throttled?: boolean };
   const recheck = async () => await (await send(env, "/admin/web-updates/setup/recheck", { method: "POST", body: {} })).json() as Answer;
   await withGitHub({ contents: 403 }, async () => { assert.equal((await put(env, pasted)).status, 200); });
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T12:00:00Z") });
@@ -710,7 +713,7 @@ test("Check again rereads each part when its own limit allows, and says how long
     const setupReads = () => calls.filter((call) => call.path.includes("/actions/workflows/")).length;
     // Both parts run; the setup checks can run again first, in 30 seconds.
     const first = await recheck();
-    assert.equal(contentsReads(), 1); assert.ok(setupReads() > 0); assert.equal(first.throttled, undefined); assert.equal(first.retryAfterMs, 30_000);
+    assert.equal(contentsReads(), 1); assert.ok(setupReads() > 0); assert.equal(first.throttled, undefined); assert.equal(first.retryAfterMs, 30_000); assert.equal(first.tokenRetryAfterMs, undefined);
     // Within both limits nothing is read, and the answer says so and how long to wait.
     const before = calls.length; t.mock.timers.tick(10_000);
     const blocked = await recheck();
@@ -721,7 +724,7 @@ test("Check again rereads each part when its own limit allows, and says how long
     const setupOnly = setupReads();
     const second = await recheck();
     assert.ok(setupReads() > setupOnly, "the setup checks were read again"); assert.equal(contentsReads(), 1);
-    assert.equal(second.throttled, undefined); assert.equal(second.retryAfterMs, 30_000);
+    assert.equal(second.throttled, undefined); assert.equal(second.retryAfterMs, 30_000); assert.equal(second.tokenRetryAfterMs, 30_000, "the token was not checked, and the answer says when it can be");
     // A module page asks about contents at its own minute; that delays only the contents part of Check again.
     t.mock.timers.tick(30_000);
     assert.equal(await refreshContentsAccess(env as never), false); assert.equal(contentsReads(), 2);

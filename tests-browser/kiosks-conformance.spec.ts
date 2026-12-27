@@ -76,7 +76,7 @@ for (const width of [390, 1280]) test(`Per-kiosk enrollment popup selects a memb
     await route.fulfill({ json: { session, cancelled: method === "DELETE" } });
   });
   await page.goto("/kiosks");
-  const begin = page.getByRole("button", { name: `Begin enrollment on ${longDeviceName}` });
+  const begin = page.getByRole("group", { name: longDeviceName }).getByRole("button", { name: "Begin enrollment", exact: true });
   await expect(page.getByRole("button", { name: /^Begin enrollment/ })).toHaveCount(1);
   await expect(page.locator(".kiosk-device-switcher").getByRole("button", { name: /^Begin enrollment/ })).toHaveCount(0);
   // One enrollment button for the selected kiosk shares the card's bottom row with Manage kiosk.
@@ -113,7 +113,7 @@ for (const { name, options, kiosk, reason } of [
   const [device] = kioskFor(options.state ?? "healthy", options.reportedAuthenticationMethod);
   await page.route("**/admin/kiosks", route => route.fulfill({ json: { kiosks: [{ ...device, configuredAuthenticationMethod: options.configuredAuthenticationMethod ?? "fingerprint", ...kiosk }, retiredKiosk] } }));
   await page.goto("/kiosks");
-  const begin = page.getByRole("button", { name: `Begin enrollment on ${longDeviceName}` });
+  const begin = page.getByRole("group", { name: longDeviceName }).getByRole("button", { name: "Begin enrollment", exact: true });
   await expect(begin).toBeDisabled();
   await expect(page.locator("#kiosk-enrollment-reason")).toHaveText(reason);
   await expect(begin).toHaveAttribute("aria-describedby", "kiosk-enrollment-reason");
@@ -408,6 +408,7 @@ test("multiple active kiosks remain independently selectable and manageable", as
   await expect(switcher.getByRole("button", { name: /^Workshop entrance/ })).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator(".kiosk-device-card > .kiosk-state")).toHaveCount(0);
   await expect(page.locator(".kiosk-summary")).toContainText("0.17.0");
+  await expect(page.getByRole("group", { name: "Workshop entrance" }).getByRole("heading", { level: 3, name: "Workshop entrance" })).toBeVisible();
 
   await page.getByRole("button", { name: "Add kiosk" }).click();
   const dialog = page.getByRole("dialog", { name: "Add kiosk" });

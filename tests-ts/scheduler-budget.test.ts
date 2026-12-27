@@ -106,7 +106,8 @@ test("an idle pass reads maintenance, module state and each integration record o
   // People matching's job (core.notion-people) is switched off here and ends after its one opening batch of two reads,
   // which this fake records as two: a single D1 query on a real database.
   assert.equal(count("FROM notion_people_settings"), 1); assert.equal(count("FROM notion_people_sync"), 1);
-  assert.ok(queries.length < 32, `an idle pass costs ${queries.length} D1 queries`);
+  // The check-in message job opens the same way, with one batch of three reads recorded as three.
+  assert.ok(queries.length < 35, `an idle pass costs ${queries.length} D1 queries`);
   assert.deepEqual(logs, [], "nothing is deferred while the pass is idle");
 });
 

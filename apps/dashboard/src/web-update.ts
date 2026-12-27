@@ -244,6 +244,7 @@ const errors: Record<string, string> = {
   dispatch_unresolved: "No unique workflow run could be matched to this request. Open the update workflow's runs in GitHub to find out whether it ran. Do not start another update until you know.",
   selection_credential_required: `Module changes from the dashboard are not set up. ${pasteToken}`,
   selection_switch_pending: "Module changes from the dashboard start once the deployment repository has switched to the LancerLogin workflow. Choose Switch to the LancerLogin workflow under Settings > Updates > Setup and merge the pull request it opens.",
+  selection_switch_unavailable: "Module changes from the dashboard are not available: the deployment repository still has upgrade-web.yml, and this installation cannot switch to the LancerLogin workflow because it does not know its installation slug. Edit lancerlogin.modules.json in the deployment repository instead.",
   selection_credential_expired: `The GitHub token has expired. ${pasteNewToken}`,
   selection_credential_rejected: `GitHub rejected the GitHub token. It was revoked, regenerated or has expired. ${pasteNewToken}`,
   selection_credential_permission: `Module changes need Contents: Read and write on the GitHub token. Edit the token on GitHub so it covers the deployment repository with that permission. ${sameToken}`,

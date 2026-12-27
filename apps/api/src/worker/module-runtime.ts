@@ -2,7 +2,8 @@ import { moduleCredentials } from "../integration-crypto.ts";
 import { firstDataService, firstVisitorKey, type FirstDataDeps } from "../first-data.ts";
 import { notionService, type NotionDeps } from "../module-notion.ts";
 import { evaluateAttendanceKept } from "../attendance-policy.ts";
-import { buildReportRows, reportDatasetDefinition, reportFilterSourceDataset, reportLabelsMatch, reportModuleFilters, type NormalizedReportDefinition } from "../report-builder.ts";
+import { buildMeetingRows } from "../report-meetings.ts";
+import { buildReportRows, filterAndSortReportRows, reportDatasetDefinition, reportFilterSourceDataset, reportLabelsMatch, reportModuleFilters, type NormalizedReportDefinition } from "../report-builder.ts";
 import { createModuleReportDispatcher, type ReportProjectionContext } from "../module-reporting.ts";
 import { type D1Database } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
@@ -23,23 +24,41 @@ import { discordCalendarIsReady, processDiscordCalendarOperations } from "./disc
 import { discordConfiguration, discordRequest } from "./discord-core.ts";
 import { syncDiscordManagedSurface } from "./discord-kiosk-status.ts";
 import { processDiscordLabelRoles } from "./discord-label-jobs.ts";
+import { processDiscordCheckInMessages } from "./discord-check-in-message.ts";
 import { processDiscordAnomalyReports, processDiscordAttendanceNotifications } from "./discord-notifications.ts";
 import { resendIsReady, sendModuleEmail } from "./email.ts";
 import { googleCalendarAccessToken, googleCalendarIsReady, googleCalendarOperationPath, googleCalendarProviderRequest, processGoogleCalendarOperations } from "./google-calendar.ts";
 import { policyData } from "./policy-data.ts";
 import type { ReportAccess } from "./reports.ts";
 
-export async function attendanceReportProjection(db: D1Database, definition: NormalizedReportDefinition, context: ReportProjectionContext) {
+/** Members' attendance for a report definition's period and filters, kept with the loaded data so reports that share them reuse it. */
+function attendancePeriod(data: Awaited<ReturnType<typeof policyData>>, definition: NormalizedReportDefinition, context: ReportProjectionContext) {
+  const meetings = data.meetings.filter((meeting) => definition.meetingType === "all" || Boolean(meeting.required) === (definition.meetingType === "required"));
+  const columnLabelIds = definition.columns.flatMap((column) => column.labelId ? [column.labelId] : []); const summaryLabelIds = [...new Set([...definition.labelIds, ...columnLabelIds])];
+  const historicalLabelIds = definition.membership === "historical" ? definition.labelIds : [];
+  const periodMembers = evaluateAttendanceKept(data, JSON.stringify(["builder", definition.meetingType, context.from ?? null, context.to ?? null, definition.membership, historicalLabelIds, definition.labelMatch, summaryLabelIds]), (source) => ({ ...source, meetings, from: context.from, to: context.to, membership: definition.membership, historicalLabelIds, historicalLabelMatch: definition.labelMatch, summaryLabelIds }))
+    .filter((item) => (definition.roster === "all" || Boolean(item.member.active)) && (definition.membership === "historical" ? !definition.labelIds.length || item.rows.length > 0 : reportLabelsMatch(item.currentLabelIds, definition.labelIds, definition.labelMatch)));
+  return { meetings, periodMembers };
+}
+
+/** Columns read from the current-standing evaluation; every other column comes from the report period's. */
+const currentStandingColumn = (key: string) => key.startsWith("attendance.policy.official-") || key === "attendance.policy.history" || key === "attendance.member.assigned-policies";
+/** `rowsOnly` skips the current-standing evaluation, about half the CPU, when no column reads it; `officialMembers` is then empty. */
+export async function attendanceReportProjection(db: D1Database, definition: NormalizedReportDefinition, context: ReportProjectionContext, { rowsOnly = false } = {}) {
   const data = await policyData(db);
   const resolved = { from: context.from, to: context.to };
-  const meetings = data.meetings.filter((meeting) => definition.meetingType === "all" || Boolean(meeting.required) === (definition.meetingType === "required"));
-  const officialMembers = evaluateAttendanceKept(data, "official"); const columnLabelIds = definition.columns.flatMap((column) => column.labelId ? [column.labelId] : []); const summaryLabelIds = [...new Set([...definition.labelIds, ...columnLabelIds])];
-  const historicalLabelIds = definition.membership === "historical" ? definition.labelIds : [];
-  const periodMembers = evaluateAttendanceKept(data, JSON.stringify(["builder", definition.meetingType, resolved.from ?? null, resolved.to ?? null, definition.membership, historicalLabelIds, definition.labelMatch, summaryLabelIds]), (source) => ({ ...source, meetings, from: resolved.from, to: resolved.to, membership: definition.membership, historicalLabelIds, historicalLabelMatch: definition.labelMatch, summaryLabelIds }))
-    .filter((item) => (definition.roster === "all" || Boolean(item.member.active)) && (definition.membership === "historical" ? !definition.labelIds.length || item.rows.length > 0 : reportLabelsMatch(item.currentLabelIds, definition.labelIds, definition.labelMatch)));
+  const officialMembers = rowsOnly && !definition.columns.some((column) => currentStandingColumn(column.key)) ? [] : evaluateAttendanceKept(data, "official"); const { meetings, periodMembers } = attendancePeriod(data, definition, context);
   const rows = buildReportRows({ definition, official: officialMembers, period: periodMembers, meetings, labels: data.labels, rules: data.rules, timeZone: data.timeZone, from: resolved.from, to: resolved.to });
   const matchingMemberIds = new Set(rows.map((row) => row.id));
   return { rows, periodMembers: periodMembers.filter((member) => matchingMemberIds.has(member.member.id)), officialMembers, meetings, labels: data.labels, rules: data.rules, timeZone: data.timeZone };
+}
+
+/** One row per meeting, with the attendance of the members the definition's filters choose. Test meetings are left out. */
+async function attendanceMeetingsProjection(db: D1Database, definition: NormalizedReportDefinition, context: ReportProjectionContext) {
+  const data = await policyData(db); const upcoming = definition.period.type === "upcoming"; const now = Date.now();
+  // Nobody has attended an upcoming meeting, so its members are not evaluated.
+  const members = upcoming ? [] : attendancePeriod(data, definition, context).periodMembers;
+  return filterAndSortReportRows(definition, buildMeetingRows({ definition, context, meetings: data.meetings, labels: data.labels, members, timeZone: data.timeZone, now }));
 }
 
 // Each registered job runs one small batch per scheduler slice (see platform-scheduler.ts), which on the Workers Free plan
@@ -55,9 +74,10 @@ export const attendanceRuntime = {
     "attendance.discord-channel": ({ env }) => syncDiscordManagedSurface(env),
     "attendance.discord-notices": ({ env }) => processDiscordAttendanceNotifications(env),
     "attendance.discord-anomalies": ({ env }) => processDiscordAnomalyReports(env),
+    "attendance.discord-check-in": ({ env }) => processDiscordCheckInMessages(env),
     "attendance.discord-label-roles": ({ env }) => processDiscordLabelRoles(env),
   },
-  reports: { "attendance.members": async (db, definition, context) => (await attendanceReportProjection(db, definition, context)).rows },
+  reports: { "attendance.members": async (db, definition, context) => (await attendanceReportProjection(db, definition, context)).rows, "attendance.meetings": attendanceMeetingsProjection },
 } satisfies Pick<ApiModuleContribution<Env>, "jobs" | "reports">;
 export const apiModules = createApiModuleSet<Env>(bundledModuleRegistry, installedApiModules.map((module) => module === attendanceApiModule ? { ...module, ...attendanceRuntime } : module));
 export const moduleReportDispatcher = createModuleReportDispatcher(bundledModuleRegistry, apiModules.all.flatMap((module) => module.reports ? [{ moduleId: module.moduleId, handlers: module.reports }] : []));

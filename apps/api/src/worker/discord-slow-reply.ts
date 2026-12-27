@@ -13,12 +13,15 @@ export type SlowReply = {
   readonly applicationId: string;
   /** Discord's 15-minute token for this one interaction. Anyone who has it can reply, so it is never stored or logged. */
   readonly token: string;
-  readonly work: () => Promise<string | DiscordReply | DiscordFormReply | null>;
+  /** Core's own private handlers may answer with several texts, each sent as its own message. */
+  readonly work: () => Promise<string | readonly string[] | DiscordReply | DiscordFormReply | null>;
   /** What to tell the member when the work throws. */
   readonly failure: (error: unknown) => string;
   readonly limitMs?: number;
   readonly wait?: (milliseconds: number) => Promise<void>;
 };
+
+const isTexts = (reply: unknown): reply is readonly string[] => Array.isArray(reply);
 
 /** The answer that starts the wait. Discord fixes here whether the reply is private; nothing later can change it. */
 export function slowReplyStart(mode: SlowReply["mode"]): Response {
@@ -52,7 +55,14 @@ export async function finishSlowReply(slow: SlowReply): Promise<void> {
     }
   }
   const original = "/messages/@original";
-  async function deliver(reply: string | DiscordReply | DiscordFormReply): Promise<boolean> {
+  async function deliver(reply: string | readonly string[] | DiscordReply | DiscordFormReply): Promise<boolean> {
+    if (isTexts(reply)) {
+      for (const [index, content] of reply.entries()) {
+        const message = { content, allowed_mentions: { parse: [] } };
+        if (!await (index ? send("POST", "", { ...message, flags: 64 }) : send("PATCH", original, message))) return false;
+      }
+      return reply.length > 0;
+    }
     const { type, data } = discordReplyBody(slow.owner, reply, slow.mode === "update", false);
     if (type === 7) return send("PATCH", original, data);
     const { flags, ...message } = data;

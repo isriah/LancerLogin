@@ -13,7 +13,7 @@ for (const cold of [false, true]) {
   test(`every Core report dataset stays within ${reportQueryBudget} D1 queries in a ${cold ? "new isolate's first request" : "warm isolate"}`, async (t) => {
     const results = await measureReportDatasets(worker, ["attendance"], { cold });
     for (const result of results) t.diagnostic(`${result.id}: ${result.queries} D1 queries`);
-    assert.deepEqual(results.map((result) => result.id.replace(/ \(every column\)$/, "")).filter((id, index, ids) => ids.indexOf(id) === index), ["core.members", "core.combined-members", "attendance.members"]);
+    assert.deepEqual(results.map((result) => result.id.replace(/ \(every column\)$/, "")).filter((id, index, ids) => ids.indexOf(id) === index), ["core.members", "core.combined-members", "attendance.members", "attendance.meetings"]);
     for (const result of results) assert.ok(result.queries <= reportQueryBudget, `${result.id} made ${result.queries} D1 queries:\n${result.log.join("\n")}`);
     // An Attendance report reads all its source data in one guarded batch, between the cache's two revision reads, rather
     // than one guarded batch per table.

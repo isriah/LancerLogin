@@ -477,7 +477,8 @@ export async function updateSetup(env: WebUpdateEnv): Promise<UpdateSetup> {
   const workflow = controller.workflow === "unknown" ? deployedWorkflow(env) : controller.workflow;
   // The refresh workflow only uploads the earlier environment secrets. On the launcher it is asked about only while those
   // secrets are what this Worker runs on; with a pasted token it has nothing to say, and a launcher-only repository lacks it.
-  const refreshApplies = workflow !== "launcher" || origin.source === "legacy";
+  // Nor does it help a pasted token that can no longer be read: only pasting it again does.
+  const refreshApplies = !origin.unreadable && (workflow !== "launcher" || origin.source === "legacy");
   const [repositoryFiles, refreshRun] = await Promise.all([
     usable ? repositoryFilesState(env, repo!) : unknownRepositoryFiles(env.RELEASE_VERSION),
     !refreshApplies ? undefined : usable ? refreshRunState(env, repo!) : unknownRefreshRun,

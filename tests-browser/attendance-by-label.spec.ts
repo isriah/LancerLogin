@@ -118,43 +118,7 @@ test("the report CSV has plain numbers, labelled headers with a plain hyphen and
   } finally { await runtime.dispose(); }
 });
 
-test("one label in Label group ranks the Overview by its Attendance rate with status pills and hides Below target", async ({ page, baseURL }) => {
-  const runtime = await installation(page, baseURL!);
-  try {
-    await page.goto("/reports");
-    const board = page.getByRole("table", { name: "Attendance overview" });
-    await expect(board.getByRole("row").nth(1)).toContainText("Test Student");
-    await expect(page.getByRole("heading", { name: "Below target" })).toBeVisible();
-    await expect(page.locator(".report-policy-alerts")).toContainText("Test Robotics Class: 0% of 80% · Below target");
-    await expect(board.getByRole("columnheader").nth(1)).toHaveText(/^Overall rate/);
-    await page.locator(".leaderboard-heading .info-tip-button").focus();
-    await expect(page.getByRole("tooltip").filter({ hasText: "Ranked by Overall rate" })).toContainText("Choose one label in Label group to rank by that label's Attendance rate.");
-    await page.keyboard.press("Escape");
-    await page.getByLabel("Label group").selectOption({ label: "Test Robotics Class" });
-    await page.getByLabel("Label group").focus();
-    const sort = page.getByRole("combobox", { name: "Sort attendance overview" });
-    await expect(sort).toHaveValue("label-rate");
-    await expect(sort.locator("option")).toHaveText(["Attendance rate: Test Robotics Class", "Overall rate", "First name", "Last name"]);
-    await expect(page.getByText("Ranked by Test Robotics Class attendance rate because one label is chosen.")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Below target" })).toHaveCount(0);
-    await expect(board.getByRole("columnheader").nth(1)).toHaveText(/^Attendance rate/);
-    // Members without the label (Test Student E) are hidden; ranked by rate, with each status pill beside it.
-    const rows = board.getByRole("row").filter({ has: page.getByRole("cell") });
-    await expect(rows).toHaveText(["Test Student BMet100%", "Test Student DMet100%", "Test Student AMet83.3%", "Test Student CBelow target28.6%"]);
-    await expect(rows.nth(3).locator(".ui-status")).toHaveAttribute("data-tone", "warning");
-    await page.locator(".leaderboard-heading .info-tip-button").focus();
-    const tip = page.getByRole("tooltip").filter({ hasText: "Ranked by Attendance rate" });
-    await expect(tip).toContainText("One label is chosen, so members are ranked by Test Robotics Class's Attendance rate: meetings attended ÷ meetings counted, with excused meetings left out under this policy.");
-    await expect(tip).toContainText("Choose All labels to rank by Overall rate again.");
-    await page.keyboard.press("Escape");
-    await sort.selectOption("regular-desc");
-    await expect(board.getByRole("columnheader").nth(1)).toHaveText(/^Overall rate/);
-    await page.getByLabel("Label group").selectOption({ label: "All labels" });
-    await expect(sort.locator("option")).toHaveText(["Overall rate", "First name", "Last name"]);
-  } finally { await runtime.dispose(); }
-});
-
-test("on a phone the column sets scroll inside the table with their headings and the Overview pill fits beside the rate", async ({ page, baseURL }) => {
+test("on a phone the column sets scroll inside the table with their headings", async ({ page, baseURL }) => {
   const runtime = await installation(page, baseURL!);
   try {
     await page.setViewportSize({ width: 375, height: 812 });
@@ -175,15 +139,6 @@ test("on a phone the column sets scroll inside the table with their headings and
     expect((await heading.boundingBox())!.x).toBeGreaterThanOrEqual(member.x + member.width - 1);
     await expect(page.locator(".report-weight-note")).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("report-sets-phone.png") });
-    await page.goto("/reports");
-    await page.getByLabel("Label group").selectOption({ label: "Test Robotics Class" });
-    const row = page.getByRole("table", { name: "Attendance overview" }).getByRole("row").filter({ hasText: "Test Student C" });
-    // Choosing the label switches the column to pills at once, but the rows keep the Overall-rate order (with a "No policy"
-    // pill) until the label's results arrive and re-rank them. Measure only after that, or the row moves between reads.
-    await expect(row.locator(".ui-status")).toHaveText("Below target");
-    const pill = await row.locator(".ui-status").boundingBox(); const name = await row.getByRole("link").boundingBox();
-    expect(Math.abs(pill!.y + pill!.height / 2 - (name!.y + name!.height / 2))).toBeLessThan(12);
-    await expectResponsiveFit(page, { controls: ".leaderboard-card button, .leaderboard-card a[href], .leaderboard-card select, .report-filters select", scrollers: ".report-tabs" });
   } finally { await runtime.dispose(); }
 });
 

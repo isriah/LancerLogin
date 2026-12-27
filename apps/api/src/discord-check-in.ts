@@ -1,4 +1,5 @@
-// Discord check-in (migration 0115): paired members run /checkin and /checkout in the team's Discord server while a
+// Discord check-in (migration 0115): paired members use the check-in message's buttons (worker/discord-check-in-message.ts),
+// or run /checkin and /checkout, in the team's Discord server while a
 // meeting's attendance is open. Each meeting uses its own setting or the organization default: off, on, or on with the
 // meeting's current four-digit code, which the meeting page shows to Admins and Operators while attendance is open.
 import { type D1Database } from "./d1-usage.ts";
@@ -11,6 +12,23 @@ export const DISCORD_CHECK_IN_CODE_TRIES = 5;
 
 /** SQL for a meeting's effective Discord check-in mode: its own, or the organization default. `meeting` is the alias. */
 export const discordCheckInSql = (meeting: string) => `COALESCE(${meeting}.discord_check_in, (SELECT s.discord_check_in FROM organization_settings s WHERE s.installation_id = ${meeting}.installation_id), 'off')`;
+
+/** The buttons on the check-in message and the check-in reminder. Each names its meeting, so an old message never acts on another one. */
+const checkInButtonPrefix = "lancerlogin-checkin:";
+export const discordCheckInButtons = (meetingId: string) => [{ type: 1, components: [
+  { type: 2, style: 3, label: "Check in", custom_id: `${checkInButtonPrefix}in:${meetingId}` },
+  { type: 2, style: 1, label: "Check out", custom_id: `${checkInButtonPrefix}out:${meetingId}` },
+] }];
+/** What a click on one of those buttons, or the code form it opened, asks for; undefined for anything else. */
+export function readDiscordCheckInButton(customId: string): { action: "check_in" | "check_out"; meetingId: string } | undefined {
+  const match = /^lancerlogin-checkin:(in|out):([A-Za-z0-9._:-]{1,70})$/.exec(customId);
+  return match ? { action: match[1] === "in" ? "check_in" : "check_out", meetingId: match[2]! } : undefined;
+}
+/** The form Check in opens for a meeting that uses a code. */
+export const discordCheckInCodeForm = (meetingId: string) => ({
+  custom_id: `${checkInButtonPrefix}in:${meetingId}`, title: "Check in",
+  components: [{ type: 18, label: "Meeting code", description: "The four digits the host shared.", component: { type: 4, custom_id: "code", style: 1, min_length: 4, max_length: 10, required: true } }],
+});
 
 export const validDiscordCheckInMode = (value: unknown): value is DiscordCheckInMode => typeof value === "string" && discordCheckInModes.has(value);
 

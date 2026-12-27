@@ -282,7 +282,8 @@ export async function repositoryFiles(request: Request, bare: Env): Promise<Resp
  * (controller, repository files, refresh run) at most once every 30 seconds (web-updates.ts), and the contents re-check
  * of a token saved without Contents at most once a minute, a limit it shares with the re-check before a module change
  * (which therefore delays only that part). The answer says when anything can be read again, as retryAfterMs, a delay
- * rather than a time so that the browser's clock does not matter, and throttled: true when this click read nothing.
+ * rather than a time so that the browser's clock does not matter, and throttled: true when this click read nothing. tokenRetryAfterMs: the setup checks were read, but the token
+ * was not checked again, and when it can be.
  */
 export async function recheckSetup(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin"]);
@@ -301,7 +302,9 @@ export async function recheckSetup(request: Request, env: Env): Promise<Response
   // The earliest part that can be read again; a contents re-check that is no longer needed (recorded just now) does not count.
   const next = Math.min(setupRecheckAvailableAt(), (await contentsRecheckAvailableAt(env)) ?? Infinity);
   const retryAfterMs = Math.max(0, Math.ceil(next - Date.now()));
-  return response({ setup, ...(retryAfterMs > 0 ? { retryAfterMs } : {}), ...(!setupDue && !contentsDue ? { throttled: true } : {}) });
+  // The setup checks ran, but the contents re-check the token still needs did not: its own wait, so the card can say so.
+  const tokenRetryAfterMs = setupDue && contentsAt !== null && !contentsDue ? Math.max(0, Math.ceil(contentsAt - Date.now())) : 0;
+  return response({ setup, ...(retryAfterMs > 0 ? { retryAfterMs } : {}), ...(tokenRetryAfterMs > 0 ? { tokenRetryAfterMs } : {}), ...(!setupDue && !contentsDue ? { throttled: true } : {}) });
 }
 /**
  * Settings > Updates > Setup: PUT saves the pasted GitHub token, DELETE removes it. A signed-in Admin on the exact
@@ -327,7 +330,7 @@ export async function pluginManagement(request: Request, bare: Env, action: "sta
   let env = action.startsWith("reauthenticate") ? bare : await withGitHubCredentials(bare, { fresh: true });
   // A pasted token saved without Contents leaves module changes with the earlier module token. Before that token's
   // absence, expiry or rejection fails a request, ask GitHub whether the pasted token has been given Contents since.
-  const unusable = (code?: string) => ["selection_credential_required", "selection_switch_pending", "selection_credential_expired", "selection_credential_rejected", "selection_credential_permission"].includes(code ?? "");
+  const unusable = (code?: string) => ["selection_credential_required", "selection_switch_pending", "selection_switch_unavailable", "selection_credential_expired", "selection_credential_rejected", "selection_credential_permission"].includes(code ?? "");
   const pastedMayServe = async () => env.githubCredential?.source === "stored" && (env.githubCredential.savedWithoutContents || env.githubCredential.switchPending) && await refreshContentsAccess(bare, { actorId: principal.userId }) ? (resetControllerCache(), env = await withGitHubCredentials(bare, { fresh: true }), true) : false;
   // A token pending the switch: whether its pull request has been merged since, so module changes move to it.
   if (["state", "review", "change"].includes(action) && env.githubCredential?.switchPending) await pastedMayServe();

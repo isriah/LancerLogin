@@ -1,17 +1,19 @@
 import { issueDiscordKioskCode } from "../discord-kiosk-codes.ts";
+import { discordCheckInCodeForm, readDiscordCheckInButton } from "../discord-check-in.ts";
 import { requireCheckOutSql } from "../attendance-lifecycle.ts";
 import { discordAttendance } from "./attendance.ts";
 import { submitContest } from "../contest-review.ts";
 import { HttpError } from "../http-error.ts";
 import { bundledModuleRegistry, type ModuleDefinition } from "../../../../packages/shared/src/module-platform.ts";
 import { discordModuleOff, type DiscordServicesFactory, dispatchModuleDiscordCommand, prepareModuleDiscordAction, suggestModuleDiscordOptions } from "../module-discord.ts";
-import { type DiscordFormReply, DiscordMessageError, type DiscordReply, discordReplyBody, discordText, isModuleActionId } from "../module-discord-message.ts";
+import { type DiscordFormReply, DiscordMessageError, type DiscordReply, discordReplyBody, discordText, isModuleActionId, readFormAnswers } from "../module-discord-message.ts";
 import { isModuleAuthorityDenied } from "../module-database-scope.ts";
 import { type Env, type WorkerContext, moduleScopedEnvironment, publicSetupRefusal, requireDatabase, response, sha256, writeAudit } from "./core.ts";
 import { attendanceDiscordDatabase, discordAttendanceReport, discordEphemeral, verifyDiscordInteraction } from "./discord-contests.ts";
 import { discordInteractionConfiguration } from "./discord-core.ts";
 import { discordLabelAdmin, discordManageableRole, discordRoleColor, discordSnowflake } from "./discord-label-roles.ts";
 import { linkedAbsentMembers } from "./discord-notifications.ts";
+import { listReactionsCommand, reactionMessages, readReactions } from "./discord-reactions.ts";
 import { markIntegrationVerified } from "./integration-support.ts";
 import { coreModuleServices } from "./module-runtime.ts";
 import { finishSlowReply, slowReplyAddress, slowReplyStart, type SlowReply } from "./discord-slow-reply.ts";
@@ -31,7 +33,7 @@ export async function discordInteraction(request: Request, env: Env, context?: W
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { return discordEphemeral("This Discord request is malformed. Try the command again, or ask an Operator for help."); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return discordEphemeral("This Discord request is malformed. Try the command again, or ask an Operator for help.");
-  const interaction = parsed as { id?: string; type?: number; guild_id?: string; channel_id?: string; data?: { custom_id?: string; component_type?: number; values?: string[]; components?: unknown; name?: string; options?: { name?: string; value?: string }[] }; member?: { user?: { id?: string } }; user?: { id?: string }; message?: { id?: string }; application_id?: string; token?: string };
+  const interaction = parsed as { id?: string; type?: number; guild_id?: string; channel_id?: string; data?: { custom_id?: string; component_type?: number; values?: string[]; components?: unknown; name?: string; type?: number; target_id?: string; options?: { name?: string; value?: string }[] }; member?: { user?: { id?: string } }; user?: { id?: string }; message?: { id?: string }; application_id?: string; token?: string };
   if (interaction.type === 1) return response({ type: 1 });
   // Discord asks for suggestions as a member types (type 4) and accepts only suggestions (type 8) back, so every refusal
   // and failure is an empty list. The command itself explains the problem when it runs.
@@ -74,6 +76,14 @@ export async function discordInteraction(request: Request, env: Env, context?: W
     catch (error) { return discordEphemeral(moduleDiscordFailure(error, undefined, undefined)); }
     // Discord names the message when a button on it opened the form; a form a command opened has none to replace.
     return answer(prepared.module, () => prepared.run(db, Date.now(), moduleServices), prepared.declared.slow, interaction.type === 3 || Boolean(messageId), interaction.type === 3);
+  }
+  if (interaction.type === 2 && interaction.data?.type === 3 && interaction.data.name === listReactionsCommand) {
+    // Discord decides who may run this, and shows it only on a message the member can see.
+    if (interaction.guild_id !== config.guildId) return discordEphemeral("Use this in the Discord server configured for this LancerLogin installation.");
+    const address = slowReplyAddress(interaction); const { channel_id: channelId, data: { target_id: targetId } } = interaction;
+    if (!context || !address) return discordEphemeral("This request is malformed. Try List reactions again, or ask an Operator for help.");
+    context.waitUntil(finishSlowReply({ owner: { id: "core" }, mode: "private", ...address, work: async () => reactionMessages(await readReactions(config, channelId, targetId)), failure: (error) => moduleDiscordFailure(error, undefined, undefined) }));
+    return slowReplyStart("private");
   }
   if (interaction.type === 2 && interaction.data?.name === "label") {
     if (interaction.guild_id !== config.guildId || !discordUserId) return discordEphemeral("Use /label in the configured Discord server with a paired Admin account.");
@@ -135,6 +145,17 @@ export async function discordInteraction(request: Request, env: Env, context?: W
     try { return discordEphemeral(await discordCheckInReply(await attendanceDiscordDatabase(db), discordUserId, action, String(interaction.id), codeOption?.value as string | undefined)); }
     catch (error) { return discordEphemeral(error instanceof HttpError ? error.message : "Attendance is unavailable. Ask an Admin to review the module."); }
   }
+  const checkInButton = interaction.type === 3 || interaction.type === 5 ? readDiscordCheckInButton(customId) : undefined;
+  if (checkInButton) {
+    if (interaction.guild_id !== config.guildId) return discordEphemeral("Use this button in the Discord server configured for this LancerLogin installation.");
+    const { action, meetingId } = checkInButton; const code = interaction.type === 5 ? readFormAnswers(interaction.data?.components)?.fields.code : undefined;
+    if (!discordUserId || !interaction.id || interaction.type === 5 && (action !== "check_in" || !code || code.length > 20)) return discordEphemeral("This request is malformed. Choose Check in again, or ask an Operator for help.");
+    try { return discordEphemeral(await discordCheckInReply(await attendanceDiscordDatabase(db), discordUserId, action, String(interaction.id), code, meetingId)); }
+    catch (error) {
+      if (interaction.type === 3 && error instanceof HttpError && error.code === "discord_check_in_code_needed") return response({ type: 9, data: discordCheckInCodeForm(meetingId) });
+      return discordEphemeral(error instanceof HttpError ? error.message : "Attendance is unavailable. Ask an Admin to review the module.");
+    }
+  }
   if (interaction.type === 3 && customId === "lancerlogin-attendance-report") {
     if (interaction.guild_id !== config.guildId) return discordEphemeral("Use this button in the Discord server configured for this LancerLogin installation.");
     if (!discordUserId || !messageId || interaction.channel_id !== config.channelId) return discordEphemeral("This attendance-report button is invalid or expired. Ask an Operator for help.");
@@ -178,25 +199,26 @@ export async function discordInteraction(request: Request, env: Env, context?: W
   } catch (error) { return discordEphemeral(error instanceof HttpError ? error.message : "Attendance is unavailable. Ask an Admin to review the module."); }
 }
 
-/** The private reply to /checkin or /checkout: what was recorded, or why not, in the member's own words. */
-async function discordCheckInReply(db: Awaited<ReturnType<typeof attendanceDiscordDatabase>>, discordUserId: string, action: "check_in" | "check_out", interactionId: string, code: string | undefined): Promise<string> {
+/** The private reply to /checkin or /checkout, or to a button for one meeting: what was recorded, or why not, in the member's own words. */
+async function discordCheckInReply(db: Awaited<ReturnType<typeof attendanceDiscordDatabase>>, discordUserId: string, action: "check_in" | "check_out", interactionId: string, code: string | undefined, meetingId?: string): Promise<string> {
   const linked = (await db.prepare("SELECT id, active FROM members WHERE installation_id = 'primary' AND discord_user_id = ?").bind(discordUserId).all<{ id: string; active: number }>()).results ?? [];
   if (linked.length === 0) return "Link your Discord account first: run /pair with your member ID.";
   if (linked.length !== 1 || !linked[0]!.active) return "Your Discord account isn't linked to one active member. Ask an Operator for help.";
   const settings = await db.prepare("SELECT time_zone AS timeZone, require_check_out AS requireCheckOut FROM organization_settings WHERE installation_id = 'primary'").first<{ timeZone?: string; requireCheckOut?: number }>();
   const time = (value: string) => { try { return new Intl.DateTimeFormat("en-US", { timeZone: settings?.timeZone || "UTC", hour: "numeric", minute: "2-digit" }).format(new Date(value)); } catch { return new Date(value).toISOString().slice(11, 16) + " UTC"; } };
   let result: Awaited<ReturnType<typeof discordAttendance>>;
-  try { result = await discordAttendance(db, linked[0]!.id, action, interactionId, code); }
+  try { result = await discordAttendance(db, linked[0]!.id, action, interactionId, code, meetingId); }
   catch (error) {
     if (!(error instanceof HttpError)) throw error;
+    if (meetingId && (error.code === "no_eligible_meeting" || error.code === "scan_window_closed")) return "Attendance isn't open for this meeting.";
     if (error.code === "no_eligible_meeting" || error.code === "scan_window_closed") return action === "check_in" ? "No meeting is open for check-in right now." : "No meeting is open for check-out right now.";
-    if (error.code === "attendance_complete") return action === "check_out" ? "You haven't checked in to the meeting that is open now. Run /checkin first." : "Your attendance for this meeting is already complete.";
+    if (error.code === "attendance_complete") return action === "check_out" ? meetingId ? "You haven't checked in to this meeting. Choose Check in first." : "You haven't checked in to the meeting that is open now. Run /checkin first." : "Your attendance for this meeting is already complete.";
     if (error.code === "roster_inactive") return "Your Discord account isn't linked to one active member. Ask an Operator for help.";
     throw error;
   }
-  if (result.duplicate) return action === "check_in" ? "You're already checked in to the meeting that is open now." : "You've already checked out of this meeting.";
+  if (result.duplicate) return action === "check_in" ? `You're already checked in to ${meetingId ? "this meeting" : "the meeting that is open now"}.` : "You've already checked out of this meeting.";
   const title = result.meeting?.title ?? "the meeting";
   if (action === "check_out") return `Checked out of **${title}** at ${time(result.occurredAt)}.`;
   const own = result.meeting ? await db.prepare(`SELECT ${requireCheckOutSql("m")} AS required FROM meetings m WHERE m.installation_id = 'primary' AND m.id = ?`).bind(result.meeting.id).first<{ required: number }>() : null;
-  return `Checked in to **${title}** at ${time(result.occurredAt)}.${Number(own?.required ?? settings?.requireCheckOut ?? 1) ? " Run /checkout when you leave." : ""}`;
+  return `Checked in to **${title}** at ${time(result.occurredAt)}.${Number(own?.required ?? settings?.requireCheckOut ?? 1) ? meetingId ? " Choose Check out when you leave." : " Run /checkout when you leave." : ""}`;
 }

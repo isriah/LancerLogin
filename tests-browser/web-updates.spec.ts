@@ -1085,6 +1085,15 @@ test("an earlier Worker secret set again in Cloudflare after it was marked remov
   await expect(line).toHaveCount(0);
 });
 
+test("Check again on the token says when only the workflow checks were read again", async ({ page }) => {
+  const state = await setup(page);
+  const saved = readiness({ credential: tokenState({ selection: "legacy", savedWithoutContents: true }) }); state.readiness = saved;
+  await page.route("**/admin/web-updates/setup/recheck", (route) => route.fulfill({ json: { setup: saved, retryAfterMs: 30_000, tokenRetryAfterMs: 25_000 } }));
+  await page.goto("/settings/updates");
+  await tokenRow(page).getByRole("button", { name: "Check again", exact: true }).click();
+  await expect(tokenRow(page).getByRole("status").filter({ hasText: "the token was checked moments ago" })).toHaveText(/^The workflow checks were read again, but the token was checked moments ago\. Check it again after .+\.$/);
+});
+
 test("Check again counts the Worker's delay from this browser's own clock, and a click that read nothing says so", async ({ page }) => {
   const state = await setup(page);
   const waitingSetup = readiness({ credential: tokenState({ selection: "legacy", savedWithoutContents: true }) }); state.readiness = waitingSetup;

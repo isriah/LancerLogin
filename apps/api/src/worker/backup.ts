@@ -34,6 +34,7 @@ export const tableColumns = {
   label_attendance_rules: ["id", "installation_id", "label_id", "starts_on", "ends_on", "rule_type", "threshold_percent", "meetings_per_week", "created_by", "created_at", "updated_at", "excused_handling"],
   saved_report_views: ["id", "installation_id", "owner_user_id", "scope", "name", "definition_json", "revision", "created_by", "updated_by", "created_at", "updated_at"],
   saved_report_tabs: ["installation_id", "user_id", "report_view_id", "position", "pinned_at"],
+  report_dashboards: ["installation_id", "id", "owner_user_id", "layout_json", "revision", "updated_by", "updated_at"],
   meeting_weight_categories: ["id", "installation_id", "name", "weight", "minimum_duration_minutes", "position", "active", "created_by", "created_at", "updated_at"],
   meetings: ["id", "installation_id", "title", "starts_at", "ends_at", "required", "notes", "created_by", "created_at", "is_test", "series_id", "recurrence_frequency", "recurrence_until", "recurrence_sequence", "deleted_at", "weight_category_id", "weight_category_name", "attendance_weight", "audience_mode", "require_check_out", "discord_check_in"],
   meeting_audience_labels: ["installation_id", "meeting_id", "label_id"],
@@ -69,7 +70,7 @@ export const tableColumns = {
 export type BackupTable = keyof typeof tableColumns;
 // Restore parents before children so SQLite's immediate foreign-key checks remain valid.
 export const installationTables: BackupTable[] = [
-  "installations", "platform_module_administration", "platform_module_administration_epochs", "platform_module_epochs", "platform_modules", "organization_settings", "module_report_baselines", "members", "users", "user_preferences", "platform_module_assignment_epochs", "platform_module_assignment_revisions", "platform_module_assignments", "platform_module_setup_progress", "user_walkthroughs", "member_labels", "member_label_changes", "discord_label_role_mappings", "label_weekly_targets", "label_attendance_rules", "saved_report_views", "saved_report_tabs", "meeting_weight_categories", "meetings", "meeting_audience_labels", "meeting_templates",
+  "installations", "platform_module_administration", "platform_module_administration_epochs", "platform_module_epochs", "platform_modules", "organization_settings", "module_report_baselines", "members", "users", "user_preferences", "platform_module_assignment_epochs", "platform_module_assignment_revisions", "platform_module_assignments", "platform_module_setup_progress", "user_walkthroughs", "member_labels", "member_label_changes", "discord_label_role_mappings", "label_weekly_targets", "label_attendance_rules", "saved_report_views", "saved_report_tabs", "report_dashboards", "meeting_weight_categories", "meetings", "meeting_audience_labels", "meeting_templates",
   "attendance_events", "attendance_corrections", "setup_progress", "pairing_codes",
   "kiosks", "member_pins", "simulated_kiosk_sessions", "encrypted_integrations", "google_calendar_authorizations", "first_credentials", "notion_connection", "notion_bindings", "notion_comment_names", "notion_people_settings", "integration_deliveries",
   "integration_state", "discord_attendance_notifications", "discord_attendance_recipients", "discord_attendance_contests", "discord_anomaly_reports", "audit_log", "telemetry_diagnostics",
@@ -79,7 +80,7 @@ export const meetingTables: BackupTable[] = ["meeting_weight_categories", "meeti
 export const rosterTables: BackupTable[] = ["members", "member_labels", "member_label_changes", "label_weekly_targets", "label_attendance_rules"];
 export const tablesForScope = (scope: BackupScope) => scope === "installation" ? installationTables : scope === "meetings" ? meetingTables : rosterTables;
 // Core tables added after the backup format existed; a backup older than the schema that added one never carries it.
-const backupTablesAddedAt: Partial<Record<BackupTable, number>> = { member_pins: 47, first_credentials: 49, module_report_baselines: 50, notion_connection: 53, notion_bindings: 53, notion_comment_names: 54, notion_people_settings: 55 };
+const backupTablesAddedAt: Partial<Record<BackupTable, number>> = { member_pins: 47, first_credentials: 49, module_report_baselines: 50, notion_connection: 53, notion_bindings: 53, notion_comment_names: 54, notion_people_settings: 55, report_dashboards: 59 };
 // Tables dropped after the backup format existed, with the first schema that no longer carries them and the module that
 // owned them, so older backups still match their ownership metadata. Their rows are read and then ignored.
 const backupTablesRemovedAt: Partial<Record<BackupTable, { schema: number; owner: string }>> = { simulated_kiosk_sessions: { schema: 48, owner: "attendance" } };
@@ -133,7 +134,9 @@ export const safeBackupValue = (value: unknown) => value === null || typeof valu
 // and never travel.
 // Schema 58: the private attendance report's options (organization_settings.discord_report_options, migration 0116) in
 // entire-installation backups. Older backups restore with '{}', the report as it was: anomalies only.
-export const backupSchemaVersion = 58;
+// Schema 59: Reports dashboards (report_dashboards, migration 0124): each person's own and the team default, in
+// entire-installation backups. Older backups restore with none, so everyone sees the built-in dashboard.
+export const backupSchemaVersion = 59;
 /** Exported values computed from other columns: a label paused after a restore is still two-way in a backup. */
 const backupColumnExpressions: Partial<Record<BackupTable, Record<string, string>>> = {
   discord_label_role_mappings: { sync_direction: `CASE WHEN sync_direction = 'to_discord' AND two_way_error = '${twoWayRestorePaused}' THEN 'two_way' ELSE sync_direction END` },

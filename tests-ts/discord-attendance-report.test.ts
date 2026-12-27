@@ -109,7 +109,7 @@ test("the settings endpoint keeps the report options, refuses bad ones, and sche
   for (const bad of [{ present: "yes" }, { groupLabelIds: ["missing"] }, { surprise: true }]) assert.equal((await save(bad)).status, 400, JSON.stringify(bad));
 
   const backup = await client.backup("installation");
-  assert.equal(backup.schemaVersion, 58);
+  assert.equal(backup.schemaVersion, 59);
   assert.deepEqual(JSON.parse(backup.tables.organization_settings[0].discord_report_options), { ...defaultDiscordReportOptions, present: true, groupByLabels: true, groupLabelIds: ["build"] });
   db.raw.exec("UPDATE organization_settings SET discord_report_options = '{}'");
   const restored = await client.restore(backup); assert.equal(restored.status, 200, await restored.clone().text());

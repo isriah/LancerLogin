@@ -102,14 +102,15 @@ export async function meetings(request: Request, env: Env): Promise<Response> {
 }
 export async function meetingDetail(request: Request, env: Env, meetingId: string): Promise<Response> {
   await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env);
-  const [meeting, settings, audiences] = await Promise.all([
+  const [meeting, settings, audiences, post] = await Promise.all([
     db.prepare("SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, required, notes, is_test AS isTest, series_id AS seriesId, recurrence_frequency AS recurrenceFrequency, recurrence_until AS recurrenceUntil, recurrence_sequence AS recurrenceSequence, weight_category_id AS weightCategoryId, weight_category_name AS weightCategoryName, attendance_weight AS attendanceWeight, audience_mode AS audienceMode, require_check_out AS requireCheckOut, discord_check_in AS discordCheckIn FROM meetings WHERE installation_id = 'primary' AND id = ? AND deleted_at IS NULL").bind(meetingId).first<{ id: string; title: string; startsAt: string; endsAt: string; required: number; notes?: string; isTest: number; seriesId?: string; recurrenceFrequency?: RecurrenceFrequency; recurrenceUntil?: string; recurrenceSequence?: number; weightCategoryId?: string; weightCategoryName?: string; attendanceWeight: number; audienceMode: "all" | "labels"; requireCheckOut: number | null; discordCheckIn: DiscordCheckInMode | null }>(),
     db.prepare("SELECT late_scan_minutes AS lateScanMinutes, early_scan_minutes AS earlyScanMinutes, require_check_out AS requireCheckOut, discord_check_in AS discordCheckIn FROM organization_settings WHERE installation_id = 'primary'").first<{ lateScanMinutes: number; earlyScanMinutes?: number; requireCheckOut?: number; discordCheckIn?: DiscordCheckInMode }>(),
     meetingAudienceIds(db, [meetingId]),
+    db.prepare("SELECT last_error AS problem FROM discord_check_in_messages WHERE installation_id = 'primary' AND meeting_id = ? AND message_id IS NULL AND last_error IS NOT NULL").bind(meetingId).first<{ problem: string }>(),
   ]);
   if (!meeting) throw new HttpError(404, "Meeting not found");
   const own = ownRequireCheckOut(meeting.requireCheckOut);
-  return response({ meeting: { ...meeting, requireCheckOut: own, checkOutRequired: own ?? ownRequireCheckOut(settings?.requireCheckOut) ?? true, discordCheckIn: meeting.discordCheckIn ?? null, discordCheckInMode: meeting.discordCheckIn ?? settings?.discordCheckIn ?? "off", attendanceOpensAt: attendanceOpensAt(meeting.startsAt, settings?.earlyScanMinutes ?? DEFAULT_EARLY_SCAN_MINUTES), audienceLabelIds: audiences.get(meetingId) ?? [], attendanceClosesAt: attendanceClosesAt(meeting.endsAt, settings?.lateScanMinutes ?? 30) } });
+  return response({ meeting: { ...meeting, requireCheckOut: own, checkOutRequired: own ?? ownRequireCheckOut(settings?.requireCheckOut) ?? true, discordCheckIn: meeting.discordCheckIn ?? null, discordCheckInMode: meeting.discordCheckIn ?? settings?.discordCheckIn ?? "off", discordCheckInMessageProblem: post?.problem ?? null, attendanceOpensAt: attendanceOpensAt(meeting.startsAt, settings?.earlyScanMinutes ?? DEFAULT_EARLY_SCAN_MINUTES), audienceLabelIds: audiences.get(meetingId) ?? [], attendanceClosesAt: attendanceClosesAt(meeting.endsAt, settings?.lateScanMinutes ?? 30) } });
 }
 /** The organization defaults the meeting form shows beside each meeting's own choice. Operators can read them. */
 export async function meetingDefaults(request: Request, env: Env): Promise<Response> {

@@ -6,13 +6,13 @@
       "id": "carpool",
       "label": "Carpool",
       "source": "https://github.com/isriah/lancerlogin-carpool.git",
-      "commit": "818b7d11dc8527176c5ed4494b889a7f3d6e76cc"
+      "commit": "7e55acce136103bf18f14fb51df9345bd678dee3"
     },
     {
       "id": "hour-tracking",
       "label": "Outreach Participation",
       "source": "https://github.com/isriah/lancerlogin-outreach.git",
-      "commit": "060c2f8cfa5ef516b609622573610e420ef46785"
+      "commit": "db1b3e370e0c7ab987df6c77201548650c67ef32"
     }
   ]
 }

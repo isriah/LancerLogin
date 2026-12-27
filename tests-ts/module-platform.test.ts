@@ -71,3 +71,14 @@ test("a configuration conflict that lands between the read and the write stores 
     assert.deepEqual(stored(database), stored(expected), race);
   }
 });
+
+// Attendance stands in for a plugin that declares no setup steps, because no plugin is composed here.
+test("a module without setup steps is ready as soon as it is turned on, and one with steps is not", async (context) => {
+  for (const [stepFree, ready] of [[true, 1], [false, 0]] as const) {
+    const database = new Database(true); context.after(() => database.close());
+    database.sqlite.exec("UPDATE platform_modules SET phase='disabled',setup_complete=0 WHERE module_id='attendance'");
+    const snapshot = await configureModulePlatform(database, "admin", { enabled: ["attendance"], revision: 0, confirmDisable: [] }, {}, stepFree ? () => true : undefined);
+    assert.equal(database.sqlite.prepare("SELECT setup_complete FROM platform_modules WHERE module_id='attendance'").get()?.setup_complete, ready);
+    assert.equal(snapshot.capabilities.includes("attendance.manage"), Boolean(ready));
+  }
+});

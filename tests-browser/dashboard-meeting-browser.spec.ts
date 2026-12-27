@@ -295,6 +295,8 @@ test("meeting creation shows the first automatic weight rule and permits a manua
   await dialog.getByLabel("Title", { exact: true }).fill("Manual weight");
   await dialog.getByLabel("Attendance weight").selectOption("extended");
   await dialog.getByRole("button", { name: "Create meeting", exact: true }).click();
+  // The click returns before the page has sent the meeting.
+  await expect.poll(() => submitted.length).toBe(2);
   expect(submitted[0]).not.toHaveProperty("weightCategoryId");
   expect(submitted[1]).toMatchObject({ title: "Manual weight", weightCategoryId: "extended" });
 });

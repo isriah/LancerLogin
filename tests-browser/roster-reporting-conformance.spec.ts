@@ -98,7 +98,6 @@ async function useReferenceContext(page: Page,role: Role="admin",debugMode=false
     savedReports.push(report); pinnedIds.push(report.id); return route.fulfill({ status: 201,json: { report: { ...report,pinnedPosition: pinnedIds.length-1 } } });
   });
   await page.route("**/reports/tabs",async (route) => { const body=route.request().postDataJSON() as { reportIds: string[] }; pinnedIds=[...body.reportIds]; return route.fulfill({ json: body }); });
-  await page.route("**/reports/leaderboard*",(route) => { const url=new URL(route.request().url()); const data=referenceAttendanceReport(url.searchParams.get("from") ?? undefined); return route.fulfill({ json: { ...data,pagination: { page: 1,pageSize: url.searchParams.get("pageSize")==="all"?"all":Number(url.searchParams.get("pageSize")||25),totalRows: data.members.length,totalPages: 1,rangeStart: data.members.length?1:0,rangeEnd: data.members.length },insights: { policyAlerts: [],trend: data.meetings.map((meeting) => ({ meetingId: meeting.id,title: meeting.title,startsAt: meeting.startsAt,rate: 50 })) } } }); });
   await page.route("**/reports/query",async (route) => {
     const body=route.request().postDataJSON() as { definition: typeof defaultReportDefinition; page?: number; pageSize?: number|"all" }; const columns=body.definition.columns.map((column) => ({ id: reportColumnId(column),key: column.key,label: reportColumnLabel(column),labelId: column.labelId })); const absentDates=["2026-09-01","2026-09-08","2026-09-15","2026-09-22"];
     let rows=roster.map((member,index) => ({ id: member.id,label: `${member.firstName} ${member.lastName}`,href: `/roster/${member.memberId}`,cells: Object.fromEntries(columns.map((column) => [column.id,column.key==="core.member.name"?{ text: `${member.firstName} ${member.lastName}`,sortValue: member.lastName }:column.key==="attendance.member.regular-rate"?{ text: index?"0%":"100%",sortValue: index?0:100 }:column.key==="attendance.member.assigned-policies"?{ text: index?"No assigned policy":"Mentor: Not enough meetings yet",sortValue: null }:column.key==="attendance.detail.absent-dates"?{ text: absentDates.join("; "),sortValue: null,dates: absentDates }:{ text: index?"0":"1",sortValue: index?0:1 }] )) }));
@@ -144,27 +143,6 @@ test("Show Re-enroll suggested lists only members whose fingerprint should be re
   await show.selectOption("active");
   await expect(show).toHaveValue("active");
   await expectResponsiveFit(page, responsiveFit);
-});
-
-test("attendance trend dates and values remain readable in contained scrollers", async ({ page }) => {
-  await useReferenceContext(page);
-  const data = referenceAttendanceReport();
-  const trend = Array.from({ length: 10 }, (_, index) => ({ meetingId: `trend-${index}`, title: `Synthetic meeting ${index}`, startsAt: `2026-09-${String(index + 10).padStart(2, "0")}T15:00:00Z`, rate: 50 + index }));
-  await page.route("**/reports/leaderboard*", route => route.fulfill({ json: { ...data, pagination: { page: 1, pageSize: 25, totalRows: data.members.length, totalPages: 1, rangeStart: 1, rangeEnd: data.members.length }, insights: { policyAlerts: [], trend } } }));
-  await page.setViewportSize({ width: 1440, height: 900 }); await page.goto("/reports");
-  const chart = page.locator(".trend-chart"); await expect(chart.locator(".trend-day")).toHaveCount(10);
-  for (const width of [1440, 800, 390]) {
-    await page.setViewportSize({ width, height: 900 }); await expect(chart.locator(".trend-value")).toHaveCount(10);
-    const positions = await chart.locator(".trend-date").evaluateAll(labels => labels.map(label => {
-      const month = label.querySelector(".trend-month")!.getBoundingClientRect(), day = label.querySelector(".trend-day")!.getBoundingClientRect();
-      return { month: month.y, day: day.y, visible: label.querySelector(".trend-day")!.clientWidth >= label.querySelector(".trend-day")!.scrollWidth };
-    }));
-    expect(positions.every(value => value.day >= value.month && Math.abs(value.day - positions[0].day) < 1 && value.visible)).toBe(true);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await chart.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: test.info().outputPath(`trend-dates-${width}.png`), fullPage: false });
-  }
-  expect(await chart.evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true);
 });
 
 /** Where a label row's sync-direction picker and its action slot sit, after web fonts settle. */
@@ -272,52 +250,20 @@ for(const viewport of dashboardConformanceReferences.viewports) {
       await expect(page.locator(".app")).toHaveCSS("--secondary",dashboardConformanceReferences.brand.secondary);
       await expect(page.locator("main h1")).toHaveCount(1);
       await expect(page.getByRole("heading",{ level: 1,name: "Reports" })).toBeVisible();
-      await expect(page.getByRole("heading",{ level: 2,name: "Overview controls" })).toBeVisible();
       const tabs=page.getByRole("navigation",{ name: "Report pages" });
       await expect(tabs.getByRole("button",{ name: "Overview",exact: true })).toBeVisible();
       await expect(tabs.getByRole("button",{ name: "Class attendance",exact: true })).toBeVisible();
       await expect(tabs.getByText("Browse reports",{ exact: true })).toBeVisible();
       await expect(tabs.getByRole("button",{ name: "New report" })).toBeVisible();
-      const reportInfo=page.locator(".report-filters").getByRole("button",{ name: "More information" });
-      // Swapping in the web fonts moves this glyph about 50px; hovering before then leaves the pointer behind and closes the tip.
-      await page.evaluate(() => document.fonts.ready);
-      await reportInfo.locator(".info-tip-glyph").hover();
-      await expect(page.locator(".info-tip-content").filter({ hasText: "Choose the period, meetings, roster" })).toBeVisible();
-      const controls=page.locator(".report-filters");
-      await expect(controls.locator(".report-control-actions")).toHaveCount(0);
-      await expect(page.locator(".report-action-card")).toHaveCount(0);
-      await expect(page.getByRole("table",{ name: "Attendance overview" })).toBeVisible();
-      await expect(page.getByRole("group",{ name: "Team overall rate trend", exact: true })).toBeVisible();
-      const leaderboardHeading=page.locator(".leaderboard-heading .info-heading h2");
-      const leaderboardInfo=page.locator(".leaderboard-heading .info-tip-glyph");
-      const headingBounds=await leaderboardHeading.boundingBox(); const infoBounds=await leaderboardInfo.boundingBox();
-      expect(headingBounds).not.toBeNull(); expect(infoBounds).not.toBeNull();
-      expect(infoBounds!.x).toBeGreaterThanOrEqual(headingBounds!.x+headingBounds!.width-1);
-      expect(infoBounds!.y).toBeLessThan(headingBounds!.y+headingBounds!.height);
-      expect(infoBounds!.y+infoBounds!.height).toBeGreaterThan(headingBounds!.y);
-      const sortControl=page.getByLabel("Sort attendance overview");
-      await expect(sortControl).toBeVisible();
-      await expect(page.getByText("Sort attendance overview",{ exact: true })).toHaveCount(0);
-      const sortBounds=await sortControl.boundingBox(); const sortIconBounds=await page.locator(".leaderboard-sort-icon").boundingBox();
-      expect(sortBounds).not.toBeNull(); expect(sortIconBounds).not.toBeNull();
-      expect(sortIconBounds!.x).toBeGreaterThanOrEqual(sortBounds!.x);
-      expect(sortIconBounds!.x+sortIconBounds!.width).toBeLessThanOrEqual(sortBounds!.x+sortBounds!.width);
-      expect(await sortControl.evaluate((element) => parseFloat(getComputedStyle(element).paddingLeft))).toBeGreaterThan(sortIconBounds!.x+sortIconBounds!.width-sortBounds!.x);
-      const leaderboard=page.getByRole("table",{ name: "Attendance overview" });
-      await expect(leaderboard.getByRole("link",{ name: "Avery Stone",exact: true })).toHaveAttribute("href","/roster/A-101");
-      await expect(leaderboard).not.toContainText("A-101");
-      await expect(leaderboard.getByRole("row").nth(1).getByRole("cell")).toHaveCount(2);
-      const overallTip=leaderboard.getByRole("columnheader").getByRole("button",{ name: "About Overall rate",exact: true });
-      await overallTip.focus();
-      await expect(page.getByRole("tooltip").filter({ hasText: "Excused meetings count as missed." })).toBeVisible();
-      // The rate header is right-aligned; its tip must not inherit that.
-      await expect(leaderboard.getByRole("columnheader").last()).toHaveCSS("text-align","right");
-      await expect(page.getByRole("tooltip").filter({ hasText: "Excused meetings count as missed." })).toHaveCSS("text-align","start");
-      await page.keyboard.press("Escape");
-      const reportingPeriod=page.getByLabel("Reporting period");
-      expect((await reportingPeriod.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-      await reportingPeriod.focus();
-      expect(await reportingPeriod.evaluate((element) => getComputedStyle(element).outlineStyle)).not.toBe("none");
+      await expect(page.locator(".dashboard-widget h2")).toHaveText(["Below target","Team attendance rate","Highest attendance"]);
+      await expect(page.getByRole("article",{ name: "Below target" })).toContainText("Nothing matches right now.");
+      const ranking=page.getByRole("article",{ name: "Highest attendance" });
+      await expect(ranking.getByRole("link",{ name: "Avery Stone",exact: true })).toHaveAttribute("href","/roster/A-101");
+      await expect(ranking).not.toContainText("A-101");
+      const customize=page.getByRole("button",{ name: "Customize",exact: true });
+      expect((await customize.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await customize.focus();
+      expect(await customize.evaluate((element) => getComputedStyle(element).outlineStyle)).not.toBe("none");
       await expectResponsiveFit(page, responsiveFit);
       {
         await page.screenshot({ path: testInfo.outputPath("reports-dark-mobile.png"),fullPage: true });
@@ -620,62 +566,6 @@ test("saved report tabs, imported drafts, configurable columns, and exports rema
   await expect(page).toHaveURL(/\/reports$/);
 });
 
-for (const viewport of dashboardConformanceReferences.viewports) for (const theme of dashboardConformanceReferences.themes) {
-test(`attendance requirement alerts use readable warning pills at ${viewport.width}px in ${theme} mode`,async ({ page }, testInfo) => {
-  await page.setViewportSize(viewport);
-  await page.addInitScript(savedTheme => localStorage.setItem("lancerlogin-theme", savedTheme), theme);
-  await useReferenceContext(page);
-  await page.route("**/meetings",(route) => route.fulfill({ json: { meetings: [] } }));
-  await page.route("**/discord/contests",(route) => route.fulfill({ json: { contests: [] } }));
-  let reportRequests=0;
-  const below={ labelId: "class",labelName: "Class",ruleId: "class-rule",ruleType: "weighted_percentage" as const,excusedHandling: "exclude" as const,status: "below" as const,threshold: 80,from: "2026-08-24",to: "2026-09-22",rate: 70,unadjustedRate: 70,attended: 7,required: 10 };
-  await page.route("**/reports/leaderboard*",(route) => { reportRequests+=1; return route.fulfill({ json: { meetings: [],members: [{ member: roster[0],currentLabelIds: ["class"],rows: [],regularAttendance: { rate: 70,attended: 7,required: 10,from: "2026-01-01",to: "2026-09-22" },currentCompliances: [below],currentCompliance: below,historySummaries: [],policy: "standard",present: 7,primaryTotal: 10,adjustedTotal: 10,rate: 70,adjustedRate: 70,pooledRate: null,weeks: [],belowTargetWeeks: [] }],labels: [{ id: "class",name: "Class",active: 1,formulaEnabled: 0 }],baseline: null,timeZone: "UTC",pagination: { page: 1,pageSize: 25,totalRows: 1,totalPages: 1,rangeStart: 1,rangeEnd: 1 },insights: { policyAlerts: [{ key: "member-1:class",memberId: "A-101",name: "Avery Stone",policy: below }],trend: [] } } }); });
-
-  await page.goto("/dashboard");
-  await expect(page.getByRole("heading",{ name: "Dashboard" })).toBeVisible();
-  await expect(page.getByRole("heading",{ name: "Below target" })).toHaveCount(0);
-  expect(reportRequests).toBe(0);
-
-  await page.goto("/reports");
-  const alerts=page.locator(".policy-alerts-card");
-  await expect(alerts.getByRole("heading",{ name: "Below target" })).toBeVisible();
-  await expect(alerts).toContainText("Avery Stone");
-  await expect(alerts).toContainText("Class: 70% of 80% · Below target");
-  const pills = alerts.locator(".status-pill");
-  await expect(pills).toHaveCount(2);
-  for (const pill of await pills.all()) {
-    const style = await pill.evaluate(element => {
-      const css = getComputedStyle(element), rect = element.getBoundingClientRect();
-      const context = document.createElement("canvas").getContext("2d")!;
-      const normalize = (color: string) => { context.fillStyle = color; return context.fillStyle; };
-      const luminance = (color: string) => {
-        const channels = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(value => value / 255).map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
-        return channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
-      };
-      const foreground = luminance(css.color), background = luminance(css.backgroundColor);
-      return { radius: parseFloat(css.borderRadius), height: rect.height, padding: parseFloat(css.paddingInlineStart),
-        color: normalize(css.color), warning: normalize(css.getPropertyValue("--ui-warning")),
-        background: normalize(css.backgroundColor), warningSurface: normalize(css.getPropertyValue("--ui-warning-surface")),
-        contrast: (Math.max(foreground, background) + .05) / (Math.min(foreground, background) + .05),
-        fits: rect.width <= element.parentElement!.getBoundingClientRect().width };
-    });
-    expect(style.radius).toBeGreaterThanOrEqual(style.height / 2);
-    expect(style.padding).toBeGreaterThan(0);
-    expect(style.color).toBe(style.warning);
-    expect(style.background).toBe(style.warningSurface);
-    expect(style.contrast).toBeGreaterThanOrEqual(4.5);
-    expect(style.fits).toBe(true);
-  }
-  const member = alerts.getByRole("link", { name: "Avery Stone" });
-  await member.focus();
-  await expect(member).toBeFocused();
-  expect(await member.evaluate(element => getComputedStyle(element).outlineStyle)).not.toBe("none");
-  await expectResponsiveFit(page, responsiveFit);
-  await alerts.screenshot({ path: testInfo.outputPath(`requirement-pill-${viewport.width}-${theme}.png`) });
-  expect(reportRequests).toBeGreaterThan(0);
-});
-}
-
 test("Admin member and import dialogs contain focus, report errors, and return focus with reduced motion",async ({ page }) => {
   await page.setViewportSize({ width: 390,height: 844 });
   await page.emulateMedia({ reducedMotion: "reduce",colorScheme: "dark" });
@@ -897,18 +787,12 @@ test("Operator and member-detail states preserve identity policy, history, and u
 });
 
 // Policy responses are calculated by the Worker. The browser must display the same rates in each view.
-test("regular and Class policy attendance agree across Reports, Roster, and member profile",async ({ page }) => {
+test("regular and Class policy attendance agree across Roster and member profile",async ({ page }) => {
   await useReferenceContext(page);
   const meeting={ id: "required",title: "Required build",startsAt: "2026-09-01T18:00:00Z",endsAt: "2026-09-01T20:00:00Z",attendanceClosesAt: "2026-09-01T20:30:00Z",required: true,attendanceWeight: 1,audienceMode: "all",audienceLabelIds: [] };
   const attendancePolicy={ member: roster[0],currentLabelIds: ["class"],rows: [],regularAttendance: { rate: 60,attended: 3,required: 5,from: "2026-01-01",to: "2026-09-22" },currentCompliance: { labelId: "class",labelName: "Class",ruleId: "class-rule",ruleType: "weighted_percentage" as const,excusedHandling: "exclude" as const,status: "met" as const,threshold: 75,from: "2026-08-24",to: "2026-09-22",rate: 75,unadjustedRate: 60,attended: 3,required: 4 },historySummaries: [{ ruleId: "class-rule",labelId: "class",labelName: "Class",ruleType: "weighted_percentage" as const,excusedHandling: "exclude" as const,startsOn: null,endsOn: null,rate: 75,unadjustedRate: 60,weeksMet: 0,weeksDue: 0,status: "evaluated" }],policy: "standard" as const,present: 3,primaryTotal: 5,adjustedTotal: 4,rate: 60,adjustedRate: 75,pooledRate: null,weeks: [],belowTargetWeeks: [] };
   await page.route("**/reports/attendance*",(route) => route.fulfill({ json: { meetings: [meeting,{ ...meeting,id: "optional",title: "Open practice",required: false }],members: [attendancePolicy],labels: [{ id: "class",name: "Class",active: 1,formulaEnabled: 0 }],baseline: null,timeZone: "UTC" } }));
-  await page.route("**/reports/leaderboard*",(route) => route.fulfill({ json: { meetings: [meeting],members: [{ ...attendancePolicy,currentCompliances: [attendancePolicy.currentCompliance] }],labels: [{ id: "class",name: "Class",active: 1,formulaEnabled: 0 }],baseline: null,timeZone: "UTC",pagination: { page: 1,pageSize: 25,totalRows: 1,totalPages: 1,rangeStart: 1,rangeEnd: 1 },insights: { policyAlerts: [],trend: [] } } }));
   await page.route("**/admin/members/A-101/history",(route) => route.fulfill({ json: { member: roster[0],labels: [{ id: "class",name: "Class",active: 1,formulaEnabled: 0 }],labelHistory: [],attendancePolicy,meanAnomalyMinutes: null,history: [] } }));
-  await page.goto("/reports");
-  const reportRow=page.locator(".report-row:not(.header)").filter({ hasText: "Avery Stone" });
-  await expect(reportRow.getByRole("cell").nth(1)).toContainText("60%");
-  await expect(reportRow.getByRole("cell")).toHaveCount(2);
-  await expect(reportRow.getByRole("link",{ name: "Avery Stone" })).toHaveAttribute("href","/roster/A-101");
   await page.goto("/roster");
   await expect(page.getByRole("row").filter({ hasText: "Avery Stone" }).locator(".roster-attendance-rate")).toHaveText("Overall: 60% · Class: 75% of 75% · Met");
   await page.goto("/roster/A-101");
@@ -925,9 +809,6 @@ test("weekly assigned policies display meeting counts and pending status",async 
   await useReferenceContext(page);
   const weeklyPolicy={ member: roster[0],currentLabelIds: ["mentor"],rows: [],regularAttendance: { rate: 100,attended: 2,required: 2,from: "2026-01-01",to: "2026-09-22" },currentCompliance: { labelId: "mentor",labelName: "Mentor",ruleId: "mentor-rule",ruleType: "weekly_count",excusedHandling: null,status: "pending",threshold: 3,from: "2026-09-21",to: "2026-09-27",rate: 67,unadjustedRate: 67,attended: 2,required: 3 },historySummaries: [],policy: "weekly",present: 2,primaryTotal: 3,adjustedTotal: 3,rate: null,adjustedRate: null,pooledRate: null,weeks: [],belowTargetWeeks: [] };
   await page.route("**/reports/attendance*",(route) => route.fulfill({ json: { meetings: [],members: [weeklyPolicy],labels: [{ id: "mentor",name: "Mentor",active: 1,formulaEnabled: 0 }],baseline: null,timeZone: "UTC" } }));
-  await page.route("**/reports/leaderboard*",(route) => route.fulfill({ json: { meetings: [],members: [{ ...weeklyPolicy,currentCompliances: [weeklyPolicy.currentCompliance] }],labels: [{ id: "mentor",name: "Mentor",active: 1,formulaEnabled: 0 }],baseline: null,timeZone: "UTC",pagination: { page: 1,pageSize: 25,totalRows: 1,totalPages: 1,rangeStart: 1,rangeEnd: 1 },insights: { policyAlerts: [],trend: [] } } }));
-  await page.goto("/reports");
-  await expect(page.locator(".report-row:not(.header)").filter({ hasText: "Avery Stone" }).getByRole("cell").nth(1)).toHaveText("100%");
   await page.goto("/roster");
   await expect(page.getByRole("row").filter({ hasText: "Avery Stone" }).locator(".roster-attendance-rate")).toHaveText("Overall: 100% · Mentor: 2 of 3 meetings · In progress");
 });
@@ -1489,28 +1370,6 @@ test("Last month follows Current month and shows the whole previous month in the
   await expect(page.getByRole("combobox", { name: "Period", exact: true }).locator("option:checked")).toHaveText("Last month");
 });
 
-test("the Overview offers Last month and fills the previous month's dates", async ({ page }) => {
-  await page.clock.setFixedTime(new Date("2026-12-01T03:30:00Z"));
-  await useReferenceContext(page);
-  const queries: URLSearchParams[] = [];
-  await page.route("**/reports/leaderboard?*", async (route) => {
-    queries.push(new URL(route.request().url()).searchParams);
-    const response = await route.fetch(); const json = await response.json();
-    await route.fulfill({ response, json: { ...json, today: "2026-11-30", timeZone: "America/New_York" } });
-  });
-  await page.goto("/reports");
-  const period = page.getByRole("combobox", { name: "Reporting period", exact: true });
-  await expect(period.locator("option")).toHaveText([/baseline/, "Last month", "All history / fixed dates"]);
-  await period.selectOption("last_month");
-  await expect(page.getByLabel("From", { exact: true })).toHaveValue("2026-10-01");
-  await expect(page.getByLabel("To", { exact: true })).toHaveValue("2026-10-31");
-  await expect(period.locator("option:checked")).toHaveText("Last month");
-  await expect.poll(() => queries.some((query) => query.get("from") === "2026-10-01" && query.get("to") === "2026-10-31")).toBe(true);
-  await period.selectOption("custom");
-  await expect(page.getByLabel("From", { exact: true })).toHaveValue("");
-  await expect(page.getByLabel("To", { exact: true })).toHaveValue("");
-});
-
 test("closing a draft offers cancel, preserves failures and saves once before leaving", async ({ page }) => {
   await useReferenceContext(page);
   await page.goto("/reports/new");
@@ -1684,22 +1543,6 @@ test("changed report filters hide previous rows during refresh and failure, and 
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
-test("Last 10 chart shows the newest meetings chronologically with focusable exact values", async ({ page }) => {
-  await useReferenceContext(page);
-  const data = referenceAttendanceReport();
-  const trend = Array.from({ length: 15 }, (_, index) => ({ meetingId: "trend-" + (15 - index), title: "Synthetic meeting " + (15 - index), startsAt: "2026-09-" + String(15 - index).padStart(2, "0") + "T15:00:00Z", rate: 50 + index }));
-  await page.route("**/reports/leaderboard*", route => route.fulfill({ json: { ...data, pagination: { page: 1, pageSize: 25, totalRows: 2, totalPages: 1, rangeStart: 1, rangeEnd: 2 }, insights: { policyAlerts: [], trend } } }));
-  await page.goto("/reports");
-  const chart = page.getByRole("group", { name: "Team overall rate trend", exact: true });
-  await expect(chart.locator("time")).toHaveCount(10);
-  await expect(chart.locator("time").first()).toHaveAttribute("datetime", "2026-09-06T15:00:00Z");
-  await expect(chart.locator("time").last()).toHaveAttribute("datetime", "2026-09-15T15:00:00Z");
-  await chart.getByRole("button").first().focus();
-  await expect(page.locator(".trend-detail")).toContainText("Synthetic meeting 6: 59%");
-  await expect(page.locator(".trend-axis")).toContainText("100%");
-});
-
-
 test("member lifecycle actions stay inside Edit and preserve confirmation and error handling", async ({ page }) => {
   await useReferenceContext(page);
   let active = true, deleted = false, deletionAttempts = 0;
@@ -1755,7 +1598,7 @@ test("compact custom reports put pagination below results and keep wide columns 
 });
 
 for (const { theme, width } of pairedViews) {
-  test(`long roster identities and compact Overview cells remain separate at ${width} in ${theme}`, async ({ page }) => {
+  test(`long roster identities stay beside their actions at ${width} in ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.addInitScript(value => localStorage.setItem("lancerlogin-theme", value), theme);
     await useReferenceContext(page);
@@ -1775,20 +1618,6 @@ for (const { theme, width } of pairedViews) {
     expect(editBounds!.height).toBeGreaterThanOrEqual(44);
     await expectResponsiveFit(page, responsiveFit);
     await page.screenshot({ path: test.info().outputPath("roster-long-identity.png"), fullPage: true });
-    await page.goto("/reports");
-    const leaderboard = page.getByRole("table", { name: "Attendance overview", exact: true });
-    const memberRow = leaderboard.getByRole("row").filter({ has: page.getByRole("link", { name: "Avery Stone", exact: true }) });
-    const cells = memberRow.getByRole("cell");
-    await expect(cells).toHaveCount(2);
-    await expect(cells.nth(1)).toHaveText("100%");
-    const [name, percentage] = await Promise.all([cells.nth(0).boundingBox(), cells.nth(1).boundingBox()]);
-    expect(name!.x + name!.width).toBeLessThanOrEqual(percentage!.x);
-    expect(Math.abs(name!.y + name!.height / 2 - percentage!.y - percentage!.height / 2)).toBeLessThanOrEqual(1);
-    expect(await cells.nth(1).evaluate(element => getComputedStyle(element, "::before").content)).toMatch(/^(none|normal|"")$/);
-    await expect(leaderboard).not.toContainText("A-101");
-    await expect(leaderboard.getByRole("link", { name: "Avery Stone", exact: true })).toHaveAttribute("href", "/roster/A-101");
-    await expectResponsiveFit(page, responsiveFit);
-    await page.screenshot({ path: test.info().outputPath("leaderboard-compact.png"), fullPage: true });
   });
 }
 
@@ -2106,204 +1935,9 @@ for(const view of [{ width: 1280,height: 900,theme: "dark" },{ width: 375,height
   });
 }
 
-/** A Leaderboard whose attendance baseline is `baseline`. Like the API, it rejects From after To. Returns each request's query. */
-async function useLeaderboardBaseline(page: Page, role: Role, baseline: string, today = "2026-09-22") {
-  await useReferenceContext(page, role);
-  await page.route("**/reports/catalog", (route) => route.fulfill({ json: { datasets: [attendanceDataset], columns: reportColumns, labels: [{ id: "mentor", name: "Mentor", active: 1 }], reportFilters: [], baseline, today, timeZone: "UTC", defaultDefinition: defaultReportDefinition, role, attendanceAvailable: true } }));
-  const queries: URLSearchParams[] = [];
-  await page.route("**/reports/leaderboard?*", (route) => {
-    const query = new URL(route.request().url()).searchParams; queries.push(query);
-    const from = query.get("from"), to = query.get("to");
-    if (from && to && from > to) return route.fulfill({ status: 400, json: { error: "Report dates must be valid and in order" } });
-    const data = referenceAttendanceReport(from ?? undefined);
-    return route.fulfill({ json: { ...data, baseline, today, pagination: { page: 1, pageSize: 25, totalRows: data.members.length, totalPages: 1, rangeStart: data.members.length ? 1 : 0, rangeEnd: data.members.length }, insights: { policyAlerts: [], trend: data.meetings.map((meeting) => ({ meetingId: meeting.id, title: meeting.title, startsAt: meeting.startsAt, rate: 50 })) } } });
-  });
-  return queries;
-}
 /** Lets React finish the effects of the last change, so a request it would send has been sent. */
 const settle = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
 /** Saves the page at 1280 and 375 px wide, checks nothing is cut off on the phone, then returns to 1280. */
-async function captureLeaderboardState(page: Page, name: string) {
-  for (const width of [1280, 375]) {
-    await page.setViewportSize({ width, height: 900 });
-    if (width === 375) await expectResponsiveFit(page, { controls: ".report-filters input, .report-filters select, .report-filters .inline-messages, .report-filters .report-field-help", scrollers: ".report-tabs" });
-    await page.screenshot({ path: test.info().outputPath(`${name}-${width}.png`), fullPage: true });
-  }
-  await page.setViewportSize({ width: 1280, height: 900 });
-}
-const rawDatesError = "Report dates must be valid and in order";
-
-for (const role of ["admin", "operator"] as const) {
-  test(`an Overview To date typed before the attendance baseline is explained to an ${role === "admin" ? "Admin" : "Operator"} without a request`, async ({ page }) => {
-    const baseline = "2026-08-24";
-    const queries = await useLeaderboardBaseline(page, role, baseline);
-    const requests: string[] = [];
-    page.on("request", (request) => { if (/\/reports\/leaderboard|\/discord\/contests/.test(request.url())) requests.push(request.url()); });
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await page.goto("/reports");
-    const board = page.getByRole("table", { name: "Attendance overview" });
-    const controls = page.locator(".report-filters");
-    const to = page.getByLabel("To", { exact: true });
-    await expect(board).toContainText("Avery Stone");
-    await expect(page.getByRole("combobox", { name: "Reporting period", exact: true }).locator("option:checked")).toHaveText(`Attendance baseline (${baseline})`);
-    await expect(page.getByLabel("From", { exact: true })).toHaveValue(baseline);
-    await expect(page.getByLabel("From", { exact: true })).toBeDisabled();
-
-    // Prevent: the picker's earliest day is the baseline, and a help line under the controls says why.
-    await expect(to).toHaveAttribute("min", baseline);
-    const help = controls.locator("#leaderboard-to-help");
-    await expect(help).toHaveText(`The Overview counts attendance from ${baseline}, the attendance baseline, so To can't be earlier than that.`);
-    await expect(help).toHaveClass("report-field-help");
-    await expect(to).toHaveAttribute("aria-describedby", "leaderboard-to-help");
-    await expect(to).not.toHaveAttribute("aria-invalid", /.*/);
-    await captureLeaderboardState(page, `leaderboard-baseline-help-${role}`);
-
-    // Explain: a date typed past the picker's limit sends nothing, empties the results and says what to do.
-    await settle(page);
-    const sentBefore = requests.length;
-    if (role === "admin") await to.pressSequentially("08012026"); else await to.fill("2026-08-01");
-    await expect(to).toHaveValue("2026-08-01");
-    const note = controls.locator("#leaderboard-period-note");
-    await expect(note).toHaveText(role === "admin"
-      ? `No attendance to show: the To date, 2026-08-01, is before the attendance baseline, ${baseline}. Choose a later To date, or change the Attendance reporting start date (operational baseline) in Settings > Modules > Attendance > Meeting configuration.`
-      : `No attendance to show: the To date, 2026-08-01, is before the attendance baseline, ${baseline}. Choose a later To date, or ask an Admin to change the Attendance reporting start date (operational baseline).`);
-    await expect(note).toHaveClass("inline-messages warning");
-    await expect(note).toHaveAttribute("role", "status");
-    if (role === "admin") await expect(note.getByRole("link", { name: "Settings > Modules > Attendance > Meeting configuration", exact: true })).toHaveAttribute("href", "/settings/configuration");
-    else await expect(note.getByRole("link")).toHaveCount(0);
-    await expect(to).toHaveAttribute("aria-invalid", "true");
-    await expect(to).toHaveAttribute("aria-describedby", "leaderboard-period-note");
-    await expect(to).toHaveAttribute("min", baseline);
-    if (role === "admin") await expect(to).toBeFocused();
-    await expect(help).toHaveCount(0);
-    await expect(board).not.toContainText("Avery Stone");
-    await expect(board.locator(".empty-state")).toHaveText("No attendance records match these filters.");
-    await expect(page.locator(".trend-card .empty-state")).toHaveText("No completed meetings match these filters.");
-    await expect(page.locator(".trend-chart")).toHaveCount(0);
-    await expect(controls.locator(".report-filter-heading .ui-status")).toHaveText("0 members");
-    await expect(page.locator(".leaderboard-card .report-pagination > span")).toHaveText("0 rows");
-    await expect(page.getByText(rawDatesError)).toHaveCount(0);
-    await expect(page.getByText("Loading overview…", { exact: true })).toHaveCount(0);
-    await settle(page);
-    expect(requests.slice(sentBefore)).toEqual([]);
-    expect(queries.filter((query) => (query.get("to") ?? "9999") < baseline)).toEqual([]);
-    const style = await note.evaluate((element) => { const value = getComputedStyle(element); return { color: value.color, border: value.borderTopColor, background: value.backgroundColor }; });
-    expect(style.color).toBe(style.border);
-    expect(style.background).not.toBe("rgba(0, 0, 0, 0)");
-    await captureLeaderboardState(page, `leaderboard-to-before-baseline-${role}`);
-
-    // A To date on or after the baseline asks again and brings the results and the help line back.
-    await to.fill(baseline);
-    await expect(board).toContainText("Avery Stone");
-    await expect(note).toHaveCount(0);
-    await expect(help).toBeVisible();
-    await expect(to).not.toHaveAttribute("aria-invalid", /.*/);
-    await expect.poll(() => queries.some((query) => query.get("from") === baseline && query.get("to") === baseline)).toBe(true);
-    expect(queries.filter((query) => (query.get("to") ?? "9999") < baseline)).toEqual([]);
-  });
-}
-
-test("Overview fixed dates with From after To are explained without a request, and a rejection that still arrives is reworded", async ({ page }) => {
-  const queries = await useLeaderboardBaseline(page, "admin", "2026-08-24");
-  await page.route("**/reports/leaderboard?*", (route) => new URL(route.request().url()).searchParams.get("to") === "2026-12-31" ? route.fulfill({ status: 400, json: { error: rawDatesError } }) : route.fallback());
-  const requests: string[] = [];
-  page.on("request", (request) => { if (/\/reports\/leaderboard|\/discord\/contests/.test(request.url())) requests.push(request.url()); });
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.goto("/reports");
-  const board = page.getByRole("table", { name: "Attendance overview" });
-  const from = page.getByLabel("From", { exact: true }), to = page.getByLabel("To", { exact: true });
-  const note = page.locator(".report-filters #leaderboard-period-note");
-  await expect(board).toContainText("Avery Stone");
-  await page.getByRole("combobox", { name: "Reporting period", exact: true }).selectOption("custom");
-  await expect(from).toBeEnabled();
-  await expect(page.locator("#leaderboard-to-help")).toHaveCount(0);
-  await expect(to).not.toHaveAttribute("min", /.*/);
-  await expect(from).not.toHaveAttribute("max", /.*/);
-  await from.fill("2026-08-10");
-  await expect(to).toHaveAttribute("min", "2026-08-10");
-  await expect.poll(() => queries.some((query) => query.get("from") === "2026-08-10" && !query.get("to"))).toBe(true);
-  await expect(board).toContainText("Avery Stone");
-  await settle(page);
-  const sentBefore = requests.length;
-
-  await to.fill("2026-08-01");
-  await expect(note).toHaveText("Choose an end date on or after the start date.");
-  await expect(note).toHaveClass("inline-messages error");
-  await expect(note).toHaveAttribute("role", "alert");
-  for (const field of [from, to]) { await expect(field).toHaveAttribute("aria-invalid", "true"); await expect(field).toHaveAttribute("aria-describedby", "leaderboard-period-note"); }
-  await expect(to).toHaveAttribute("min", "2026-08-10");
-  await expect(from).toHaveAttribute("max", "2026-08-01");
-  await expect(board).not.toContainText("Avery Stone");
-  await expect(board.locator(".empty-state")).toHaveText("No attendance records match these filters.");
-  await expect(page.locator(".trend-card .empty-state")).toHaveText("No completed meetings match these filters.");
-  await expect(page.locator(".report-filters .report-filter-heading .ui-status")).toHaveText("0 members");
-  await expect(page.getByText(rawDatesError)).toHaveCount(0);
-  await settle(page);
-  expect(requests.slice(sentBefore)).toEqual([]);
-  await captureLeaderboardState(page, "leaderboard-from-after-to");
-
-  // Dates in order ask again; equal dates are in order.
-  await to.fill("2026-08-10");
-  await expect(note).toHaveCount(0);
-  await expect(board).toContainText("Avery Stone");
-  await expect.poll(() => queries.some((query) => query.get("from") === "2026-08-10" && query.get("to") === "2026-08-10")).toBe(true);
-  expect(queries.filter((query) => query.get("from") && query.get("to") && query.get("from")! > query.get("to")!)).toEqual([]);
-
-  // The API still validates. If it rejects dates the page let through, the page says so in its own words.
-  await to.fill("2026-12-31");
-  await expect(page.locator("main p.setup-status")).toHaveText("These dates can't be used. Check that From is on or before To, then try again.");
-  await expect(page.getByText(rawDatesError)).toHaveCount(0);
-});
-
-test("Last month under a started baseline fills both Overview dates in order and requests them", async ({ page }) => {
-  const queries = await useLeaderboardBaseline(page, "admin", "2026-08-24", "2026-11-30");
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.goto("/reports");
-  const board = page.getByRole("table", { name: "Attendance overview" });
-  const period = page.getByRole("combobox", { name: "Reporting period", exact: true });
-  const from = page.getByLabel("From", { exact: true }), to = page.getByLabel("To", { exact: true });
-  await expect(board).toContainText("Avery Stone");
-  await period.selectOption("last_month");
-  await expect(from).toHaveValue("2026-10-01");
-  await expect(to).toHaveValue("2026-10-31");
-  await expect.poll(() => queries.some((query) => query.get("from") === "2026-10-01" && query.get("to") === "2026-10-31")).toBe(true);
-  await expect(page.locator("#leaderboard-period-note")).toHaveCount(0);
-  await expect(page.locator("#leaderboard-to-help")).toHaveCount(0);
-  await expect(period.locator("option:checked")).toHaveText("Last month");
-  // Back on the baseline, leaving Last month clears its dates as before, and the help line returns.
-  await period.selectOption("baseline");
-  await expect(from).toHaveValue("2026-08-24");
-  await expect(to).toHaveValue("");
-  await expect(page.locator("#leaderboard-period-note")).toHaveCount(0);
-  await expect(page.locator("#leaderboard-to-help")).toBeVisible();
-  await expect(board).toContainText("Avery Stone");
-  expect(queries.filter((query) => query.get("from") && query.get("to") && query.get("from")! > query.get("to")!)).toEqual([]);
-});
-
-test("a baseline after today stays a disabled Overview choice, so any To date is requested with no From", async ({ page }) => {
-  const queries = await useLeaderboardBaseline(page, "admin", "2027-01-04");
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.goto("/reports");
-  const board = page.getByRole("table", { name: "Attendance overview" });
-  const period = page.getByRole("combobox", { name: "Reporting period", exact: true });
-  const from = page.getByLabel("From", { exact: true }), to = page.getByLabel("To", { exact: true });
-  await expect(board).toContainText("Avery Stone");
-  await expect(period.locator("option:checked")).toHaveText("All history / fixed dates");
-  await expect(period.locator("option").first()).toHaveText("Attendance baseline (2027-01-04, not started)");
-  await expect(period.locator("option").first()).toHaveJSProperty("disabled", true);
-  await expect(from).toBeEnabled();
-  await expect(from).toHaveValue("");
-  await expect(to).not.toHaveAttribute("min", /.*/);
-  await expect(page.locator("#leaderboard-to-help")).toHaveCount(0);
-  await to.fill("2026-08-01");
-  await expect.poll(() => queries.some((query) => !query.get("from") && query.get("to") === "2026-08-01")).toBe(true);
-  await expect(board).toContainText("Avery Stone");
-  await expect(page.locator("#leaderboard-period-note")).toHaveCount(0);
-  await expect(to).not.toHaveAttribute("aria-invalid", /.*/);
-  await expect(page.getByText(rawDatesError)).toHaveCount(0);
-  await captureLeaderboardState(page, "leaderboard-baseline-not-started");
-});
-
 test("a saved report's period chip is a standard-height button at 1280 and 375 px", async ({ page }) => {
   await useReferenceContext(page);
   for (const width of [1280, 375]) {

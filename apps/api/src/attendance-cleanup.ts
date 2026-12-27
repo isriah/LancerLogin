@@ -82,6 +82,8 @@ export const attendanceCleanupSteps: readonly CleanupStep[] = [
   // Calendar events recorded for removal (migration 0103) cannot be reached once the module's data is gone and its jobs
   // no longer run: those still waiting are set aside, so the integration cards stop counting them as waiting.
   { kind: "reset", table: "calendar_event_removals", pending: "next_attempt_at IS NOT NULL", set: "next_attempt_at=NULL,last_error='Attendance was removed before this event could be deleted.'", bindings: [] },
+  // Check-in messages followed in Discord (migration 0123). Their buttons answer that Attendance is unavailable.
+  { kind: "delete", table: "discord_check_in_messages" },
 ];
 
 /**

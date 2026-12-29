@@ -66,6 +66,8 @@ export type CredentialOrigin = {
    * and opens the switch pull request only, until the switch is seen merged. Absent otherwise.
    */
   switchPending?: true;
+  /** A token in use is a classic one, which cannot be limited to the deployment repository. Absent otherwise. */
+  classic?: true;
   /**
    * Earlier Worker secrets set again in Cloudflare after they were marked removed (by a workflow, or by hand), so Settings
    * can say why they are not used. Names only, never values. Absent when there are none, and while a pasted token is in
@@ -111,16 +113,27 @@ export const markRemoved = "INSERT INTO installation_github_credentials (install
 /**
  * What a marker records about the Worker secret of its name when it is written, so a value set later can be told apart
  * from the one left in place: "secret:none" when none was set, otherwise "secret:" and 48 hex digits of HMAC-SHA-256
- * under INTEGRATION_KEY, which does not give the value back. null without a usable key: nothing is then reported.
+ * under INTEGRATION_KEY, which does not give the value back, then "." and 8 digits that name the key (at most 64
+ * characters in all, the column's limit). null without a usable key: nothing is then reported.
  */
 export async function markerFingerprint(value: string | undefined, key: string | undefined): Promise<string | null> {
   if (!value) return "secret:none";
   if (!integrationKeyUsable(key)) return null;
   try {
     const hmac = await crypto.subtle.importKey("raw", new TextEncoder().encode(`lancerlogin-github-marker:${key}`), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const digest = new Uint8Array(await crypto.subtle.sign("HMAC", hmac, new TextEncoder().encode(value)));
-    return `secret:${[...digest.slice(0, 24)].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    const hex = async (text: string, bytes: number) => [...new Uint8Array(await crypto.subtle.sign("HMAC", hmac, new TextEncoder().encode(text))).slice(0, bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `secret:${await hex(value, 24)}.${await hex("lancerlogin-github-marker-key", 4)}`;
   } catch { return null; }
+}
+/**
+ * Whether the Worker secret was set again after its marker was written. A marker made under another INTEGRATION_KEY
+ * cannot be compared, so it says nothing. One written before markers named their key is compared by its value alone.
+ */
+function setAgain(marker: string, now: string | null): boolean {
+  if (now === null) return false;
+  if (marker === "secret:none") return true;
+  const [value, key] = marker.split("."); const [nowValue, nowKey] = now.split(".");
+  return key !== undefined && key !== nowKey ? false : value !== nowValue;
 }
 /** The markers for both earlier secrets, each with its fingerprint: Remove, and the deletion of an installation. */
 export async function markRemovedStatements<S extends { bind(...values: unknown[]): S }>(database: { prepare(sql: string): S }, env: CredentialEnv, purposes: ReadonlyArray<"dispatch" | "selection">, now: string): Promise<S[]> {
@@ -158,9 +171,16 @@ async function earlier(env: CredentialEnv, database: Database, rows: Map<string,
   return copied ? { token: copied, expiry: row?.expires_at ?? undefined } : undefined;
 }
 
+/**
+ * A classic personal access token. It reaches every repository its owner can, and cannot be limited to the deployment
+ * repository. It works, so it is accepted; Settings > Updates recommends a fine-grained one. The 40 hexadecimal
+ * characters are the form GitHub used before the ghp_ prefix.
+ */
+const classicToken = (token?: string) => token !== undefined && /^(?:ghp_|[0-9a-f]{40}$)/.test(token);
 async function resolve(env: CredentialEnv, database: Database): Promise<Resolved> {
   const rows = await readRows(database);
   const resolved = await resolveTokens(env, database, rows);
+  if (classicToken(resolved.WEB_UPDATE_TOKEN) || classicToken(resolved.MODULE_SELECTION_TOKEN)) resolved.githubCredential.classic = true;
   // Only a value that differs from the one beside the marker when it was written was set again; a marker without a
   // fingerprint (written before they were recorded) says nothing, so nothing is reported for it.
   if (resolved.githubCredential.source !== "stored") {
@@ -168,8 +188,7 @@ async function resolve(env: CredentialEnv, database: Database): Promise<Resolved
     for (const entry of legacy) {
       const row = rows.get(entry.purpose); const value = env[entry.token];
       if (!row || row.ciphertext !== null || !value || !row.verified_at?.startsWith("secret:")) continue;
-      const now = await markerFingerprint(value, env.INTEGRATION_KEY);
-      if (now !== null && now !== row.verified_at) ignored.push(entry.token);
+      if (setAgain(row.verified_at, await markerFingerprint(value, env.INTEGRATION_KEY))) ignored.push(entry.token);
     }
     if (ignored.length) { resolved.githubCredential.ignoredSecrets = ignored; resolved.githubCredential.ignoredAfter = rows.has("github") ? "removal" : "deletion"; }
   }

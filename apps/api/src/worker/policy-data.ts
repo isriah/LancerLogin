@@ -13,17 +13,27 @@ export function csvCell(value: unknown): string {
   const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
   return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
 }
-async function loadPolicyData(db: D1Database, memberId?: string, meetingId?: string): Promise<{ members: PolicyMember[]; labels: PolicyLabel[]; changes: LabelChange[]; rules: AttendanceRule[]; meetings: PolicyMeeting[]; observations: Observation[]; timeZone: string; baseline: string | null; recentDays: number; policyActivatedOn: string | null }> {
+/**
+ * Days read before the recent window: the current week can start before it, `today` is the organization's date while
+ * meetings are stored in UTC, and a loaded copy is reused for a few minutes.
+ */
+const recentMarginDays = 9;
+async function loadPolicyData(db: D1Database, memberId?: string, meetingId?: string, recentFrom?: string): Promise<{ members: PolicyMember[]; labels: PolicyLabel[]; changes: LabelChange[]; rules: AttendanceRule[]; meetings: PolicyMeeting[]; observations: Observation[]; timeZone: string; baseline: string | null; recentDays: number; policyActivatedOn: string | null }> {
   const scoped = (sql: string, column: string, value?: string) => value ? db.prepare(sql.replace(" ORDER BY", ` AND ${column} = ? ORDER BY`)).bind(value) : db.prepare(sql);
+  // Meetings (and their attendance) from the recent window only: see recentPolicyData.
+  const recent = (sql: string, startsAt: string) => recentFrom ? db.prepare(sql.replace(" ORDER BY", ` AND ${startsAt} >= date(?, '-' || (SELECT attendance_recent_days + ${recentMarginDays} FROM organization_settings WHERE installation_id = 'primary') || ' days') ORDER BY`)).bind(recentFrom) : undefined;
+  const meetingSql = `SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, required, attendance_weight AS attendanceWeight, audience_mode AS audienceMode, is_test AS isTest, ${requireCheckOutSql("meetings")} AS requireCheckOut FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL ORDER BY starts_at DESC`;
+  const eventSql = "SELECT e.meeting_id AS meetingId, e.member_id AS memberId, e.action, e.occurred_at AS occurredAt FROM attendance_events e JOIN meetings mt ON mt.id = e.meeting_id AND mt.installation_id = e.installation_id WHERE e.installation_id = 'primary' AND mt.deleted_at IS NULL ORDER BY e.occurred_at, e.id";
+  const correctionSql = "SELECT c.meeting_id AS meetingId, c.member_id AS memberId, c.disposition, c.reason FROM attendance_corrections c JOIN meetings mt ON mt.id = c.meeting_id AND mt.installation_id = c.installation_id WHERE c.installation_id = 'primary' AND mt.deleted_at IS NULL ORDER BY c.created_at, c.id";
   const [memberResult, labelResult, changeResult, ruleResult, meetingResult, audienceResult, eventResult, correctionResult, settings] = await Promise.all([
     scoped("SELECT id, external_id AS memberId, first_name AS firstName, last_name AS lastName, email, discord_user_id AS discordUserId, active, inactive_periods_json AS inactivePeriodsJson, attendance_required_from AS attendanceRequiredFrom, created_at AS rosterAddedAt FROM members WHERE installation_id = 'primary' ORDER BY last_name, first_name", "id", memberId).all<PolicyMember>(),
     db.prepare("SELECT id, name, active, formula_enabled AS formulaEnabled FROM member_labels WHERE installation_id = 'primary' ORDER BY name COLLATE NOCASE").all<PolicyLabel>(),
     scoped("SELECT member_id AS memberId, label_id AS labelId, action, effective_date AS effectiveDate, created_at AS createdAt FROM member_label_changes WHERE installation_id = 'primary' ORDER BY effective_date, created_at, id", "member_id", memberId).all<LabelChange>(),
     db.prepare("SELECT id, label_id AS labelId, starts_on AS startsOn, ends_on AS endsOn, rule_type AS ruleType, threshold_percent AS thresholdPercent, meetings_per_week AS meetingsPerWeek, excused_handling AS excusedHandling FROM label_attendance_rules WHERE installation_id = 'primary' ORDER BY label_id, starts_on").all<AttendanceRule>(),
-    scoped(`SELECT id, title, starts_at AS startsAt, ends_at AS endsAt, required, attendance_weight AS attendanceWeight, audience_mode AS audienceMode, is_test AS isTest, ${requireCheckOutSql("meetings")} AS requireCheckOut FROM meetings WHERE installation_id = 'primary' AND deleted_at IS NULL ORDER BY starts_at DESC`, "id", meetingId).all<Omit<PolicyMeeting, "attendanceClosesAt" | "audienceLabelIds"> & { requireCheckOut: number }>(),
+    (recent(meetingSql, "starts_at") ?? scoped(meetingSql, "id", meetingId)).all<Omit<PolicyMeeting, "attendanceClosesAt" | "audienceLabelIds"> & { requireCheckOut: number }>(),
     db.prepare("SELECT meeting_id AS meetingId, label_id AS labelId FROM meeting_audience_labels WHERE installation_id = 'primary'").all<{ meetingId: string; labelId: string }>(),
-    scoped("SELECT e.meeting_id AS meetingId, e.member_id AS memberId, e.action, e.occurred_at AS occurredAt FROM attendance_events e JOIN meetings mt ON mt.id = e.meeting_id AND mt.installation_id = e.installation_id WHERE e.installation_id = 'primary' AND mt.deleted_at IS NULL ORDER BY e.occurred_at, e.id", memberId ? "e.member_id" : "e.meeting_id", memberId ?? meetingId).all<{ meetingId: string; memberId: string; action: "check_in" | "check_out"; occurredAt: string }>(),
-    scoped("SELECT c.meeting_id AS meetingId, c.member_id AS memberId, c.disposition, c.reason FROM attendance_corrections c JOIN meetings mt ON mt.id = c.meeting_id AND mt.installation_id = c.installation_id WHERE c.installation_id = 'primary' AND mt.deleted_at IS NULL ORDER BY c.created_at, c.id", memberId ? "c.member_id" : "c.meeting_id", memberId ?? meetingId).all<{ meetingId: string; memberId: string; disposition: "present" | "absent" | "excused"; reason: string }>(),
+    (recent(eventSql, "mt.starts_at") ?? scoped(eventSql, memberId ? "e.member_id" : "e.meeting_id", memberId ?? meetingId)).all<{ meetingId: string; memberId: string; action: "check_in" | "check_out"; occurredAt: string }>(),
+    (recent(correctionSql, "mt.starts_at") ?? scoped(correctionSql, memberId ? "c.member_id" : "c.meeting_id", memberId ?? meetingId)).all<{ meetingId: string; memberId: string; disposition: "present" | "absent" | "excused"; reason: string }>(),
     db.prepare("SELECT time_zone AS timeZone, late_scan_minutes AS lateScanMinutes, attendance_reporting_starts_on AS baseline, attendance_recent_days AS recentDays, attendance_policy_activated_on AS policyActivatedOn FROM organization_settings WHERE installation_id = 'primary'").first<{ timeZone: string; lateScanMinutes: number; baseline: string | null; recentDays: number; policyActivatedOn: string | null }>(),
   ]);
   const audienceLabels = new Map<string, string[]>();
@@ -53,11 +63,20 @@ export async function policyStateDigest(data: PolicyData): Promise<string> {
   if (digest === undefined) { digest = await sha256Hex(JSON.stringify(data)); policyStateDigests.set(data, digest); }
   return digest;
 }
+async function policyRevision(db: D1Database): Promise<number | undefined> {
+  const row = await db.prepare("SELECT revision FROM report_data_revision WHERE installation_id = 'primary'").first<{ revision: number }>();
+  return row?.revision;
+}
 export async function policyData(db: D1Database, scope: { memberId?: string; meetingId?: string } = {}): Promise<PolicyData> {
-  return reportDataCache.read(databaseIdentity(db), JSON.stringify(scope), async () => {
-    const row = await db.prepare("SELECT revision FROM report_data_revision WHERE installation_id = 'primary'").first<{ revision: number }>();
-    return row?.revision;
-  }, () => loadPolicyData(db, scope.memberId, scope.meetingId));
+  return reportDataCache.read(databaseIdentity(db), JSON.stringify(scope), () => policyRevision(db), () => loadPolicyData(db, scope.memberId, scope.meetingId));
+}
+/**
+ * The same data with only the meetings a current standing can count: the recent window, the current week and later. A
+ * season's attendance is most of what a report reads, and today's standing uses none of the older part. Only
+ * `currentLabelIds` and the current compliances of an evaluation of this data are right; every total misses older meetings.
+ */
+export async function recentPolicyData(db: D1Database, today: string): Promise<PolicyData> {
+  return reportDataCache.read(databaseIdentity(db), JSON.stringify({ recentFrom: today }), () => policyRevision(db), () => loadPolicyData(db, undefined, undefined, today));
 }
 
 type ReportFilters = { from?: string; to?: string; meetingType: "all" | "required" | "optional"; roster: "active" | "all"; labelId?: string; membership: "current" | "historical"; memberId?: string; useBaseline?: boolean };

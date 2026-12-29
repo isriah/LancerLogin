@@ -10,7 +10,7 @@ import { requireModuleWorkspace } from "../module-platform.ts";
 import { coalescingDatabase } from "../d1-coalesce.ts";
 import { type ModuleReportFilterOption } from "../module-contributions.ts";
 import { type Env, type Principal, isObject, parseJson, requireDatabase, requireRole, response, writeAudit } from "./core.ts";
-import { activeModuleFilterSources, apiModules, attendanceReportProjection, moduleReportDatabase, moduleReportDispatcher, projectModuleReport } from "./module-runtime.ts";
+import { activeModuleFilterSources, apiModules, attendanceReportProjection, moduleReportDatabase, moduleReportDispatcher, projectModuleReport, recentStandingRows } from "./module-runtime.ts";
 import { csvCell, labelPolicySummaries, policyReport, reportFilters } from "./policy-data.ts";
 import { labelColorSql } from "./discord-label-roles.ts";
 
@@ -230,7 +230,7 @@ async function combinedMemberRows(db: D1Database, principal: Principal, definiti
     if (!scoped) { accessible.delete(source); continue; }
     const sourceDefinition = projectionDefinition(definition, source);
     if (definition.membership === "historical" && source !== "attendance.members") sourceDefinition.labelIds = [];
-    const projected = await projectModuleReport(async () => source === "attendance.members" ? (await attendanceReportProjection(scoped, sourceDefinition, context)).rows : await moduleReportDispatcher.run(source, scoped, sourceDefinition, context));
+    const projected = await projectModuleReport(async () => await moduleReportDispatcher.run(source, scoped, sourceDefinition, context));
     if (!projected) { accessible.delete(source); continue; }
     if (source === "attendance.members" && definition.membership === "historical" && definition.labelIds.length) historicalMemberIds = new Set(projected.map((row) => row.id));
     for (const sourceRow of projected) {
@@ -246,8 +246,11 @@ async function combinedMemberRows(db: D1Database, principal: Principal, definiti
   return filterAndSortReportRows(definition, rows);
 }
 
-/** With `summaryInput`, only the columns the summary needs are computed, `rows` stays empty and `summary` holds the grouped result. */
-async function runReportDefinition(database: D1Database, principal: Principal, value: unknown, summaryInput?: { value: unknown }): Promise<ReportRun & { summary?: ReportSummary }> {
+/**
+ * With `summaryInput`, only the columns the summary needs are computed, `rows` stays empty and `summary` holds the grouped
+ * result. `detail` asks for each member's meeting rows too, which only the detailed export reads.
+ */
+async function runReportDefinition(database: D1Database, principal: Principal, value: unknown, { summaryInput, detail: wantsDetail = false }: { summaryInput?: { value: unknown }; detail?: boolean } = {}): Promise<ReportRun & { summary?: ReportSummary }> {
   // Reads started together share one D1 batch, which the Free plan counts as one of its 50 queries per invocation.
   const db = coalescingDatabase(database);
   const [metadata, accessible] = await Promise.all([reportMetadata(db), accessibleReportDatasets(db, principal)]); const validation = validateReportDefinition(value, metadata.labels, { allowMissingLabels: true, moduleFilterOptions: metadata.moduleFilterOptions });
@@ -283,7 +286,10 @@ async function runReportDefinition(database: D1Database, principal: Principal, v
     }
     else {
       const scoped = await moduleReportDatabase(db, principal, definition.dataset, accessible);
-      const projected = scoped && await projectModuleReport(async () => definition.dataset === "attendance.members" ? await attendanceReportProjection(scoped, computed, context, { rowsOnly: Boolean(summaryRequest) }) : { rows: await moduleReportDispatcher.run(definition.dataset, scoped, computed, context) });
+      const projected = scoped && await projectModuleReport(async () => {
+        const recentRows = definition.dataset === "attendance.members" && !wantsDetail ? await recentStandingRows(scoped, computed, context) : undefined;
+        return recentRows ? { rows: recentRows } : definition.dataset === "attendance.members" ? await attendanceReportProjection(scoped, computed, context, { rowsOnly: Boolean(summaryRequest) }) : { rows: await moduleReportDispatcher.run(definition.dataset, scoped, computed, context) };
+      });
       if (!projected) pausedReasons.push(reportSourceExplanation(definition.dataset));
       else if ("officialMembers" in projected) { const { rows: projectedRows, ...projection } = projected; rows = projectedRows; detail = projection; }
       else rows = projected.rows;
@@ -305,7 +311,7 @@ export async function customReportQuery(request: Request, env: Env): Promise<Res
 /** A report's rows grouped and totalled, for dashboard widgets. Access, period and filters apply exactly as in the report. */
 export async function reportSummaryQuery(request: Request, env: Env): Promise<Response> {
   const principal = await requireRole(request, env, ["admin", "operator"]); const input = await parseJson<{ definition?: unknown; summary?: unknown }>(request);
-  const run = await runReportDefinition(requireDatabase(env), principal, input.definition, { value: input.summary });
+  const run = await runReportDefinition(requireDatabase(env), principal, input.definition, { summaryInput: { value: input.summary } });
   return response({ state: run.state, pausedReasons: run.pausedReasons, warnings: run.warnings, resolvedPeriod: run.resolvedPeriod, summary: run.summary ?? null });
 }
 export async function leaderboardReport(request: Request, env: Env): Promise<Response> {
@@ -341,7 +347,7 @@ export async function reportCsvExport(request: Request, env: Env): Promise<Respo
   return new Response(csv, { headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="lancerlogin-report-${new Date().toISOString().slice(0, 10)}.csv"`, "cache-control": "no-store" } });
 }
 export async function reportDetailCsvExport(request: Request, env: Env): Promise<Response> {
-  const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const input = await parseJson<ReportQueryInput>(request); let run = await runReportDefinition(db, principal, input.definition);
+  const principal = await requireRole(request, env, ["admin", "operator"]); const db = requireDatabase(env); const input = await parseJson<ReportQueryInput>(request); let run = await runReportDefinition(db, principal, input.definition, { detail: true });
   if (reportDatasetDefinition(run.definition.dataset)?.rowIdentity !== "core.member.identity") throw new HttpError(400, "Detailed attendance export requires a Members report");
   if (run.state === "paused") throw new HttpError(409, "Detailed attendance export is paused until its unavailable source returns or the report is edited", run.pausedReasons);
   if (run.definition.dataset !== "attendance.members") {

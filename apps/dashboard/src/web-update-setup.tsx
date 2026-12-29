@@ -61,6 +61,8 @@ function ignoredSecretsText(names?: string[], after?: "removal" | "deletion"): s
   const when = after === "deletion" ? "this installation's data was deleted" : `an Admin removed ${one ? "it" : "them"} here`;
   return `Cloudflare has ${which} again, set after ${when}. LancerLogin does not use ${one ? "it" : "them"}; to set up updates, paste a token below. To remove the ${one ? "value" : "values"}, delete ${one ? "it" : "them"} from the API Worker in Cloudflare.`;
 }
+/** Shown while a classic token is in use. It is accepted, and this is only a recommendation. */
+export const classicTokenText = (repository: string) => `This is a classic GitHub token, which can reach every repository its owner can. It works, but a fine-grained token limited to ${repository} is safer.`;
 const earlier = (status: CredentialStatus) => status.state === "missing" ? "not set up" : status.state === "expired" ? "expired" : status.state === "rejected" ? "rejected by GitHub" : status.expiresAt ? `ready, expires ${formatDate(status.expiresAt)}` : "ready, no expiry";
 /** The one GitHub token: its state, what was checked, and what module changes need when GitHub refused them. */
 export function tokenRow(setup: UpdateSetup): TokenRow {
@@ -371,6 +373,7 @@ export function UpdateSetupPanel({ setup, onSetup }: { setup?: UpdateSetup; onSe
         <div className="update-token-name"><strong id={`update-setup-${row.id}`}>{row.label}</strong><span className="field-help">{row.kind}</span></div>
         <div className="update-token-actions"><span className="ui-status update-setup-badge" data-tone={badge.tone}>{badge.badge}</span></div>
       </div>
+      {credential.classic && <p className="ui-status settings-notice update-token-note update-token-classic" data-tone="warning">{classicTokenText(repositoryLabel)}</p>}
       {body}
       {message && <p className="ui-status settings-notice" data-tone={message.tone} role={message.tone === "error" ? "alert" : "status"}>{message.text}</p>}
       {checkError?.row === "token" && <p className="ui-status settings-notice" data-tone="error" role="alert">{checkError.message}</p>}

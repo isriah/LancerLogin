@@ -723,6 +723,10 @@ test("the earlier two secrets keep working behind one row, and a token without C
   await expect(tokenRow(page)).not.toContainText("Module changes still use the module token stored earlier");
   await expect(tokenRow(page).getByRole("button", { name: "Check again", exact: true })).toHaveCount(0);
   expect(rechecks).toBe(1);
+  // A classic token works like any other, with a recommendation beside it.
+  state.readiness = readiness({ credential: tokenState({ classic: true }) }); await page.reload();
+  await expect(tokenBadge(page)).toHaveText("Ready");
+  await expect(tokenRow(page).locator(".update-token-classic")).toContainText("This is a classic GitHub token, which can reach every repository its owner can. It works, but a fine-grained token limited to");
   // After Remove, that earlier module token still works, and Remove is still offered for it.
   state.readiness = readiness({ credential: { ...noToken, source: "legacy", removed: true, selection: "legacy" }, dispatchCredential: missing }); await page.reload();
   await expect(tokenBadge(page)).toHaveText("Not set up");

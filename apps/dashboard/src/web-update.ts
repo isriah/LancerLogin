@@ -29,6 +29,8 @@ export type SetupCredential = CredentialStatus & {
    * and opens the switch pull request, and module changes wait for the switch. Absent otherwise.
    */
   switchPending?: boolean;
+  /** A token in use is a classic one, which reaches every repository its owner can. Absent otherwise. */
+  classic?: boolean;
   /** Earlier Worker secrets set again in Cloudflare after they were marked removed, so not used; absent when there are none. */
   ignoredSecrets?: string[];
   /** What marked them removed: Remove on this page, or the deletion of the installation. */

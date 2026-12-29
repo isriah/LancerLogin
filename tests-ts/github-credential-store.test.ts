@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import worker, { type Env } from "../apps/api/src/index.ts";
 import { createSessionCodec } from "../apps/api/src/runtime-security.ts";
 import { decryptIntegration } from "../apps/api/src/integration-crypto.ts";
-import { credentialCacheMs, invalidateGitHubCredentials, refreshContentsAccess, removeGitHubCredential, resetContentsProbe, tokenPattern, withGitHubCredentials } from "../apps/api/src/github-credential-store.ts";
+import { credentialCacheMs, invalidateGitHubCredentials, markerFingerprint, refreshContentsAccess, removeGitHubCredential, resetContentsProbe, tokenPattern, withGitHubCredentials } from "../apps/api/src/github-credential-store.ts";
 import { resetCredentialObservations } from "../apps/api/src/github-credential.ts";
 import { resetControllerCache } from "../apps/api/src/web-updates.ts";
 import { resetReleaseCaches } from "../apps/api/src/release-discovery.ts";
@@ -768,5 +768,31 @@ test("an earlier Worker secret set again in Cloudflare after it was marked remov
     const decided = async (values: Record<string, unknown>) => { const origin = (await withGitHubCredentials(environment(erased, values), { fresh: true })).githubCredential; return { ignoredSecrets: origin?.ignoredSecrets, ignoredAfter: origin?.ignoredAfter }; };
     assert.deepEqual(await decided(secrets), none, "the values left in place");
     assert.deepEqual(await decided({ ...secrets, MODULE_SELECTION_TOKEN: renewed }), { ignoredSecrets: ["MODULE_SELECTION_TOKEN"], ignoredAfter: "deletion" });
+  });
+});
+
+test("an earlier secret left in place is not named after INTEGRATION_KEY is replaced", async (t) => {
+  const secrets = { WEB_UPDATE_TOKEN: legacyDispatch, MODULE_SELECTION_TOKEN: legacySelection }; const rotated = "another-synthetic-integration-key-0123456789abcdef";
+  const db = database(t); const ignored = async (values: Record<string, unknown>) => (await withGitHubCredentials(environment(db, values), { fresh: true })).githubCredential?.ignoredSecrets;
+  await withGitHub({}, async () => {
+    assert.equal((await put(environment(db, secrets), pasted)).status, 200); assert.equal((await remove(environment(db, secrets))).status, 200);
+    assert.equal(await ignored({ ...secrets, INTEGRATION_KEY: rotated }), undefined);
+    assert.deepEqual(await ignored({ ...secrets, WEB_UPDATE_TOKEN: renewed }), ["WEB_UPDATE_TOKEN"], "under the same key, a new value still is");
+    // A marker written before markers named their key: compared by its value, as before.
+    const earlier = (await markerFingerprint(legacyDispatch, sessionSecret))!; assert.ok(earlier.length <= 64);
+    await db.prepare(`UPDATE ${table} SET verified_at = ? WHERE purpose = 'dispatch'`).bind(earlier.split(".")[0]).run();
+    assert.equal(await ignored(secrets), undefined); assert.deepEqual(await ignored({ ...secrets, WEB_UPDATE_TOKEN: renewed }), ["WEB_UPDATE_TOKEN"]);
+  });
+});
+
+test("a classic token is saved, and the setup status says so while it is in use", async (t) => {
+  const classic = "ghp_SYNTHETIC00000000000000000000classic"; const db = database(t);
+  const status = async (values: Record<string, unknown> = {}) => { const text = await (await send(environment(db, values), "/admin/web-updates/status")).text(); assert.equal(text.includes(classic), false); return (JSON.parse(text) as { setup: { credential: { state: string; classic?: boolean } } }).setup.credential; };
+  await withGitHub({ contents: 200 }, async () => {
+    assert.equal((await status({ WEB_UPDATE_TOKEN: classic })).classic, true, "an earlier Worker secret too");
+    assert.equal((await put(environment(db), classic)).status, 200);
+    const saved = await status(); assert.deepEqual([saved.state, saved.classic], ["ready", true]);
+    assert.equal((await put(environment(db), pasted)).status, 200);
+    assert.equal(Object.hasOwn(await status(), "classic"), false);
   });
 });

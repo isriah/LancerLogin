@@ -3,7 +3,7 @@ import { firstDataService, firstVisitorKey, type FirstDataDeps } from "../first-
 import { notionService, type NotionDeps } from "../module-notion.ts";
 import { evaluateAttendanceKept } from "../attendance-policy.ts";
 import { buildMeetingRows } from "../report-meetings.ts";
-import { buildReportRows, filterAndSortReportRows, reportDatasetDefinition, reportFilterSourceDataset, reportLabelsMatch, reportModuleFilters, type NormalizedReportDefinition } from "../report-builder.ts";
+import { buildReportRows, filterAndSortReportRows, reportDatasetDefinition, reportFilterSourceDataset, reportLabelsMatch, reportModuleFilters, type NormalizedReportDefinition, type ReportColumn, type ReportResultRow } from "../report-builder.ts";
 import { createModuleReportDispatcher, type ReportProjectionContext } from "../module-reporting.ts";
 import { type D1Database } from "../d1-usage.ts";
 import { HttpError } from "../http-error.ts";
@@ -28,7 +28,7 @@ import { processDiscordCheckInMessages } from "./discord-check-in-message.ts";
 import { processDiscordAnomalyReports, processDiscordAttendanceNotifications } from "./discord-notifications.ts";
 import { resendIsReady, sendModuleEmail } from "./email.ts";
 import { googleCalendarAccessToken, googleCalendarIsReady, googleCalendarOperationPath, googleCalendarProviderRequest, processGoogleCalendarOperations } from "./google-calendar.ts";
-import { policyData } from "./policy-data.ts";
+import { policyData, recentPolicyData } from "./policy-data.ts";
 import type { ReportAccess } from "./reports.ts";
 
 /** Members' attendance for a report definition's period and filters, kept with the loaded data so reports that share them reuse it. */
@@ -43,6 +43,20 @@ function attendancePeriod(data: Awaited<ReturnType<typeof policyData>>, definiti
 
 /** Columns read from the current-standing evaluation; every other column comes from the report period's. */
 const currentStandingColumn = (key: string) => key.startsWith("attendance.policy.official-") || key === "attendance.policy.history" || key === "attendance.member.assigned-policies";
+/** Columns that need only the member and their current standing: no figure from the report period or the past season. */
+const recentStandingColumn = (column: ReportColumn) => column.key.startsWith("core.member.") || column.key === "attendance.member.required-from" || column.key === "attendance.member.assigned-policies" || column.key.startsWith("attendance.policy.official-");
+/**
+ * The rows of a report that shows and filters only current standing, such as the Overview's Below target widget, from the
+ * recent meetings alone. Undefined when any column needs more, or when members are chosen by their past labels.
+ */
+export async function recentStandingRows(db: D1Database, definition: NormalizedReportDefinition, context: ReportProjectionContext): Promise<ReportResultRow[] | undefined> {
+  if (!definition.columns.every(recentStandingColumn) || definition.membership === "historical" && definition.labelIds.length) return undefined;
+  const data = await recentPolicyData(db, context.today);
+  const members = evaluateAttendanceKept(data, "official");
+  const chosen = members.filter((item) => (definition.roster === "all" || Boolean(item.member.active)) && reportLabelsMatch(item.currentLabelIds, definition.labelIds, definition.labelMatch));
+  return buildReportRows({ definition, official: members, period: chosen, meetings: [], labels: data.labels, rules: data.rules, timeZone: data.timeZone, from: context.from, to: context.to });
+}
+
 /** `rowsOnly` skips the current-standing evaluation, about half the CPU, when no column reads it; `officialMembers` is then empty. */
 export async function attendanceReportProjection(db: D1Database, definition: NormalizedReportDefinition, context: ReportProjectionContext, { rowsOnly = false } = {}) {
   const data = await policyData(db);
@@ -77,7 +91,7 @@ export const attendanceRuntime = {
     "attendance.discord-check-in": ({ env }) => processDiscordCheckInMessages(env),
     "attendance.discord-label-roles": ({ env }) => processDiscordLabelRoles(env),
   },
-  reports: { "attendance.members": async (db, definition, context) => (await attendanceReportProjection(db, definition, context)).rows, "attendance.meetings": attendanceMeetingsProjection },
+  reports: { "attendance.members": async (db, definition, context) => await recentStandingRows(db, definition, context) ?? (await attendanceReportProjection(db, definition, context)).rows, "attendance.meetings": attendanceMeetingsProjection },
 } satisfies Pick<ApiModuleContribution<Env>, "jobs" | "reports">;
 export const apiModules = createApiModuleSet<Env>(bundledModuleRegistry, installedApiModules.map((module) => module === attendanceApiModule ? { ...module, ...attendanceRuntime } : module));
 export const moduleReportDispatcher = createModuleReportDispatcher(bundledModuleRegistry, apiModules.all.flatMap((module) => module.reports ? [{ moduleId: module.moduleId, handlers: module.reports }] : []));
